@@ -4,6 +4,7 @@ import {
   recorderVersionDeclaration,
 } from "@codetracer/instrumenter";
 import type { ManifestSlice } from "@codetracer/instrumenter";
+import { expectedFailure } from "../helpers/expected-failure";
 
 /**
  * Helper: instrument code and return the result.
@@ -211,6 +212,133 @@ function main() {
       expect(c.enter, `function ${fnId}`).toBeGreaterThan(0);
       expect(c.ret, `function ${fnId}`).toBe(c.enter);
     }
+  });
+
+  // Known defects, held as strict expected failures (tests/helpers/expected-failure.ts):
+  // `return expr` becomes `return __ct.ret(fnId, expr)`, which runs before
+  // any enclosing `finally`, and no MVP instrumentation closes a frame an
+  // exception leaves. Both make a call report a number of completions other
+  // than one. The `__ct` here logs every runtime call in order; any method
+  // other than `step`, `enter` and `write` counts as a completion of the
+  // function id it is given, so a fix may close an unwound frame with
+  // `ret` or with a new method.
+  function runLoggingCompletions(original: string, entry: string) {
+    const { code, manifestSlice } = inst(original);
+    const idOf = (name: string) => {
+      const ids = manifestSlice.functions
+        .map((fn, id) => ({ fn, id }))
+        .filter(({ fn }) => fn.name === name)
+        .map(({ id }) => id);
+      expect(ids, `one manifest function named ${name}`).toHaveLength(1);
+      return ids[0];
+    };
+    const run = new Function(
+      "makeCt",
+      `
+      const { __ct, log } = makeCt();
+      ${code}
+      return { result: ${entry}, log };
+    `,
+    );
+    const makeCt = () => {
+      const log: { method: string; fnId: number; value?: unknown }[] = [];
+      const base: Record<string, unknown> = {
+        step(_siteId: number) {},
+        write(_siteId: number) {},
+        enter(fnId: number, _args: unknown) {
+          log.push({ method: "enter", fnId });
+        },
+      };
+      const __ct = new Proxy(base, {
+        get(target, prop) {
+          if (typeof prop === "string" && !(prop in target)) {
+            return (fnId: number, value?: unknown) => {
+              log.push({ method: prop, fnId, value });
+              return value;
+            };
+          }
+          return target[prop as string];
+        },
+      });
+      return { __ct, log };
+    };
+    const { result, log } = run(makeCt) as {
+      result: unknown;
+      log: { method: string; fnId: number; value?: unknown }[];
+    };
+    const completions = (fnId: number) =>
+      log.filter((e) => e.fnId === fnId && e.method !== "enter");
+    return { result, log, idOf, completions };
+  }
+
+  it("EXPECTED FAILURE: a call whose finally returns records one completion, with the finally's value", () => {
+    const original = `
+function f() {
+  try {
+    return 1;
+  } finally {
+    return 2;
+  }
+}
+`;
+    const { result, log, idOf, completions } = runLoggingCompletions(
+      original,
+      "f()",
+    );
+    // Fixture: the program's own result is unchanged and f was entered once.
+    expect(result).toBe(2);
+    const f = idOf("f");
+    expect(
+      log.filter((e) => e.method === "enter" && e.fnId === f),
+    ).toHaveLength(1);
+    expectedFailure("f records exactly one completion, the value 2", () => {
+      expect(completions(f).map((e) => e.value)).toEqual([2]);
+    });
+  });
+
+  it("EXPECTED FAILURE: a call an exception leaves records its completion before the catching caller's next event", () => {
+    const original = `
+function g() {
+  throw new Error("x");
+}
+function h() {
+  try {
+    g();
+  } catch (e) {
+    return 3;
+  }
+}
+`;
+    const { result, log, idOf, completions } = runLoggingCompletions(
+      original,
+      "h()",
+    );
+    // Fixture: the program's own result is unchanged, both functions were
+    // entered once, and h completed once with 3 (h itself is not affected).
+    expect(result).toBe(3);
+    const g = idOf("g");
+    const h = idOf("h");
+    expect(
+      log.filter((e) => e.method === "enter" && e.fnId === g),
+    ).toHaveLength(1);
+    expect(completions(h).map((e) => e.value)).toEqual([3]);
+    const gEnter = log.findIndex((e) => e.method === "enter" && e.fnId === g);
+    const hNext = log.findIndex(
+      (e, i) => i > gEnter && e.fnId === h && e.method !== "enter",
+    );
+    expect(hNext, "h records an event after g was entered").toBeGreaterThan(
+      gEnter,
+    );
+    expectedFailure(
+      "g records exactly one completion, before h's next event",
+      () => {
+        const gCompletions = log
+          .map((e, i) => ({ e, i }))
+          .filter(({ e }) => e.fnId === g && e.method !== "enter");
+        expect(gCompletions.map(({ i }) => i < hNext)).toEqual([true]);
+        expect(completions(g)).toHaveLength(1);
+      },
+    );
   });
 
   it("instruments module-level code as a top-level function", () => {
