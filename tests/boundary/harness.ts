@@ -70,7 +70,9 @@ export function loadPlaywright(): Playwright {
     throw new Error(
       "PLAYWRIGHT_CORE_PATH and PLAYWRIGHT_BROWSERS_PATH are not set: run the " +
         "tests inside the dev shell (`nix develop`), which provides headless " +
-        "Chromium and playwright-core from nixpkgs' playwright-driver.",
+        "Chromium and playwright-core from nixpkgs' playwright-driver, or on " +
+        "Windows through `just test` in the reprobuild dev env, which points " +
+        "them at the realized `playwright` package.",
     );
   }
   playwright = createRequire(__filename)(core) as Playwright;
@@ -143,6 +145,13 @@ const RELEASE_SETTLE_MS = 250;
  * response's progress events are length-computable. `hold=<id>` keeps the
  * response open after its `n` chunks until `/api/release?id=<id>` (see
  * `releaseHeld`) writes `end\n` and ends it.
+ *
+ * `step=<id>` paces the chunks by the page instead of by `interval`: each
+ * chunk after the first is written when `/api/release?id=<id>` comes, so a
+ * page that releases the next chunk from the listener that read this one
+ * reads every chunk on its own, however late the host runs that listener.
+ * Paced by a delay, chunks that arrive while the page waits for the CPU are
+ * read together, and how many reads the page makes is the scheduler's.
  */
 function serveStream(
   res: http.ServerResponse,
@@ -150,11 +159,13 @@ function serveStream(
   sse: boolean,
   streamEnds: StreamEnd[],
   held: Map<string, http.ServerResponse>,
+  heldPieces: Map<string, () => void>,
 ): void {
   const forever = url.searchParams.get("n") === "forever";
   const n = forever ? Infinity : Number(url.searchParams.get("n") ?? "3");
   const interval = Number(url.searchParams.get("interval") ?? "100");
   const hold = url.searchParams.get("hold");
+  const step = url.searchParams.get("step");
   // `event=<name>` names every server-sent event and `id=1` gives each an
   // id (`event:` and `id:` fields, HTML "Server-sent events").
   const event = url.searchParams.get("event");
@@ -180,7 +191,12 @@ function serveStream(
   const write = () => {
     res.write(chunk(written));
     written++;
-    if (written < n) {
+    if (written < n && step !== null) {
+      heldPieces.set(step, () => {
+        heldPieces.delete(step);
+        if (!res.destroyed) write();
+      });
+    } else if (written < n) {
       timer = setTimeout(write, interval);
     } else if (hold !== null) {
       held.set(hold, res);
@@ -195,6 +211,7 @@ function serveStream(
   res.on("close", () => {
     clearTimeout(timer);
     if (hold !== null) held.delete(hold);
+    if (step !== null) heldPieces.delete(step);
     streamEnds.push({ url: url.pathname + url.search, written, finished });
   });
   const firstParam = url.searchParams.get("first");
@@ -319,6 +336,7 @@ export async function startFixtureServer(
           pathname === "/api/sse",
           streamEnds,
           held,
+          heldPieces,
         );
         return;
       }
@@ -554,8 +572,12 @@ export const CHUNK_MARKER = "<!--ct:chunk-->";
  * other tasks while it waits for the next. `hold=<id>` (with `chunks`) holds
  * the pieces after the first until `/api/release?id=<id>` writes them (see
  * `releaseHeld`), so a test decides when the rest of the page arrives, by
- * what the page has done, rather than by a delay. A held page whose release
- * never comes stays open until the client gives up.
+ * what the page has done, rather than by a delay. `hold=<id>` without
+ * `chunks` holds the whole response until that release: a resource that
+ * must arrive after something the page does (a slow image that loads after
+ * a click) is then late by construction, where a delay only makes it late
+ * while the host keeps up. A held page or file whose release never comes
+ * stays open until the client gives up.
  */
 function serveFile(
   res: http.ServerResponse,
@@ -613,6 +635,16 @@ function serveFile(
     };
     next();
   };
+  if (hold !== null && !(gap > 0)) {
+    // The whole response waits for its release (and then `delay`, if any).
+    heldPieces.set(hold, () => {
+      heldPieces.delete(hold);
+      if (delay > 0) setTimeout(send, delay);
+      else send();
+    });
+    res.once("close", () => heldPieces.delete(hold));
+    return;
+  }
   if (delay > 0) setTimeout(send, delay);
   else send();
 }
