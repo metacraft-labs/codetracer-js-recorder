@@ -521,7 +521,9 @@ describe("browser error report (real Chromium, real OpenTelemetry backend)", () 
 
   // A report goes to the endpoint the site named and to nothing else.
   it("sends the report to the site's own endpoint and nowhere else", async () => {
-    const run = await runCase(browser, backend, "only-site", { consent: "yes" });
+    const run = await runCase(browser, backend, "only-site", {
+      consent: "yes",
+    });
     try {
       expect(run.status).toMatchObject({ sent: 1, accepted: 1 });
       const posts = run.requests.filter((r) => r.method !== "GET");
