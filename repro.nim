@@ -49,7 +49,8 @@ const traceFormatNimRoot = "../codetracer-trace-format-nim"
 # against nothing else: reprobuild runs every Nim compile without access to
 # the host's ``~/.nimble``, so a compile that is not told where its packages
 # are fails with ``cannot open file: results``. Both are pinned in
-# ``repro.lock``, so the compile reads fixed revisions of them.
+# ``repro.lock`` through the ``pinned:`` block below, so the compile reads
+# fixed revisions of them.
 const ctPrintNimDependencyRoots = ["../nim-stew", "../nim-results"]
 
 package codetracer_js_recorder:
@@ -141,6 +142,25 @@ package codetracer_js_recorder:
     "bash"
 
   library codetracerJsRecorder
+
+  # The sibling checkouts CI clones next to this one (``.github/sibling-repos``),
+  # each at the revision this commit's ``repro.lock`` pins, refusing one the
+  # lock does not pin. ``codetracer-trace-format`` and
+  # ``codetracer-trace-format-nim`` are pinned through ``uses:`` above. The
+  # rest are read by path and none is a producer the build consumes, so
+  # ``pinned:`` records each in the lock at a fixed revision instead. A
+  # sibling left out here is dropped from the lock by the next refresh, and
+  # CI then has no revision to clone it at.
+  pinned:
+    # The Nim packages ct-print compiles against
+    # (``ctPrintNimDependencyRoots``).
+    "nim-stew"
+    "nim-results"
+    # The boundary replay tests run codetracer's ``ct-jsbound`` and
+    # ``session-manager`` (``just build-codetracer-test-bins``), and
+    # ``just verify-jsbound-vectors`` compares this repo's vendored jsbound
+    # vectors with codetracer's.
+    "codetracer"
 
   devEnv:
     when not defined(windows):
