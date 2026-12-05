@@ -96,10 +96,14 @@ verify-cli-convention:
 build-native: install
     bash scripts/build-native.sh
 
-# Build all packages
+# Build all packages. `npm install` (in `install`) runs before `dist/` exists,
+# so npm skips the CLI's bin link; `npm rebuild` links it once the CLI is
+# built, and the last step checks the link (tests/verify-cli-bin-linked.sh).
 build: install
     just build-native
     npm run build
+    npm rebuild --ignore-scripts @codetracer/cli
+    bash tests/verify-cli-bin-linked.sh
 
 # Format Rust code
 format-rust:
