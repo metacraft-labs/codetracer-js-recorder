@@ -290,6 +290,22 @@ describe("record_disabled", () => {
     expect(r.status).toBe(3);
   });
 
+  // A signal leaves the program no exit status to mirror. Unrecorded, it is
+  // reported as the recording path reports it (record_failures): 128+N, so
+  // a pipeline that opted out of recording still sees the program crash.
+  // Two signals, so that only N itself gives both statuses.
+  it.each(["SIGKILL", "SIGTERM"] as const)(
+    "exits 128+N for an unrecorded program killed by %s",
+    async (signal) => {
+      writeTree(tmp, { "app.js": `process.kill(process.pid, "${signal}");\n` });
+      const r = await recordIn(["app.js"], {
+        env: { CODETRACER_JS_RECORDER_DISABLED: "1" },
+      });
+      expect(r.status, r.stderr).toBe(128 + os.constants.signals[signal]);
+      expect(listTree(tmp)).toEqual(["app.js"]);
+    },
+  );
+
   it("refuses an entry that does not exist", async () => {
     const r = await recordIn(["missing.js"], {
       env: { CODETRACER_JS_RECORDER_DISABLED: "1" },
