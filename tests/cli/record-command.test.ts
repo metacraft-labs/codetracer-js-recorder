@@ -43,6 +43,23 @@ afterEach(() => {
 const PRINT_ARGS =
   'process.stdout.write(JSON.stringify(process.argv.slice(2)) + "\\n");\n';
 
+/** Windows, which has no signals (see `selfKillStatus`). */
+const WINDOWS = process.platform === "win32";
+
+/**
+ * The status `record` exits with when the program it runs sends itself
+ * `signal` with `process.kill(process.pid, signal)`. On POSIX the signal
+ * kills the program, and `record` reports a signal death as 128+N, the
+ * shell's convention. Windows has no signals: libuv ends the program with
+ * `TerminateProcess(handle, 1)` and reports a signal to the parent only
+ * when the parent sent it, so the program simply exits 1, and `record`
+ * mirrors that (`uv__kill` and `uv_process_kill` in
+ * https://github.com/libuv/libuv/blob/v1.x/src/win/process.c).
+ */
+function selfKillStatus(signal: "SIGKILL" | "SIGTERM"): number {
+  return WINDOWS ? 1 : 128 + os.constants.signals[signal];
+}
+
 /** A recording that must have succeeded, decoded. */
 function decoded(recording: Recording): CtFullBundle {
   requireCtPrint();
@@ -254,9 +271,11 @@ describe("record_failures", () => {
       "app.js": 'let a = 1;\nprocess.kill(process.pid, "SIGKILL");\n',
     });
     const r = await recordIn(["app.js", "-o", "out"]);
-    expect(r.status).toBe(128 + os.constants.signals.SIGKILL);
+    expect(r.status).toBe(selfKillStatus("SIGKILL"));
     expect(r.stderr).toContain(
-      "Warning: recorded program was killed by signal SIGKILL",
+      WINDOWS
+        ? "Warning: recorded program exited with code 1"
+        : "Warning: recorded program was killed by signal SIGKILL",
     );
     expect(r.stderr).toContain(
       "Warning: trace directory marker not found. The recording may have failed.",
@@ -293,7 +312,7 @@ describe("record_disabled", () => {
   // A signal leaves the program no exit status to mirror. Unrecorded, it is
   // reported as the recording path reports it (record_failures): 128+N, so
   // a pipeline that opted out of recording still sees the program crash.
-  // Two signals, so that only N itself gives both statuses.
+  // Two signals, so that on POSIX only N itself gives both statuses.
   it.each(["SIGKILL", "SIGTERM"] as const)(
     "exits 128+N for an unrecorded program killed by %s",
     async (signal) => {
@@ -301,7 +320,7 @@ describe("record_disabled", () => {
       const r = await recordIn(["app.js"], {
         env: { CODETRACER_JS_RECORDER_DISABLED: "1" },
       });
-      expect(r.status, r.stderr).toBe(128 + os.constants.signals[signal]);
+      expect(r.status, r.stderr).toBe(selfKillStatus(signal));
       expect(listTree(tmp)).toEqual(["app.js"]);
     },
   );
