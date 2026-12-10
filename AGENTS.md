@@ -354,7 +354,7 @@ touch:
 1. `packages/runtime/src/runtime.ts` — the real library, used when a program
    embeds the recorder itself (bundler plugins, `startRecording`).
 2. `packages/cli/src/record-cmd.ts` `generateRunner()` — a hand-inlined
-   duplicate emitted as `__ct_runner.js`. **This is what `record` actually
+   duplicate emitted as `__ct_runner.cjs`. **This is what `record` actually
    runs**, so a fix applied only to (1) will not show up in a recorded trace.
    It must stay dependency-free CommonJS, which is why it is duplicated rather
    than imported; constants shared with (1) are imported at *generation* time so

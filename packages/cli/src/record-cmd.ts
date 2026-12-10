@@ -5,10 +5,11 @@
  *
  * 1. Instruments the entry file (and directory siblings if entry is a dir).
  * 2. Creates a temp directory with:
- *    - Instrumented source code
+ *    - Instrumented source code (and, for a directory entry, the
+ *      directory's other files, copied as they are)
  *    - codetracer.manifest.json
- *    - __ct_runner.js — a bootstrap script that sets up the runtime + addon
- * 3. Executes __ct_runner.js with Node.js as a child process.
+ *    - __ct_runner.cjs — a bootstrap script that sets up the runtime + addon
+ * 3. Executes __ct_runner.cjs with Node.js as a child process.
  * 4. Reports the trace directory path on completion.
  *
  * The recorder always writes the canonical CTFS multi-stream container into
@@ -46,12 +47,20 @@ import type {
 } from "@codetracer/instrumenter";
 
 /**
- * Recursively collect all instrumentable files under a directory.
+ * Recursively collect the files of a directory entry: every regular file
+ * under `dir`, in the order the walk meets them, except the files inside a
+ * `node_modules` directory.
  *
- * Uses glob-based include/exclude filtering via picomatch.
- * By default, includes all JS/TS files and excludes node_modules.
+ * The program runs from a staging copy of the directory, so the copy must
+ * hold every file the program may load or read, not only the sources that
+ * are instrumented: under `node`, `require("./config.json")` or a data file
+ * read next to `__dirname` resolves against the directory itself. The
+ * caller decides which of these files are instrumented and copies the rest
+ * as they are. `node_modules` is linked into the staging directory instead
+ * (`linkNodeModules`): a copy made through that link would write into the
+ * project's own `node_modules`.
  */
-function collectFiles(dir: string, filterOpts?: FilterOptions): string[] {
+function collectFiles(dir: string): string[] {
   const results: string[] = [];
 
   function walk(current: string): void {
@@ -59,13 +68,9 @@ function collectFiles(dir: string, filterOpts?: FilterOptions): string[] {
     for (const entry of entries) {
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
-        walk(fullPath);
+        if (entry.name !== "node_modules") walk(fullPath);
       } else if (entry.isFile()) {
-        // Use relative path for glob matching
-        const relPath = path.relative(dir, fullPath);
-        if (shouldInstrument(relPath, filterOpts)) {
-          results.push(fullPath);
-        }
+        results.push(fullPath);
       }
     }
   }
@@ -836,8 +841,10 @@ export function recordCommand(args: string[]): void {
 
   if (isDir) {
     baseDir = entryPath;
-    // Select the entry independently of instrumentation filters. Excluded
-    // source files must still exist when the instrumented app requires them.
+    // Stage every file of the directory, not only its sources: the program
+    // may load or read any of them. Select the entry independently of
+    // instrumentation filters. Excluded source files must still exist when
+    // the instrumented app requires them.
     files = collectFiles(entryPath);
     // Look for index.js or index.ts as entry point
     const indexFile = files.find(
@@ -891,7 +898,14 @@ export function recordCommand(args: string[]): void {
 
     for (const file of files) {
       const relPath = path.relative(baseDir, file);
-      if (isDir && !shouldInstrument(relPath, filterOpts)) {
+      // A file of a directory entry is instrumented only when it is a JS/TS
+      // source (the default filter) that --include/--exclude select; any
+      // other file (a JSON module, a data file, an excluded source) is
+      // copied as it is, whatever glob --include gives.
+      if (
+        isDir &&
+        !(shouldInstrument(relPath) && shouldInstrument(relPath, filterOpts))
+      ) {
         const plainPath = path.join(tmpDir, relPath);
         fs.mkdirSync(path.dirname(plainPath), { recursive: true });
         fs.copyFileSync(file, plainPath);
@@ -1068,7 +1082,11 @@ export function recordCommand(args: string[]): void {
       stepLocalsMaxSize: resolveStepLocalsMaxSize(),
     });
 
-    const runnerPath = path.join(tmpDir, "__ct_runner.js");
+    // `.cjs`, because the runner is CommonJS whatever the program is: a
+    // directory entry's own package.json is staged beside it, and its
+    // `"type": "module"` would make Node load a `.js` runner as an ES
+    // module (https://nodejs.org/api/packages.html#determining-module-system).
+    const runnerPath = path.join(tmpDir, "__ct_runner.cjs");
     fs.writeFileSync(runnerPath, runnerCode);
 
     // Execute the runner with Node.js

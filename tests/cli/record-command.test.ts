@@ -2,8 +2,8 @@
  * `codetracer-js-recorder record <file|dir> [options] [-- app-args...]`
  * (`packages/cli/src/record-cmd.ts`), run as a user runs it: the
  * arguments it hands the program, the output directory it picks, the
- * switches it honours, the files of a directory it instruments, how it
- * refuses what it cannot record, the exit status it reports, the
+ * switches it honours, the files of a directory it instruments and stages,
+ * how it refuses what it cannot record, the exit status it reports, the
  * environment variables that disable recording or size the per-step
  * snapshot, and the staging directory it cleans up.
  *
@@ -28,6 +28,7 @@ import {
   requireCtPrint,
   type CtFullBundle,
 } from "../helpers/ct-print.js";
+import { runCommand } from "../helpers/run.js";
 import { listTree, writeTree } from "../helpers/tree.js";
 import { runnerEncoding, type RunnerValue } from "./recorded-values.js";
 
@@ -202,6 +203,92 @@ describe("record_directory", () => {
     const r = await recordIn(["app", "-o", "out", "--exclude", "lib.js"]);
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain("42\n");
+    expect(recordedFiles(decoded(r))).toEqual(["index.js"]);
+  });
+
+  /**
+   * A directory whose program loads more than its sources: a JSON module,
+   * a data file read next to `__dirname`, and an installed package.
+   */
+  const APP_WITH_DATA = {
+    "app/index.js": [
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const config = require("./config.json");',
+      'const dataFile = path.join(__dirname, "data", "words.txt");',
+      'const words = fs.readFileSync(dataFile, "utf-8").trim();',
+      'console.log(require("greeting") + " " + config.name + ": " + words);',
+      "",
+    ].join("\n"),
+    "app/config.json": '{ "name": "config.json" }\n',
+    "app/data/words.txt": "read from data/words.txt\n",
+    "app/node_modules/greeting.js": 'module.exports = "hello";\n',
+  };
+
+  it.each([
+    ["no filter", []],
+    // Matches config.json and words.txt too: they still run as they are.
+    ["an --include that matches every file", ["--include", "**"]],
+    // Replaces the default exclusion of node_modules.
+    ["an --exclude", ["--exclude", "**/*.test.js"]],
+  ])(
+    "runs a program that loads the directory's other files as node does, with %s",
+    async (_, flags) => {
+      writeTree(tmp, APP_WITH_DATA);
+      const underNode = await runCommand(process.execPath, ["app/index.js"], {
+        cwd: tmp,
+        timeoutMs: 60_000,
+      });
+      expect(underNode.status, underNode.stderr).toBe(0);
+      expect(underNode.stdout).toBe(
+        "hello config.json: read from data/words.txt\n",
+      );
+
+      const r = await recordIn(["app", "-o", "out", ...flags]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toBe(
+        `${underNode.stdout}Trace written to: ${r.traceDir}\n`,
+      );
+      // The program's one source is recorded; the files it loads are not
+      // sources and run as they are, the package from the project's own
+      // node_modules.
+      expect(recordedFiles(decoded(r))).toEqual(["index.js"]);
+      // Recording wrote nothing into the project.
+      for (const [file, content] of Object.entries(APP_WITH_DATA)) {
+        expect(fs.readFileSync(path.join(tmp, file), "utf-8")).toBe(content);
+      }
+      expect(listTree(path.join(tmp, "app"))).toEqual(
+        Object.keys(APP_WITH_DATA)
+          .map((file) => file.slice("app/".length))
+          .sort(),
+      );
+    },
+  );
+
+  it("runs a directory whose package.json declares ES modules as node does", async () => {
+    // The package.json is staged with the program, so its "type" governs
+    // the staged sources as it governs them under node.
+    writeTree(tmp, {
+      "app/package.json": '{ "type": "module", "version": "1.2.3" }\n',
+      "app/index.js": [
+        'import { createRequire } from "node:module";',
+        "const require = createRequire(import.meta.url);",
+        'console.log("version " + require("./package.json").version);',
+        "",
+      ].join("\n"),
+    });
+    const underNode = await runCommand(process.execPath, ["app/index.js"], {
+      cwd: tmp,
+      timeoutMs: 60_000,
+    });
+    expect(underNode.status, underNode.stderr).toBe(0);
+    expect(underNode.stdout).toBe("version 1.2.3\n");
+
+    const r = await recordIn(["app", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe(
+      `${underNode.stdout}Trace written to: ${r.traceDir}\n`,
+    );
     expect(recordedFiles(decoded(r))).toEqual(["index.js"]);
   });
 
