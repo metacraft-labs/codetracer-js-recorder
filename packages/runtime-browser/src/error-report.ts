@@ -32,6 +32,12 @@
  *   no credentials and no referrer, so neither a cookie, an `Authorization`
  *   header nor the page's unscrubbed URL goes with it.
  *
+ * A recent-execution ring (`recent-execution.ts`) attached to the reporter
+ * ({@link ErrorReporter.attachRecentExecution}) is frozen by each report the
+ * reporter builds: the window it held goes with that report, scrubbed by
+ * the same holes (`scrubRecentExecution`), and is shown to the consent
+ * callback with it; a report that is not sent takes its window with it.
+ *
  * Every platform function it calls (`fetch`, `addEventListener`,
  * `Promise.prototype.then`) is one captured before a boundary shim patched
  * it (`resolveTransportOriginals`), so on a page recorded at the boundary its
@@ -67,6 +73,10 @@ import {
   sensitiveState,
   type SensitiveState,
 } from "./sensitive.js";
+import {
+  type RecentExecutionWindow,
+  scrubRecentExecution,
+} from "./recent-execution.js";
 import { readPageTraceContext, timelineThrough } from "./trace-context.js";
 
 /** The `schema` of a report this module writes. */
@@ -111,6 +121,12 @@ export interface BrowserErrorReport {
   traceparent: string | null;
   /** When the error was captured, milliseconds since the Unix epoch. */
   occurred_at_unix_ms: number;
+  /**
+   * The steps the page executed before the error, scrubbed: the window of
+   * the recent-execution ring this report froze. Absent when no ring is
+   * attached to the reporter, or the ring held nothing it may send.
+   */
+  recent_execution?: RecentExecutionWindow;
 }
 
 /** What the page's consent callback answers: a boolean, or a promise of one. */
@@ -171,6 +187,14 @@ export interface ErrorReporter {
   status(): ErrorReporterStatus;
   /** Stop capturing; reports already handed to the consent callback may still be sent. */
   stop(): void;
+  /**
+   * Attach the recent-execution ring this reporter's trigger freezes:
+   * `take` is called once for each report built (never for a repeated
+   * error or one past the cap) and returns the window to scrub and send
+   * with it, or `undefined`. `false`, and nothing attached, when the
+   * reporter is off or a ring is attached already.
+   */
+  attachRecentExecution(take: () => RecentExecutionWindow | undefined): boolean;
 }
 
 /** An identifier, as an error class must be (a page's subclass name included). */
@@ -284,12 +308,20 @@ export function scrubErrorReport(
   };
 }
 
+/** `v` and everything in it frozen (`v` is plain JSON data). */
+function deepFreeze<T>(v: T): T {
+  if (v !== null && typeof v === "object") {
+    for (const k of Object.keys(v)) {
+      deepFreeze((v as Record<string, unknown>)[k]);
+    }
+    Object.freeze(v);
+  }
+  return v;
+}
+
 /** A copy of `report` the consent callback may look at but not change. */
 function frozenCopy(report: BrowserErrorReport): Readonly<BrowserErrorReport> {
-  const copy = JSON.parse(JSON.stringify(report)) as BrowserErrorReport;
-  for (const f of copy.frames) Object.freeze(f);
-  Object.freeze(copy.frames);
-  return Object.freeze(copy);
+  return deepFreeze(JSON.parse(JSON.stringify(report)) as BrowserErrorReport);
 }
 
 /** The endpoint as an absolute `http(s)` URL with no user info, or `undefined`. */
@@ -378,6 +410,9 @@ export function installErrorReporter(
     failed: 0,
   };
   let consentCallback: ReportConsentCallback | undefined = options.consent;
+  let takeRecentExecution:
+    | (() => RecentExecutionWindow | undefined)
+    | undefined;
   const off = (reason: string): void => {
     status.state = "off";
     status.reason ??= reason;
@@ -391,6 +426,16 @@ export function installErrorReporter(
     },
     stop(): void {
       off("stopped");
+    },
+    attachRecentExecution(
+      take: () => RecentExecutionWindow | undefined,
+    ): boolean {
+      if (status.state !== "on" || takeRecentExecution !== undefined) {
+        return false;
+      }
+      if (typeof take !== "function") return false;
+      takeRecentExecution = take;
+      return true;
     },
   };
 
@@ -534,11 +579,8 @@ export function installErrorReporter(
         traceparent: trace?.value ?? null,
         occurredAtUnixMs: now.call(Date),
       };
-      const report = scrubErrorReport(
-        raw,
-        lists,
-        currentSensitiveValues(w, sensitive),
-      );
+      const holes = currentSensitiveValues(w, sensitive);
+      const report = scrubErrorReport(raw, lists, holes);
       // The same error raised again (a handler that throws on every click)
       // is one report.
       const key = JSON.stringify([
@@ -550,6 +592,19 @@ export function installErrorReporter(
       if (seen.has(key)) return;
       seen.add(key);
       status.captured++;
+      // The error freezes the ring: its window goes with this report,
+      // scrubbed by the same holes, before the consent callback sees it.
+      if (takeRecentExecution !== undefined) {
+        let recent: RecentExecutionWindow | undefined;
+        try {
+          recent = takeRecentExecution();
+        } catch {
+          recent = undefined;
+        }
+        if (recent !== undefined) {
+          report.recent_execution = scrubRecentExecution(recent, holes);
+        }
+      }
       ask(report);
     };
 

@@ -33,12 +33,8 @@
 // representation on the wire (one event per line); the daemon translates
 // to the CTFS split-binary / CBOR-Zstd encoding before persisting.
 
-export type EncodedValue = {
-  /** Mirrors `ValueRecord` — primitive or compound rendering. */
-  value: unknown;
-  /** `TypeKind` tag from the trace-format spec. */
-  typeKind: string;
-};
+export type { EncodedValue } from "./value-encoding.js";
+import type { EncodedValue } from "./value-encoding.js";
 
 /** `Path` interning event — declares a new source path. */
 export interface PathEvent {
@@ -404,149 +400,10 @@ export function resolveManifest(
 
 // ── Value encoding ───────────────────────────────────────────────────────
 //
-// We re-use the same encoding rules as `@codetracer/runtime` (depth-limited,
-// circular-reference-safe).  Duplicated here so the browser bundle does
-// not have to pull in the Node runtime (which has `node:fs` imports at
-// module top-level).
-
-const MAX_STRING_LENGTH = 1000;
-const DEFAULT_MAX_DEPTH = 5;
-const DEFAULT_MAX_SIZE = 100;
-
-export interface EncodeValueOptions {
-  maxDepth?: number;
-  maxSize?: number;
-}
-
-export function encodeValue(
-  value: unknown,
-  options?: EncodeValueOptions,
-): EncodedValue {
-  const maxDepth = options?.maxDepth ?? DEFAULT_MAX_DEPTH;
-  const maxSize = options?.maxSize ?? DEFAULT_MAX_SIZE;
-  const seen = new WeakSet<object>();
-  return encodeInner(value, 0, maxDepth, maxSize, seen);
-}
-
-function encodeInner(
-  value: unknown,
-  depth: number,
-  maxDepth: number,
-  maxSize: number,
-  seen: WeakSet<object>,
-): EncodedValue {
-  try {
-    if (value === undefined || value === null) {
-      return { value: null, typeKind: "None" };
-    }
-    switch (typeof value) {
-      case "boolean":
-        return { value, typeKind: "Bool" };
-      case "number":
-        if (Number.isNaN(value)) return { value: "NaN", typeKind: "Raw" };
-        if (!Number.isFinite(value)) {
-          return {
-            value: value > 0 ? "Infinity" : "-Infinity",
-            typeKind: "Raw",
-          };
-        }
-        return Number.isInteger(value)
-          ? { value, typeKind: "Int" }
-          : { value, typeKind: "Float" };
-      case "string": {
-        const truncated =
-          value.length > MAX_STRING_LENGTH
-            ? value.slice(0, MAX_STRING_LENGTH)
-            : value;
-        return { value: truncated, typeKind: "String" };
-      }
-      case "bigint":
-        return { value: value.toString(), typeKind: "BigInt" };
-      case "symbol":
-        return { value: value.toString(), typeKind: "Raw" };
-      case "function":
-        return {
-          value: (value as { name?: string }).name || "anonymous",
-          typeKind: "FunctionKind",
-        };
-      case "object":
-        return encodeObject(value as object, depth, maxDepth, maxSize, seen);
-      default:
-        return { value: typeof value, typeKind: "Raw" };
-    }
-  } catch {
-    return { value: "[encoding error]", typeKind: "Raw" };
-  }
-}
-
-function encodeObject(
-  obj: object,
-  depth: number,
-  maxDepth: number,
-  maxSize: number,
-  seen: WeakSet<object>,
-): EncodedValue {
-  if (seen.has(obj)) return { value: "[circular]", typeKind: "Raw" };
-  if (depth >= maxDepth) return { value: "[depth limit]", typeKind: "Raw" };
-  seen.add(obj);
-  try {
-    if (obj instanceof Date) {
-      return { value: obj.toISOString(), typeKind: "Raw" };
-    }
-    if (obj instanceof RegExp) {
-      return { value: obj.toString(), typeKind: "Raw" };
-    }
-    if (obj instanceof Error) {
-      return { value: obj.message, typeKind: "Error" };
-    }
-    if (Array.isArray(obj)) {
-      const total = obj.length;
-      const limit = Math.min(total, maxSize);
-      const elements: EncodedValue[] = [];
-      for (let i = 0; i < limit; i++) {
-        elements.push(encodeInner(obj[i], depth + 1, maxDepth, maxSize, seen));
-      }
-      if (total > maxSize) {
-        elements.push({
-          value: `[... ${total - maxSize} more]`,
-          typeKind: "Raw",
-        });
-      }
-      return { value: elements, typeKind: "Seq" };
-    }
-    let keys: string[];
-    try {
-      keys = Object.keys(obj);
-    } catch {
-      return { value: "[object]", typeKind: "Raw" };
-    }
-    const total = keys.length;
-    const limit = Math.min(total, maxSize);
-    const fields: Array<{ name: string; value: EncodedValue }> = [];
-    for (let i = 0; i < limit; i++) {
-      const key = keys[i];
-      let val: unknown;
-      try {
-        val = (obj as Record<string, unknown>)[key];
-      } catch {
-        val = "[access error]";
-      }
-      fields.push({
-        name: key,
-        value: encodeInner(val, depth + 1, maxDepth, maxSize, seen),
-      });
-    }
-    if (total > maxSize) {
-      fields.push({
-        name: `[... ${total - maxSize} more]`,
-        value: { value: null, typeKind: "None" },
-      });
-    }
-    return { value: { fields }, typeKind: "Struct" };
-  } finally {
-    seen.delete(obj);
-  }
-}
+// In its own module (`value-encoding.ts`), so the recent-execution ring can
+// encode values by the same rules without importing this module.
+export { type EncodeValueOptions, encodeValue } from "./value-encoding.js";
+import { encodeValue } from "./value-encoding.js";
 
 // ── Runtime ──────────────────────────────────────────────────────────────
 
@@ -939,3 +796,10 @@ export * from "./batch-transport.js";
 export * from "./error-report.js";
 export * from "./trace-context.js";
 export * from "./error-frames.js";
+
+// ── Recent execution, for sites that do not record at the boundary ──────
+//
+// The opt-in ring of the steps the page executed most recently, installed as
+// the page's `__ct` in place of the streaming runtime above, frozen by the
+// error reporter's trigger and sent, scrubbed, with that error's report.
+export * from "./recent-execution.js";

@@ -1,0 +1,1112 @@
+/**
+ * The recent-execution ring (`packages/runtime-browser/src/recent-execution.ts`):
+ * the opt-in, bounded in-memory buffer of the steps an instrumented page
+ * executed most recently, for a site that does not record at the boundary.
+ * The error reporter's trigger (`error-report.ts`) freezes it, and the window
+ * it held goes, scrubbed, with that error's report.
+ *
+ * Unit tests pin the bounds (events, bytes, age), the freeze, the value
+ * encoding's limits and the window's scrubbing. The end-to-end cases run in
+ * real headless Chromium against a real page whose own script was
+ * instrumented by the shipped instrumenter and whose `__ct` is the ring:
+ *
+ * - `e2e_browser_ring_buffer_upload_is_scrubbed`: with the ring enabled and
+ *   consent given, a click whose handler throws (after a password was typed)
+ *   uploads one report whose window holds the steps that led to the throw,
+ *   resolved to their source lines through the instrumenter's manifest, and
+ *   where the password was recorded (an assignment, an argument, an object's
+ *   field) the window carries a placeholder, never the password.
+ * - Its falsifier, built in: the same page with the window's scrubber
+ *   removed (a mutation of the shipped module applied as the page's bundle
+ *   is built) uploads the password. It must keep showing the leak.
+ * - Its negative control: on a page the boundary shim records (installed by
+ *   the shipped injector, and shown to be recording), the ring refuses to
+ *   start and the error's report carries no window. Its falsifier, built in:
+ *   with the ring's boundary-recorder test removed, the same page ships a
+ *   window, so the control discriminates.
+ * - The other gates: the ring disabled, consent refused, Do Not Track; and
+ *   the bounds in a real page: the age bound drops the steps of a page's
+ *   load that ran longer ago than it, and the count bound keeps exactly the
+ *   newest events.
+ *
+ * Mocks: none of the browser, the instrumenter or the page's code. One
+ * stand-in: the test's server receives the uploads at `POST /reports`,
+ * because no ingest route accepts browser error reports yet; it records
+ * each request as received and answers 204, which is all the reporter reads
+ * of an answer.
+ *
+ * Needs headless Chromium and playwright-core (`PLAYWRIGHT_CORE_PATH`,
+ * `PLAYWRIGHT_BROWSERS_PATH`), which the dev shell provides; without them the
+ * end-to-end cases fail, naming the shell, rather than skip.
+ */
+
+import * as fs from "node:fs";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import * as esbuild from "esbuild";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { instrument } from "../../packages/instrumenter/src/index.js";
+import type { ManifestSlice } from "../../packages/instrumenter/src/index.js";
+import { injectBoundaryShim } from "../../packages/boundary-shim/src/index.js";
+import { HOLE_TOKEN } from "../../packages/boundary-format/src/index.js";
+import type { BrowserErrorReport } from "../../packages/runtime-browser/src/error-report.js";
+import {
+  RECENT_EXECUTION_SCHEMA,
+  RING_LIMITS,
+  type RecentExecutionWindow,
+  type WindowEvent,
+  createRecentExecutionBuffer,
+  encodeRingValue,
+  ringBounds,
+  scrubRecentExecution,
+} from "../../packages/runtime-browser/src/recent-execution.js";
+import {
+  type Browser,
+  type Page,
+  REPO_ROOT,
+  loadPlaywright,
+} from "../boundary/harness.js";
+
+const FIXTURE = path.join(__dirname, "fixtures", "recent-execution");
+const RING_SRC = path.join(
+  REPO_ROOT,
+  "packages",
+  "runtime-browser",
+  "src",
+  "recent-execution.ts",
+);
+
+/** What the visitor types into the password field. */
+const PASSWORD = "Tr0ub4dor&3-horse";
+/** A bearer token the page's code puts into a header string. */
+const TOKEN =
+  "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ2aXNpdG9yIn0.c2lnbmF0dXJlLXNpZ24";
+
+// ── Unit: the buffer, its bounds and the freeze ─────────────────────────
+
+/** A clock the test moves by hand. */
+function manualClock(start = 1000): { now: () => number; at: number } {
+  const c = {
+    at: start,
+    now: () => c.at,
+  };
+  return c;
+}
+
+const stepsOf = (w: RecentExecutionWindow): number[] =>
+  w.events
+    .filter((e): e is WindowEvent & { kind: "Step" } => e.kind === "Step")
+    .map((e) => e.siteId);
+
+describe("recent-execution ring: bounds and freeze", () => {
+  it("clamps the configured bounds to the documented ranges", () => {
+    expect(ringBounds({})).toEqual({
+      maxEvents: RING_LIMITS.maxEvents.default,
+      maxAgeMs: RING_LIMITS.maxAgeMs.default,
+      maxBytes: RING_LIMITS.maxBytes.default,
+    });
+    expect(ringBounds({ maxEvents: 1, maxAgeMs: 1, maxBytes: 1 })).toEqual({
+      maxEvents: RING_LIMITS.maxEvents.min,
+      maxAgeMs: RING_LIMITS.maxAgeMs.min,
+      maxBytes: RING_LIMITS.maxBytes.min,
+    });
+    expect(
+      ringBounds({ maxEvents: 1e9, maxAgeMs: 1e9, maxBytes: 1e12 }),
+    ).toEqual({
+      maxEvents: RING_LIMITS.maxEvents.max,
+      maxAgeMs: RING_LIMITS.maxAgeMs.max,
+      maxBytes: RING_LIMITS.maxBytes.max,
+    });
+    // Not a number: the default, never NaN or Infinity.
+    expect(
+      ringBounds({
+        maxEvents: Number.NaN,
+        maxAgeMs: Infinity,
+        maxBytes: "4096" as unknown as number,
+      }),
+    ).toEqual({
+      maxEvents: RING_LIMITS.maxEvents.default,
+      maxAgeMs: RING_LIMITS.maxAgeMs.default,
+      maxBytes: RING_LIMITS.maxBytes.default,
+    });
+    // Fractions are floored.
+    expect(ringBounds({ maxEvents: 100.9 }).maxEvents).toBe(100);
+  });
+
+  it("keeps the newest maxEvents events and counts the rest as dropped", () => {
+    const clock = manualClock();
+    const buf = createRecentExecutionBuffer(
+      ringBounds({ maxEvents: 16 }),
+      clock.now,
+    );
+    for (let i = 0; i < 100; i++) buf.step(i);
+    expect(buf.size).toBe(16);
+    const w = buf.take();
+    expect(w.schema).toBe(RECENT_EXECUTION_SCHEMA);
+    expect(stepsOf(w)).toEqual(Array.from({ length: 16 }, (_, k) => 84 + k));
+    expect(w.dropped).toBe(84);
+    expect(w.max_events).toBe(16);
+  });
+
+  it("drops events older than maxAgeMs, measured back from the freeze", () => {
+    const clock = manualClock();
+    const buf = createRecentExecutionBuffer(
+      ringBounds({ maxAgeMs: 1000 }),
+      clock.now,
+    );
+    buf.step(1); // t = 1000
+    clock.at += 400;
+    buf.step(2); // t = 1400
+    clock.at += 700;
+    buf.step(3); // t = 2100: step 1 is now 1100 ms old
+    clock.at += 200; // freeze at 2300: step 2 is 900 ms old
+    const w = buf.take();
+    expect(stepsOf(w)).toEqual([2, 3]);
+    expect(w.dropped).toBe(1);
+    // `ago_ms`: how long before the freeze, oldest first.
+    expect(w.events.map((e) => e.ago_ms)).toEqual([900, 200]);
+  });
+
+  it("keeps the window within maxBytes of JSON, dropping the oldest", () => {
+    const clock = manualClock();
+    const bounds = ringBounds({ maxBytes: 4096 });
+    const buf = createRecentExecutionBuffer(bounds, clock.now);
+    const big = "x".repeat(200);
+    for (let i = 0; i < 200; i++) buf.write(i, `${i}:${big}`);
+    expect(buf.bytes).toBeLessThanOrEqual(4096);
+    const w = buf.take();
+    expect(w.dropped).toBeGreaterThan(0);
+    expect(w.events.length + w.dropped).toBe(200);
+    // The window as uploaded is within the bound (UTF-8 bytes of its events).
+    const bytes = Buffer.byteLength(JSON.stringify(w.events), "utf8");
+    expect(bytes).toBeLessThanOrEqual(4096);
+    // The newest event is the last one written.
+    const last = w.events[w.events.length - 1];
+    expect(last.kind).toBe("Assignment");
+    expect((last as { siteId: number }).siteId).toBe(199);
+  });
+
+  it("an event larger than the byte bound on its own is never kept", () => {
+    const clock = manualClock();
+    const buf = createRecentExecutionBuffer(
+      ringBounds({ maxBytes: 4096 }),
+      clock.now,
+    );
+    buf.step(1);
+    // Twenty-four strings of 256 code units, three UTF-8 bytes each.
+    const huge = Array.from({ length: 8 }, () =>
+      Array.from({ length: 3 }, () => "€".repeat(256)),
+    );
+    buf.write(2, huge);
+    buf.step(3);
+    const w = buf.take();
+    expect(stepsOf(w)).toEqual([1, 3]);
+    expect(w.dropped).toBe(1);
+  });
+
+  it("the freeze empties the ring: each event is uploaded at most once", () => {
+    const clock = manualClock();
+    const buf = createRecentExecutionBuffer(ringBounds({}), clock.now);
+    buf.step(1);
+    buf.step(2);
+    expect(stepsOf(buf.take())).toEqual([1, 2]);
+    buf.step(3);
+    const second = buf.take();
+    expect(stepsOf(second)).toEqual([3]);
+    expect(second.dropped).toBe(0);
+    expect(buf.take().events).toEqual([]);
+  });
+
+  it("records calls, returns, assignments and values, in order", () => {
+    const clock = manualClock();
+    const buf = createRecentExecutionBuffer(ringBounds({}), clock.now);
+    buf.enter(4, ["a", 1]);
+    buf.write(5, { k: true });
+    buf.value("v", 2.5);
+    buf.ret(4, null);
+    const w = buf.take();
+    expect(w.events.map((e) => e.kind)).toEqual([
+      "Call",
+      "Assignment",
+      "Value",
+      "Return",
+    ]);
+    expect(w.events[0]).toMatchObject({
+      fnId: 4,
+      args: [
+        { value: "a", typeKind: "String" },
+        { value: 1, typeKind: "Int" },
+      ],
+    });
+    expect(w.events[3]).toMatchObject({
+      fnId: 4,
+      returnValue: { value: null, typeKind: "None" },
+    });
+  });
+});
+
+describe("recent-execution ring: value encoding limits", () => {
+  it("cuts strings, depth, entries and arguments", () => {
+    const s = encodeRingValue("y".repeat(1000));
+    expect((s.value as string).length).toBe(RING_LIMITS.maxString);
+    const deep = encodeRingValue({ a: { b: { c: { d: 1 } } } });
+    expect(JSON.stringify(deep)).toContain("[depth limit]");
+    expect(JSON.stringify(deep)).not.toContain('"d"');
+    const wide = encodeRingValue(Array.from({ length: 50 }, (_, i) => i));
+    expect((wide.value as unknown[]).length).toBe(
+      RING_LIMITS.maxEntries + 1, // the entries kept, then "[... n more]"
+    );
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0);
+    buf.enter(
+      1,
+      Array.from({ length: 20 }, (_, i) => i),
+    );
+    const call = buf.take().events[0] as { args: unknown[] };
+    expect(call.args.length).toBe(RING_LIMITS.maxArgs);
+  });
+
+  it("never throws on a hostile value", () => {
+    const hostile = new Proxy(
+      {},
+      {
+        ownKeys() {
+          throw new Error("no keys");
+        },
+      },
+    );
+    expect(() => encodeRingValue(hostile)).not.toThrow();
+    const getter = {
+      get boom(): number {
+        throw new Error("getter");
+      },
+    };
+    expect(JSON.stringify(encodeRingValue(getter))).toContain("[access error]");
+  });
+});
+
+describe("recent-execution ring: the window's scrubbing", () => {
+  const window = (): RecentExecutionWindow => {
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0);
+    buf.step(1);
+    buf.write(2, PASSWORD);
+    buf.write(3, `Bearer ${TOKEN}`);
+    buf.enter(4, [PASSWORD, `user=${encodeURIComponent(PASSWORD)}`]);
+    buf.write(5, { user: "visitor", secret: "not-the-password", note: "ok" });
+    buf.value("apiKey", "plain-looking");
+    buf.write(6, "Zk3q9XbT2mWv7LpR4sYd8NcH");
+    buf.ret(4, "nothing to hide");
+    return buf.take();
+  };
+
+  it("holes sensitive values in every encoded form, wherever they are", () => {
+    const scrubbed = scrubRecentExecution(window(), [PASSWORD]);
+    const text = JSON.stringify(scrubbed);
+    expect(text).not.toContain(PASSWORD);
+    expect(text).not.toContain(encodeURIComponent(PASSWORD));
+    const ev = scrubbed.events;
+    expect(ev[1]).toMatchObject({ value: { value: HOLE_TOKEN } });
+    expect(ev[3]).toMatchObject({
+      args: [{ value: HOLE_TOKEN }, { value: `user=${HOLE_TOKEN}` }],
+    });
+  });
+
+  it("redacts credentials: bearer tokens, secret-named keys, token-shaped strings", () => {
+    const scrubbed = scrubRecentExecution(window(), []);
+    const text = JSON.stringify(scrubbed);
+    expect(text).not.toContain(TOKEN);
+    expect(text).not.toContain("not-the-password");
+    expect(text).not.toContain("plain-looking");
+    expect(text).not.toContain("Zk3q9XbT2mWv7LpR4sYd8NcH");
+    const ev = scrubbed.events;
+    expect(ev[2]).toMatchObject({ value: { value: "Bearer <secret>" } });
+    // An object's secret-named field: its value, whatever it looks like.
+    const fields = (
+      ev[4] as {
+        value: { value: { fields: { name: string; value: unknown }[] } };
+      }
+    ).value.value.fields;
+    expect(fields.find((f) => f.name === "secret")?.value).toEqual({
+      value: "<secret>",
+      typeKind: "Raw",
+    });
+    // Its other fields as recorded.
+    expect(fields.find((f) => f.name === "note")?.value).toEqual({
+      value: "ok",
+      typeKind: "String",
+    });
+    expect(ev[5]).toMatchObject({
+      name: "apiKey",
+      value: { value: "<secret>", typeKind: "Raw" },
+    });
+    expect(ev[6]).toMatchObject({ value: { value: "<token>" } });
+    // What is not a credential is kept as recorded.
+    expect(ev[7]).toMatchObject({
+      returnValue: { value: "nothing to hide", typeKind: "String" },
+    });
+  });
+
+  it("does not change the window it is given", () => {
+    const w = window();
+    const before = JSON.stringify(w);
+    scrubRecentExecution(w, [PASSWORD]);
+    expect(JSON.stringify(w)).toBe(before);
+  });
+});
+
+// ── End to end ──────────────────────────────────────────────────────────
+
+/** A mutation of the shipped ring module: one exact replacement, or the build fails. */
+interface Mutation {
+  find: string;
+  replace: string;
+}
+
+/**
+ * The page's bundle (`fixtures/recent-execution/entry.ts`: the shipped
+ * reporter and ring), with `mutation` applied to `recent-execution.ts` (the
+ * falsifiers). A mutation whose text is not found exactly once fails the
+ * build, so a falsifier can never pass by mutating nothing.
+ */
+async function buildBundle(mutation?: Mutation): Promise<string> {
+  const plugins: esbuild.Plugin[] =
+    mutation === undefined
+      ? []
+      : [
+          {
+            name: "mutate-recent-execution",
+            setup(build) {
+              build.onLoad({ filter: /recent-execution\.ts$/ }, (args) => {
+                if (path.resolve(args.path) !== RING_SRC) return undefined;
+                const src = fs.readFileSync(args.path, "utf8");
+                const count = src.split(mutation.find).length - 1;
+                if (count !== 1) {
+                  throw new Error(
+                    `mutation text found ${count} times in recent-execution.ts, expected once`,
+                  );
+                }
+                return {
+                  contents: src.replace(mutation.find, mutation.replace),
+                  loader: "ts",
+                };
+              });
+            },
+          },
+        ];
+  const r = await esbuild.build({
+    entryPoints: [path.join(FIXTURE, "entry.ts")],
+    write: false,
+    bundle: true,
+    format: "iife",
+    platform: "browser",
+    target: "es2020",
+    logLevel: "warning",
+    plugins,
+  });
+  return r.outputFiles[0].text;
+}
+
+/** The page's own script, instrumented by the shipped instrumenter. */
+interface InstrumentedApp {
+  source: string;
+  code: string;
+  manifest: ManifestSlice;
+  /** The 1-based line of the source line carrying `marker`. */
+  lineOf(marker: string): number;
+}
+
+function instrumentApp(): InstrumentedApp {
+  const source = fs.readFileSync(path.join(FIXTURE, "app.js"), "utf8");
+  const { code, manifestSlice } = instrument(source, { filename: "app.js" });
+  const lines = source.split("\n");
+  return {
+    source,
+    code,
+    manifest: manifestSlice,
+    lineOf(marker: string): number {
+      const hits = lines
+        .map((l, i) => (l.includes(marker) ? i + 1 : 0))
+        .filter((n) => n > 0);
+      if (hits.length !== 1) {
+        throw new Error(
+          `marker ${marker} is on ${hits.length} lines of app.js`,
+        );
+      }
+      return hits[0];
+    },
+  };
+}
+
+/** One upload the server received. */
+interface Upload {
+  cookie: string | undefined;
+  authorization: string | undefined;
+  referer: string | undefined;
+  contentType: string | undefined;
+  body: string;
+  report: BrowserErrorReport;
+}
+
+/** How a case's page is configured (the server's query). */
+interface PageConfig {
+  ring?: "on" | "off";
+  consent?: "yes" | "no" | "none";
+  maxAgeMs?: number;
+  maxEvents?: number;
+  warm?: number;
+}
+
+/** The page: the bundle, the reporter and the ring first, the app last. */
+function pageHtml(config: PageConfig): string {
+  const consent =
+    config.consent === "no"
+      ? "function (r) { window.__shown.push(r); return false; }"
+      : config.consent === "none"
+        ? "undefined"
+        : "function (r) { window.__shown.push(r); return true; }";
+  const ring: Record<string, unknown> = { enabled: config.ring !== "off" };
+  if (config.maxAgeMs !== undefined) ring.maxAgeMs = config.maxAgeMs;
+  if (config.maxEvents !== undefined) ring.maxEvents = config.maxEvents;
+  // The configuration is the test's own, but it still goes into a script as
+  // JSON with `<` escaped, never as text pasted into the page.
+  const ringJson = JSON.stringify(ring).replace(/</g, "\\u003c");
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>recent-execution fixture</title>
+<script src="/ring.js"></script>
+<script>
+  window.__shown = [];
+  window.__reporter = CtRing.installErrorReporter({
+    enabled: true,
+    endpoint: "/reports",
+    consent: ${consent},
+  });
+  var ringOptions = ${ringJson};
+  ringOptions.reporter = window.__reporter;
+  window.__ring = CtRing.installRecentExecutionRing(ringOptions);
+</script>
+</head>
+<body>
+<input id="pw" type="password">
+<button id="boom">boom</button>
+<script src="/app.js"></script>
+</body>
+</html>
+`;
+}
+
+/** One running server: a bundle (shipped or mutated) and its uploads. */
+interface Server {
+  origin: string;
+  uploads: Upload[];
+  stop(): Promise<void>;
+}
+
+const MAX_BODY = 2 * 1024 * 1024;
+
+function startServer(bundle: string, app: InstrumentedApp): Promise<Server> {
+  const uploads: Upload[] = [];
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://fixture");
+    if (req.method === "POST" && url.pathname === "/reports") {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      req.on("data", (c: Buffer) => {
+        size += c.length;
+        if (size <= MAX_BODY) chunks.push(c);
+      });
+      req.on("end", () => {
+        if (size > MAX_BODY) {
+          res.writeHead(413).end();
+          return;
+        }
+        const body = Buffer.concat(chunks).toString("utf8");
+        uploads.push({
+          cookie: req.headers.cookie,
+          authorization: req.headers.authorization,
+          referer: req.headers.referer,
+          contentType: req.headers["content-type"],
+          body,
+          report: JSON.parse(body) as BrowserErrorReport,
+        });
+        res.writeHead(204).end();
+      });
+      return;
+    }
+    if (req.method !== "GET") {
+      res.writeHead(405).end();
+      return;
+    }
+    const send = (type: string, text: string): void => {
+      res.writeHead(200, {
+        "Content-Type": `${type}; charset=utf-8`,
+        "Cache-Control": "no-store",
+        // The page sets a cookie, so an upload that carried one would show.
+        "Set-Cookie": "session=s3cr3t-session-cookie; Path=/",
+      });
+      res.end(text);
+    };
+    const q = url.searchParams;
+    const num = (k: string): number | undefined =>
+      q.has(k) ? Number(q.get(k)) : undefined;
+    const config: PageConfig = {
+      ring: q.get("ring") === "off" ? "off" : "on",
+      consent: (q.get("consent") as PageConfig["consent"]) ?? "yes",
+      maxAgeMs: num("maxAgeMs"),
+      maxEvents: num("maxEvents"),
+    };
+    switch (url.pathname) {
+      case "/page":
+        return send("text/html", pageHtml(config));
+      case "/shim-page":
+        // The same page, recorded at the boundary: the shipped injector puts
+        // the shim's bootstrap first in the head (it keeps its log in the
+        // page, having no ingest to send it to).
+        return send("text/html", injectBoundaryShim(pageHtml(config)));
+      case "/ring.js":
+        return send("text/javascript", bundle);
+      case "/app.js":
+        return send("text/javascript", app.code);
+      default:
+        res.writeHead(404).end();
+    }
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      resolve({
+        origin: `http://127.0.0.1:${port}`,
+        uploads,
+        stop: () =>
+          new Promise<void>((r) => {
+            server.closeAllConnections();
+            server.close(() => r());
+          }),
+      });
+    });
+  });
+}
+
+async function waitFor(cond: () => boolean, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (cond()) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return cond();
+}
+
+/** The reporter's status, as the page reads it. */
+interface ReporterStatus {
+  state: string;
+  reason: string | undefined;
+  captured: number;
+  sent: number;
+  accepted: number;
+  declined: number;
+  failed: number;
+}
+
+/** The ring's status, as the page reads it. */
+interface RingStatus {
+  state: string;
+  reason: string | undefined;
+  recorded: number;
+  frozen: number;
+}
+
+/** How long a case waits for an upload that must not come. */
+const NO_UPLOAD_GRACE_MS = 1500;
+
+interface CaseResult {
+  reporter: ReporterStatus;
+  ring: RingStatus;
+  shown: BrowserErrorReport[];
+  uploads: Upload[];
+  page: Page;
+  close(): Promise<void>;
+}
+
+/**
+ * Open `route` (with `caseId` and `config` as its query) in a fresh context,
+ * with `initScript` run before the page's own scripts; wait `pauseMs`, type
+ * the password, click the button whose handler throws, and return what the
+ * reporter and the ring did and what the server received for the case.
+ */
+async function runCase(
+  browser: Browser,
+  s: Server,
+  caseId: string,
+  config: PageConfig,
+  options: {
+    route?: "/page" | "/shim-page";
+    initScript?: string;
+    pauseMs?: number;
+    expectUpload?: boolean;
+  } = {},
+): Promise<CaseResult> {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  page.on("pageerror", () => undefined);
+  if (options.initScript !== undefined) {
+    await page.addInitScript({ content: options.initScript });
+  }
+  const q = new URLSearchParams({ case: caseId });
+  for (const [k, v] of Object.entries(config)) {
+    if (v !== undefined) q.set(k, String(v));
+  }
+  await page.goto(`${s.origin}${options.route ?? "/page"}?${q.toString()}`);
+  await page.evaluate((token) => {
+    (window as unknown as { __token: string }).__token = token;
+  }, TOKEN);
+  if (options.pauseMs !== undefined) {
+    await new Promise((r) => setTimeout(r, options.pauseMs));
+  }
+  await page.type("#pw", PASSWORD);
+  await page.click("#boom");
+  const forCase = (): Upload[] =>
+    s.uploads.filter(
+      (u) => new URL(u.report.page_url).searchParams.get("case") === caseId,
+    );
+  if (options.expectUpload === false) {
+    await new Promise((r) => setTimeout(r, NO_UPLOAD_GRACE_MS));
+  } else {
+    await waitFor(() => forCase().length >= 1, 10_000);
+  }
+  const read = () =>
+    page.evaluate(() => {
+      const w = window as unknown as {
+        __reporter: { status(): unknown };
+        __ring: { status(): unknown };
+        __shown: unknown[];
+      };
+      return {
+        reporter: w.__reporter.status() as ReporterStatus,
+        ring: w.__ring.status() as RingStatus,
+        shown: w.__shown as BrowserErrorReport[],
+      };
+    });
+  let seen = await read();
+  // The server writes an upload down before it answers, so the page may
+  // not have read the answer yet.
+  const end = Date.now() + 10_000;
+  while (
+    Date.now() < end &&
+    seen.reporter.accepted + seen.reporter.failed < seen.reporter.sent
+  ) {
+    await new Promise((r) => setTimeout(r, 50));
+    seen = await read();
+  }
+  return {
+    ...seen,
+    uploads: forCase(),
+    page,
+    close: () => context.close(),
+  };
+}
+
+/** The source line of each step of `w`, through the manifest. */
+function stepLines(app: InstrumentedApp, w: RecentExecutionWindow): number[] {
+  return w.events
+    .filter((e): e is WindowEvent & { kind: "Step" } => e.kind === "Step")
+    .map((e) => {
+      const site = app.manifest.sites[e.siteId];
+      expect(site, `site ${e.siteId} is in the manifest`).toBeDefined();
+      expect(site.kind).toBe("step");
+      return site.line;
+    });
+}
+
+/** The names of the functions entered in `w`, in order. */
+function callNames(app: InstrumentedApp, w: RecentExecutionWindow): string[] {
+  return w.events
+    .filter((e): e is WindowEvent & { kind: "Call" } => e.kind === "Call")
+    .map((e) => app.manifest.functions[e.fnId].name);
+}
+
+/** The assignment of `target` in `w` (the last one), through the manifest. */
+function assignmentOf(
+  app: InstrumentedApp,
+  w: RecentExecutionWindow,
+  target: string,
+): (WindowEvent & { kind: "Assignment" }) | undefined {
+  return w.events
+    .filter(
+      (e): e is WindowEvent & { kind: "Assignment" } =>
+        e.kind === "Assignment" &&
+        (app.manifest.sites[e.siteId] as { target?: string }).target === target,
+    )
+    .pop();
+}
+
+/** Whether `needle` occurs in order (not necessarily adjacent) in `hay`. */
+function inOrder(hay: readonly number[], needle: readonly number[]): boolean {
+  let k = 0;
+  for (const x of hay) if (k < needle.length && x === needle[k]) k++;
+  return k === needle.length;
+}
+
+/** The password in any form a page or an encoder might have written it. */
+function leaksPassword(text: string): boolean {
+  return [
+    PASSWORD,
+    encodeURIComponent(PASSWORD),
+    JSON.stringify(PASSWORD).slice(1, -1),
+  ].some((f) => text.includes(f));
+}
+
+describe("recent-execution ring (real Chromium, an instrumented page)", () => {
+  let browser: Browser;
+  let app: InstrumentedApp;
+  let shipped: Server;
+
+  beforeAll(async () => {
+    browser = await loadPlaywright().chromium.launch({ headless: true });
+    app = instrumentApp();
+    // Vacuity guard: the page's code is instrumented and calls `__ct`.
+    expect(app.code).toContain("__ct.step(");
+    expect(app.code).toContain("__ct.write(");
+    shipped = await startServer(await buildBundle(), app);
+  }, 120_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await shipped?.stop();
+  });
+
+  /**
+   * Run `f` against a server of the bundle with `mutation` applied (a
+   * falsifier). Built here, not with the shipped server, so that a mutation
+   * applied by hand to the shipped source (whose text a falsifier then
+   * cannot find) fails only the falsifiers, never the cases above them.
+   */
+  async function withMutated(
+    mutation: Mutation,
+    f: (s: Server) => Promise<void>,
+  ): Promise<void> {
+    const s = await startServer(await buildBundle(mutation), app);
+    try {
+      await f(s);
+    } finally {
+      await s.stop();
+    }
+  }
+
+  it("e2e_browser_ring_buffer_upload_is_scrubbed", async () => {
+    const r = await runCase(browser, shipped, "positive", {});
+    try {
+      expect(r.ring.state, "the ring is on").toBe("on");
+      expect(r.ring.frozen, "the error froze the ring once").toBe(1);
+      expect(r.reporter.captured).toBe(1);
+      expect(r.uploads, "exactly one upload").toHaveLength(1);
+      expect(r.reporter.accepted).toBe(1);
+      const u = r.uploads[0];
+      expect(u.contentType).toBe("application/json");
+      // The report's own fields are M75a's, unchanged by the window.
+      expect(u.report.kind).toBe("error");
+      expect(u.report.message).toBe("Uncaught Error: login failed");
+
+      const w = u.report.recent_execution;
+      expect(w, "the report carries the ring's window").toBeDefined();
+      expect(w!.schema).toBe(RECENT_EXECUTION_SCHEMA);
+      expect(w!.max_events).toBe(RING_LIMITS.maxEvents.default);
+      expect(w!.max_age_ms).toBe(RING_LIMITS.maxAgeMs.default);
+      expect(w!.max_bytes).toBe(RING_LIMITS.maxBytes.default);
+
+      // The steps that led to the throw, as the page executed them,
+      // resolved to their source lines through the manifest.
+      const lines = stepLines(app, w!);
+      const path = [
+        app.lineOf("// READ-PASSWORD"),
+        app.lineOf("// HEADER"),
+        app.lineOf("// ATTEMPT"),
+        app.lineOf("// CHECK"),
+        app.lineOf("if (candidate.length > 3)"),
+        app.lineOf("// THROW"),
+      ];
+      expect(
+        inOrder(lines, path),
+        `steps ${lines.join(",")} hold ${path.join(",")} in order`,
+      ).toBe(true);
+      expect(lines[lines.length - 1], "the last step is the throw").toBe(
+        app.lineOf("// THROW"),
+      );
+      const calls = callNames(app, w!);
+      expect(calls.slice(-2)).toEqual(["login", "checkPassword"]);
+      // The page's load ran within the default age bound: its steps are in
+      // the window too, before the click's (the positive side of the age
+      // bound's case below).
+      expect(calls).toContain("warmUp");
+      expect(calls.indexOf("warmUp")).toBeLessThan(calls.indexOf("login"));
+      // Oldest first: how long before the error never grows along the window.
+      const agos = w!.events.map((e) => e.ago_ms);
+      for (let k = 1; k < agos.length; k++) {
+        expect(agos[k]).toBeLessThanOrEqual(agos[k - 1]);
+      }
+      expect(agos.every((a) => a >= 0)).toBe(true);
+      expect(w!.dropped).toBe(0);
+
+      // The password typed during the window: only a placeholder.
+      expect(leaksPassword(u.body), "the password is not in the upload").toBe(
+        false,
+      );
+      expect(assignmentOf(app, w!, "password")?.value).toEqual({
+        value: HOLE_TOKEN,
+        typeKind: "String",
+      });
+      expect(assignmentOf(app, w!, "candidate")?.value).toEqual({
+        value: HOLE_TOKEN,
+        typeKind: "String",
+      });
+      const check = w!.events.filter(
+        (e): e is WindowEvent & { kind: "Call" } =>
+          e.kind === "Call" &&
+          app.manifest.functions[e.fnId].name === "checkPassword",
+      );
+      expect(check).toHaveLength(1);
+      expect(check[0].args[0]).toEqual({
+        value: HOLE_TOKEN,
+        typeKind: "String",
+      });
+      // The object holding it: its secret-named field redacted.
+      const attempt = assignmentOf(app, w!, "attempt")?.value as {
+        value: { fields: { name: string; value: unknown }[] };
+      };
+      expect(attempt.value.fields).toEqual([
+        { name: "user", value: { value: "visitor", typeKind: "String" } },
+        { name: "secret", value: { value: "<secret>", typeKind: "Raw" } },
+      ]);
+      // The header string the page built: its token redacted.
+      expect(u.body).not.toContain(TOKEN);
+      expect(assignmentOf(app, w!, "header")?.value).toEqual({
+        value: "Bearer <secret>",
+        typeKind: "String",
+      });
+
+      // The consent callback was shown exactly what was sent.
+      expect(r.shown).toHaveLength(1);
+      expect(JSON.stringify(r.shown[0])).toBe(u.body);
+      // And the upload carried no credentials and no referrer.
+      expect(u.cookie).toBeUndefined();
+      expect(u.authorization).toBeUndefined();
+      expect(u.referer).toBeUndefined();
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("falsifier: with the window's scrubber removed the password is uploaded", async () => {
+    await withMutated(
+      {
+        find: "return redactCredentials(holeText(text, holes));",
+        replace: "return text;",
+      },
+      async (scrubberOff) => {
+        const r = await runCase(browser, scrubberOff, "scrubber-off", {});
+        try {
+          expect(r.uploads).toHaveLength(1);
+          const w = r.uploads[0].report.recent_execution;
+          expect(w).toBeDefined();
+          expect(leaksPassword(r.uploads[0].body)).toBe(true);
+          expect(assignmentOf(app, w!, "password")?.value).toEqual({
+            value: PASSWORD,
+            typeKind: "String",
+          });
+        } finally {
+          await r.close();
+        }
+      },
+    );
+  });
+
+  it("negative control: on a page the boundary shim records, the ring refuses to start", async () => {
+    const r = await runCase(
+      browser,
+      shipped,
+      "shim",
+      {},
+      {
+        route: "/shim-page",
+      },
+    );
+    try {
+      // The recorder was there and recording (not a page where the shim
+      // failed to install, which would pass this case for free).
+      const shim = await r.page.evaluate(() => {
+        const s = (globalThis as Record<string, unknown>).__ctBoundaryShim as
+          | { protocolLevel: number; log(): Uint8Array }
+          | undefined;
+        return s === undefined
+          ? null
+          : { level: s.protocolLevel, bytes: s.log().length };
+      });
+      expect(shim, "the boundary shim is installed").not.toBeNull();
+      expect(shim!.level).toBe(0);
+      expect(shim!.bytes).toBeGreaterThan(0);
+      expect(r.ring).toMatchObject({
+        state: "off",
+        reason: "boundary-recorder",
+        recorded: 0,
+        frozen: 0,
+      });
+      // The page's instrumented code still ran (its `__ct` is inert, not
+      // missing), and its error was reported, without a window.
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0].report.message).toBe("Uncaught Error: login failed");
+      expect(r.uploads[0].report.recent_execution).toBeUndefined();
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("falsifier of the control: without the boundary-recorder test the ring ships beside the shim", async () => {
+    await withMutated(
+      {
+        find: "return activeBoundaryRecorderOf(g);",
+        replace: "return undefined;",
+      },
+      async (gateOff) => {
+        const r = await runCase(
+          browser,
+          gateOff,
+          "gate-off",
+          {},
+          {
+            route: "/shim-page",
+          },
+        );
+        try {
+          expect(r.ring.state).toBe("on");
+          expect(r.uploads).toHaveLength(1);
+          const w = r.uploads[0].report.recent_execution;
+          expect(
+            w,
+            "a window shipped beside the boundary recorder",
+          ).toBeDefined();
+          expect(stepLines(app, w!).pop()).toBe(app.lineOf("// THROW"));
+        } finally {
+          await r.close();
+        }
+      },
+    );
+  });
+
+  it("control: with the ring disabled the report carries no window", async () => {
+    const r = await runCase(browser, shipped, "ring-off", { ring: "off" });
+    try {
+      expect(r.ring).toMatchObject({ state: "off", reason: "disabled" });
+      expect(r.ring.recorded).toBe(0);
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0].report.recent_execution).toBeUndefined();
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("control: with consent refused nothing is uploaded", async () => {
+    const r = await runCase(
+      browser,
+      shipped,
+      "consent-no",
+      { consent: "no" },
+      { expectUpload: false },
+    );
+    try {
+      expect(r.ring.state).toBe("on");
+      expect(r.ring.frozen).toBe(1);
+      // The callback was shown the window it refused.
+      expect(r.shown).toHaveLength(1);
+      expect(r.shown[0].recent_execution).toBeDefined();
+      expect(r.reporter.declined).toBe(1);
+      expect(r.reporter.sent).toBe(0);
+      expect(r.uploads).toHaveLength(0);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("control: with no consent callback nothing is uploaded", async () => {
+    const r = await runCase(
+      browser,
+      shipped,
+      "consent-none",
+      { consent: "none" },
+      { expectUpload: false },
+    );
+    try {
+      expect(r.reporter.declined).toBe(1);
+      expect(r.uploads).toHaveLength(0);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("control: under Do Not Track the ring does not start", async () => {
+    const r = await runCase(
+      browser,
+      shipped,
+      "dnt",
+      {},
+      {
+        initScript:
+          "Object.defineProperty(Navigator.prototype, 'doNotTrack', { get: () => '1' });",
+        expectUpload: false,
+      },
+    );
+    try {
+      expect(r.ring).toMatchObject({ state: "off", reason: "dnt" });
+      expect(r.ring.recorded).toBe(0);
+      expect(r.uploads).toHaveLength(0);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("the age bound: steps older than maxAgeMs are not in the window", async () => {
+    // The page's load runs `warmUp`; the click comes 1.5 s later, past a
+    // 1 s bound. (The positive case above, under the default 10 s bound,
+    // shows the same load's steps in its window.)
+    const r = await runCase(
+      browser,
+      shipped,
+      "age",
+      { maxAgeMs: 1000 },
+      { pauseMs: 1500 },
+    );
+    try {
+      expect(r.uploads).toHaveLength(1);
+      const w = r.uploads[0].report.recent_execution!;
+      expect(w.max_age_ms).toBe(1000);
+      const calls = callNames(app, w);
+      expect(calls).not.toContain("warmUp");
+      expect(calls.slice(-2)).toEqual(["login", "checkPassword"]);
+      expect(w.dropped).toBeGreaterThan(0);
+      expect(w.events.every((e) => e.ago_ms <= 1000)).toBe(true);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("the count bound: the window holds exactly the newest maxEvents events", async () => {
+    const r = await runCase(browser, shipped, "count", {
+      maxEvents: 64,
+      warm: 500,
+    });
+    try {
+      expect(r.uploads).toHaveLength(1);
+      const w = r.uploads[0].report.recent_execution!;
+      expect(w.max_events).toBe(64);
+      expect(w.events).toHaveLength(64);
+      expect(w.dropped).toBeGreaterThan(500);
+      expect(stepLines(app, w).pop()).toBe(app.lineOf("// THROW"));
+      expect(leaksPassword(r.uploads[0].body)).toBe(false);
+    } finally {
+      await r.close();
+    }
+  });
+});

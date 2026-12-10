@@ -272,6 +272,32 @@ const SECRET_WORDS = [
   "signature",
 ];
 
+// The alternatives of the scans below, each a regular expression source
+// with its named groups. Every alternative is linear in its input (no nested
+// quantifier can backtrack over the same text twice).
+/** A URL with a scheme. */
+const URL_ALT = String.raw`(?<url>(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]{0,31}:\/\/[^\s"'\x60<>]+)`;
+/** A quoted run (double, single or backtick quotes). */
+const QUOTED_ALT = String.raw`(?<str>"[^"\n]*(?:"|(?=\n)|$)|(?<!\w)'[^'\n]*(?:'|(?=\n)|$)|\x60[^\x60\n]*(?:\x60|(?=\n)|$))`;
+/** The value of a secret-named key (`password=…`, `api_key: …`), the key and separator kept. */
+const SECRET_PAIR_ALT = String.raw`(?<skey>(?<![A-Za-z0-9_.\-])[A-Za-z0-9_.\-]{0,64}?(?:${SECRET_WORDS.join("|")})[A-Za-z0-9_\-]{0,64})(?<ssep>[\t ]{0,16}[=:][\t ]{0,16})(?<sval>"[^"\n]*"?|'[^'\n]*'?|(?:(?:bearer|basic)[\t ]+)?[^\s,;&)\]}]+)`;
+/** The credential after `Bearer` or `Basic`. */
+const BEARER_ALT = String.raw`(?<bkey>(?<![A-Za-z0-9_])(?:bearer|basic))(?<bsep>[\t ]+)(?<bval>(?=[A-Za-z0-9._~+/=\-]*[0-9._~+/=\-])[A-Za-z0-9._~+/=\-]{8,})`;
+/** A JWT, or a vendor key format (Stripe, GitHub, Slack, AWS, GitLab, CodeTracer CI, Google). */
+const KNOWN_TOKEN_ALT = String.raw`(?<tok1>(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*|eyJ[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]+){0,2}|\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|\bgh[pousr]_[A-Za-z0-9]{16,}|\bgithub_pat_[A-Za-z0-9_]{16,}|\bxox[abposr]-[A-Za-z0-9\-]{8,}|\bAKIA[0-9A-Z]{16}\b|\bglpat-[A-Za-z0-9_\-]{16,}|\bct_ci_[A-Za-z0-9_\-]{8,}|\bAIza[A-Za-z0-9_\-]{30,})`;
+/** A UUID. */
+const UUID_ALT = String.raw`(?<uuid>\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b)`;
+/** An e-mail address. */
+const EMAIL_ALT = String.raw`(?<email>(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,255}\.[A-Za-z]{2,63})`;
+/** A file-system path (POSIX, Windows drive or UNC). */
+const PATH_ALT = String.raw`(?<path>(?<![\w.:/~\\\-])(?:~|\/[\w.\-~@+%=$]+)(?:\/[\w.\-~@+%=$]+)+\/?|\b[A-Za-z]:[\\/][\w.\-~@+%=$]+(?:[\\/][\w.\-~@+%=$]+)*[\\/]?|(?<![\w\\])\\\\[\w.\-$]+(?:\\[\w.\-~@+%=$]+)+)`;
+/** A hexadecimal token. */
+const HEX_ALT = String.raw`(?<hex>\b0[xX][0-9A-Fa-f]+\b|\b(?=[0-9A-Fa-f]*[0-9])(?=[0-9A-Fa-f]*[A-Fa-f])[0-9A-Fa-f]{8,}\b)`;
+/** Any other long mixed token of letters and digits. */
+const LONG_TOKEN_ALT = String.raw`(?<tok2>(?<![A-Za-z0-9+/_\-])(?=[A-Za-z0-9+/_\-]*[0-9])(?=[A-Za-z0-9+/_\-]*[A-Za-z])[A-Za-z0-9+/_\-]{24,}={0,2}(?![A-Za-z0-9+/_\-]))`;
+/** A number. */
+const NUMBER_ALT = String.raw`(?<num>(?<![\w.])[0-9]+(?:\.[0-9]+)*\b)`;
+
 /**
  * One left-to-right scan; at each position the first rule that matches
  * wins, in the order and with the placeholders of the exception templating
@@ -280,28 +306,78 @@ const SECRET_WORDS = [
  * a URL, a quoted run, the value of a secret-named key or after `Bearer` /
  * `Basic`, a credential-shaped token, a UUID, an e-mail address, a
  * file-system path, a hexadecimal token, any other long mixed token, a
- * number. Every alternative is linear in its input (no nested quantifier
- * can backtrack over the same text twice).
+ * number.
  */
 const MESSAGE_TOKENS = new RegExp(
   [
-    String.raw`(?<url>(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]{0,31}:\/\/[^\s"'\x60<>]+)`,
-    String.raw`(?<str>"[^"\n]*(?:"|(?=\n)|$)|(?<!\w)'[^'\n]*(?:'|(?=\n)|$)|\x60[^\x60\n]*(?:\x60|(?=\n)|$))`,
-    String.raw`(?<skey>(?<![A-Za-z0-9_.\-])[A-Za-z0-9_.\-]{0,64}?(?:${SECRET_WORDS.join("|")})[A-Za-z0-9_\-]{0,64})(?<ssep>[\t ]{0,16}[=:][\t ]{0,16})(?<sval>"[^"\n]*"?|'[^'\n]*'?|(?:(?:bearer|basic)[\t ]+)?[^\s,;&)\]}]+)`,
-    String.raw`(?<bkey>(?<![A-Za-z0-9_])(?:bearer|basic))(?<bsep>[\t ]+)(?<bval>(?=[A-Za-z0-9._~+/=\-]*[0-9._~+/=\-])[A-Za-z0-9._~+/=\-]{8,})`,
-    String.raw`(?<tok1>(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*|eyJ[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]+){0,2}|\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|\bgh[pousr]_[A-Za-z0-9]{16,}|\bgithub_pat_[A-Za-z0-9_]{16,}|\bxox[abposr]-[A-Za-z0-9\-]{8,}|\bAKIA[0-9A-Z]{16}\b|\bglpat-[A-Za-z0-9_\-]{16,}|\bct_ci_[A-Za-z0-9_\-]{8,}|\bAIza[A-Za-z0-9_\-]{30,})`,
-    String.raw`(?<uuid>\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b)`,
-    String.raw`(?<email>(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,255}\.[A-Za-z]{2,63})`,
-    String.raw`(?<path>(?<![\w.:/~\\\-])(?:~|\/[\w.\-~@+%=$]+)(?:\/[\w.\-~@+%=$]+)+\/?|\b[A-Za-z]:[\\/][\w.\-~@+%=$]+(?:[\\/][\w.\-~@+%=$]+)*[\\/]?|(?<![\w\\])\\\\[\w.\-$]+(?:\\[\w.\-~@+%=$]+)+)`,
-    String.raw`(?<hex>\b0[xX][0-9A-Fa-f]+\b|\b(?=[0-9A-Fa-f]*[0-9])(?=[0-9A-Fa-f]*[A-Fa-f])[0-9A-Fa-f]{8,}\b)`,
-    String.raw`(?<tok2>(?<![A-Za-z0-9+/_\-])(?=[A-Za-z0-9+/_\-]*[0-9])(?=[A-Za-z0-9+/_\-]*[A-Za-z])[A-Za-z0-9+/_\-]{24,}={0,2}(?![A-Za-z0-9+/_\-]))`,
-    String.raw`(?<num>(?<![\w.])[0-9]+(?:\.[0-9]+)*\b)`,
+    URL_ALT,
+    QUOTED_ALT,
+    SECRET_PAIR_ALT,
+    BEARER_ALT,
+    KNOWN_TOKEN_ALT,
+    UUID_ALT,
+    EMAIL_ALT,
+    PATH_ALT,
+    HEX_ALT,
+    LONG_TOKEN_ALT,
+    NUMBER_ALT,
   ].join("|"),
   // `i` only matters for the secret words and Bearer/Basic: every other
   // class spells both cases already, except the fixed prefixes, which a
   // case-insensitive match over-redacts at worst (the safe side).
   "gi",
 );
+
+/**
+ * The credential rules of {@link MESSAGE_TOKENS} alone, in its order: the
+ * value of a secret-named key, the credential after `Bearer` / `Basic`, a
+ * JWT or vendor key, any other long mixed token. What
+ * {@link redactCredentials} replaces in text that is kept otherwise as it
+ * is.
+ */
+const CREDENTIAL_TOKENS = new RegExp(
+  [SECRET_PAIR_ALT, BEARER_ALT, KNOWN_TOKEN_ALT, LONG_TOKEN_ALT].join("|"),
+  "gi",
+);
+
+/** A secret word anywhere in a name. */
+const SECRET_NAME = new RegExp(`(?:${SECRET_WORDS.join("|")})`, "i");
+
+/**
+ * Whether `name` (an object's key, a variable's name) is secret-named: it
+ * holds, anywhere and in any case, one of the words that make a key
+ * secret-named in an error message ({@link templateErrorMessage}'s
+ * `<secret>`): `password`, `apiKey`, `X-Auth-Token`. A value under such a
+ * name is a credential whatever it looks like. A name longer than 256 code
+ * units is secret-named (fails closed).
+ */
+export function isSecretName(name: string): boolean {
+  return name.length > 256 || SECRET_NAME.test(name);
+}
+
+/** The most of a text {@link redactCredentials} reads; the rest is cut. */
+const MAX_REDACT_INPUT = 4096;
+
+/**
+ * `text` with its credentials replaced and everything else kept as it is:
+ * the value after a secret-named key and the credential after `Bearer` or
+ * `Basic` become `<secret>` (the key and separator kept), and a JWT, a
+ * vendor key format or any other long mixed token of letters and digits
+ * becomes `<token>`, the placeholders and the rules of
+ * {@link templateErrorMessage}. For a recorded program value, which keeps
+ * its other text (a template would replace every number and quoted run).
+ * Text past 4096 code units is cut, so the scan stays bounded.
+ */
+export function redactCredentials(text: string): string {
+  const input =
+    text.length > MAX_REDACT_INPUT ? text.slice(0, MAX_REDACT_INPUT) : text;
+  return input.replace(CREDENTIAL_TOKENS, (...args: unknown[]): string => {
+    const g = args[args.length - 1] as Record<string, string | undefined>;
+    if (g.skey !== undefined) return `${g.skey}${g.ssep}<secret>`;
+    if (g.bkey !== undefined) return `${g.bkey}${g.bsep}<secret>`;
+    return "<token>";
+  });
+}
 
 /** The most of a message that is read, and the longest template kept. */
 const MAX_MESSAGE_INPUT = 4096;

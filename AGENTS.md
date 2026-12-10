@@ -203,6 +203,25 @@ This is a monorepo managed with npm workspaces:
   (`tests/browser/fixtures/error-report/server.py`, run with the dev shell's
   `CT_OTEL_PYTHON`), with negative controls and falsifiers (a mutated
   reporter or shim built for each) that must keep showing the defect.
+* The recent-execution ring (`packages/runtime-browser/src/recent-execution.ts`,
+  `installRecentExecutionRing`), for a site that ships its build
+  instrumented and does not record at the boundary: the page's `__ct` in
+  place of the streaming runtime, keeping only the newest events in memory,
+  bounded by count, age and UTF-8 size (`RING_LIMITS`, `ringBounds`; values
+  encoded with tight limits, `encodeRingValue`, by the runtime's own
+  encoder, `value-encoding.ts`). The error reporter freezes it: each report
+  it builds takes the window (`attachRecentExecution`), scrubs it with the
+  report's holes (`scrubRecentExecution`: holes, then `redactCredentials`
+  and `isSecretName` from `scrub.ts`) and shows it to the consent callback
+  with the report. Inert unless enabled, with no privacy signal, no `__ct`
+  already, an error reporter that is on, and **no boundary recorder**
+  (`boundaryRecorderActive`: `__ctBoundaryShim`, `__ctBoundaryProtocol`,
+  `__ctReplay`, read again at each freeze): the ring and a boundary recorder
+  never ship together. An off ring still installs an inert `__ct`, so the
+  instrumented page runs. Pinned by `tests/browser/recent-execution.test.ts`
+  (real Chromium against a page the shipped instrumenter instrumented; the
+  scrubber-removed and boundary-test-removed falsifiers are built in and
+  must keep failing).
 * What a level-0 page declares for its session's narrative
   (`packages/boundary-shim/src/browser/declarations.ts`): its experiment arms
   (`data-ct-arms` on the document element, written as `Env.arms`), its
