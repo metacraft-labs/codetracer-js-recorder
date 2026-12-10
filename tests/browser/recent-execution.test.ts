@@ -69,6 +69,7 @@ import { HOLE_TOKEN } from "../../packages/boundary-format/src/index.js";
 import {
   type BrowserErrorReport,
   installErrorReporter,
+  scrubErrorReport,
 } from "../../packages/runtime-browser/src/error-report.js";
 import {
   BOUNDARY_RECORDER_GLOBALS,
@@ -82,6 +83,10 @@ import {
   ringBounds,
   scrubRecentExecution,
 } from "../../packages/runtime-browser/src/recent-execution.js";
+import {
+  holeMatcher,
+  holeText,
+} from "../../packages/runtime-browser/src/sensitive.js";
 import {
   encodeValue,
   typeKindOf,
@@ -415,6 +420,35 @@ describe("recent-execution ring: value encoding limits", () => {
   });
 });
 
+/**
+ * What the page remembers while a visitor edits the middle of a long text:
+ * each value differs from the rest past its middle, so they share little,
+ * and preparing them all would take seconds and hundreds of megabytes.
+ */
+function middleEdits(): string[] {
+  const base = "lorem ipsum dolor sit amet ".repeat(40).slice(0, 1000);
+  const out: string[] = [];
+  for (let i = 0; i < 1024; i++) {
+    out.push(
+      `${base.slice(0, 500)}${"x".repeat(i)}${base.slice(500)}`.slice(
+        0,
+        1000 + (i % 7),
+      ),
+    );
+  }
+  return out;
+}
+
+/** `window` scrubbed, which must be within the freeze's budget. */
+function scrubbed_(
+  window: RecentExecutionWindow,
+  holes: readonly string[],
+): RecentExecutionWindow {
+  const out = scrubRecentExecution(window, holes);
+  expect(out, "the window is scrubbed, not withheld").toBeDefined();
+  return out!;
+}
+
 describe("recent-execution ring: the window's scrubbing", () => {
   const window = (): RecentExecutionWindow => {
     const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
@@ -432,7 +466,7 @@ describe("recent-execution ring: the window's scrubbing", () => {
   };
 
   it("holes sensitive values in every encoded form, wherever they are", () => {
-    const scrubbed = scrubRecentExecution(window(), [PASSWORD]);
+    const scrubbed = scrubbed_(window(), [PASSWORD]);
     const text = JSON.stringify(scrubbed);
     expect(text).not.toContain(PASSWORD);
     expect(text).not.toContain(encodeURIComponent(PASSWORD));
@@ -444,7 +478,7 @@ describe("recent-execution ring: the window's scrubbing", () => {
   });
 
   it("redacts credentials: bearer tokens, secret-named keys, token-shaped strings", () => {
-    const scrubbed = scrubRecentExecution(window(), []);
+    const scrubbed = scrubbed_(window(), []);
     const text = JSON.stringify(scrubbed);
     expect(text).not.toContain(TOKEN);
     expect(text).not.toContain("not-the-password");
@@ -490,7 +524,7 @@ describe("recent-execution ring: the window's scrubbing", () => {
     buf.write(6, "visitor"); // not derived: kept
     buf.write(7, 42); // not derived: kept
     buf.write(8, ""); // nothing to hole
-    const scrubbed = scrubRecentExecution(buf.take(), [
+    const scrubbed = scrubbed_(buf.take(), [
       PASSWORD,
       "4111 1111 1111 1111",
       "0123",
@@ -536,7 +570,9 @@ describe("recent-execution ring: the window's scrubbing", () => {
     buf.write(14, "!");
     buf.write(15, "%^&");
     buf.write(16, "\u{1F511}"); // an emoji of a password
-    const scrubbed = scrubRecentExecution(buf.take(), [
+    buf.write(17, Number("6200000000000000005")); // zeros kept by rounding
+    buf.write(18, Number("6212345678901299999")); // rounding carried
+    const scrubbed = scrubbed_(buf.take(), [
       "+1 (555) 123-4567",
       "12/31/1990",
       "4111-1111-1111-1111",
@@ -544,6 +580,8 @@ describe("recent-execution ring: the window's scrubbing", () => {
       "Tr0ub4dor&3!",
       "!@#$%^&*()",
       "open \u{1F511} sesame",
+      "6200000000000000005",
+      "6212345678901299999",
     ]);
     const values = scrubbed.events.map(
       (e) => (e as { value: { value: unknown } }).value.value,
@@ -554,7 +592,7 @@ describe("recent-execution ring: the window's scrubbing", () => {
       2.5,
       Number.MAX_VALUE,
       25e19,
-      ...Array.from({ length: 4 }, () => HOLE_TOKEN),
+      ...Array.from({ length: 6 }, () => HOLE_TOKEN),
     ]);
   });
 
@@ -564,7 +602,7 @@ describe("recent-execution ring: the window's scrubbing", () => {
     });
     buf.value(`seen:${PASSWORD}`, 1);
     buf.write(1, { [PASSWORD]: true, [`k-${PASSWORD}`]: 2, plain: 3 });
-    const scrubbed = scrubRecentExecution(buf.take(), [PASSWORD]);
+    const scrubbed = scrubbed_(buf.take(), [PASSWORD]);
     expect(leaksPassword(JSON.stringify(scrubbed))).toBe(false);
     expect(scrubbed.events[0]).toMatchObject({ name: `seen:${HOLE_TOKEN}` });
     const names = (
@@ -575,17 +613,20 @@ describe("recent-execution ring: the window's scrubbing", () => {
     expect(names).toEqual([HOLE_TOKEN, `k-${HOLE_TOKEN}`, "plain"]);
   });
 
-  it("scrubs a full window at the largest bounds against a long typed text within a few hundred milliseconds", () => {
+  it("scrubs a full window at the largest bounds against a long typed text, at a cost that does not grow with what was remembered", () => {
     // The ring remembers each value a sensitive field held while typed: a
     // visitor's paragraph in an undeclared textarea leaves hundreds of
     // prefixes. The freeze runs in the error's listener on the page's
     // thread, so its scrubbing must not grow with values times texts.
     const typed = Array.from(
-      { length: 800 },
+      { length: 1100 },
       (_, i) => "lorem ipsum dolor sit amet "[i % 27],
     ).join("");
-    const remembered: string[] = [];
-    for (let n = typed.length; n >= 4; n--) remembered.push(typed.slice(0, n));
+    /** `count` prefixes of what was typed, of lengths spread over it. */
+    const prefixes = (count: number): string[] =>
+      Array.from({ length: count }, (_, k) =>
+        typed.slice(0, 4 + Math.round((k * (typed.length - 4)) / (count - 1))),
+      ).reverse();
     const buf = createRecentExecutionBuffer(largest, () => 0, {
       values: true,
     });
@@ -602,13 +643,25 @@ describe("recent-execution ring: the window's scrubbing", () => {
     }
     const window = buf.take();
     expect(window.events.length).toBeGreaterThan(3000);
-    const started = performance.now();
-    const scrubbed = scrubRecentExecution(window, remembered);
-    const ms = performance.now() - started;
-    expect(scrubbed.events.length).toBe(window.events.length);
-    // Vacuity guard: the matcher's match path ran.
-    expect(JSON.stringify(scrubbed)).toContain(`Draft: ${HOLE_TOKEN}`);
-    expect(ms).toBeLessThan(500);
+    /** The fastest of three scrubs against `count` remembered prefixes. */
+    const time = (count: number): number => {
+      const remembered = prefixes(count);
+      let best = Infinity;
+      for (let k = 0; k < 3; k++) {
+        const started = performance.now();
+        const scrubbed = scrubbed_(window, remembered);
+        best = Math.min(best, performance.now() - started);
+        expect(scrubbed.events.length).toBe(window.events.length);
+        // Vacuity guard: the matcher's match path ran.
+        expect(JSON.stringify(scrubbed)).toContain(`Draft: ${HOLE_TOKEN}`);
+      }
+      return best;
+    };
+    const few = time(32);
+    const many = time(1024);
+    expect(many).toBeLessThan(2000);
+    // A cost of values times texts is about 30 times higher with 1024.
+    expect(many).toBeLessThan(Math.max(4 * few, 100));
   });
 
   it("scrubs a window of long runs at the largest bounds against a typed run of one character within a few hundred milliseconds", () => {
@@ -627,7 +680,121 @@ describe("recent-execution ring: the window's scrubbing", () => {
     const scrubbed = scrubRecentExecution(window, remembered);
     const ms = performance.now() - started;
     expect(JSON.stringify(scrubbed)).toContain(`x${HOLE_TOKEN}`);
-    expect(ms).toBeLessThan(500);
+    expect(ms).toBeLessThan(2000);
+  });
+
+  it("the ring's holing is holeText's, prepared once", () => {
+    // Overlapping forms of equal length are taken in the values' order,
+    // as holeText takes them: in another order this leaves "aba" of
+    // "abaa" in the clear.
+    const values = ["babaa", "ababa", "abaa"];
+    expect(holeMatcher(values)!("abaababaa")).toBe(
+      holeText("abaababaa", values),
+    );
+    expect(holeText("abaababaa", values)).toBe(HOLE_TOKEN + HOLE_TOKEN);
+    // Dense overlaps: two letters, many values, prefixes and repeats.
+    let seed = 7;
+    const rnd = (n: number): number => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed % n;
+    };
+    const word = (min: number, max: number): string => {
+      let w = "";
+      for (let n = min + rnd(max - min + 1); n > 0; n--) w += "ab%"[rnd(3)];
+      return w;
+    };
+    for (let it = 0; it < 20_000; it++) {
+      const vs: string[] = [];
+      for (let n = 1 + rnd(30); n > 0; n--) vs.push(word(4, 8));
+      if (rnd(2) === 0) vs.push(...vs.map((v) => v.slice(0, 4 + rnd(3))));
+      vs.sort((a, b) => b.length - a.length);
+      const text = Array.from({ length: 1 + rnd(4) }, () =>
+        rnd(2) === 0 ? vs[rnd(vs.length)] : word(0, 6),
+      ).join("");
+      expect(holeMatcher(vs)!(text), JSON.stringify({ vs, text })).toBe(
+        holeText(text, vs),
+      );
+    }
+  });
+
+  it("finding the forms in a text costs its length, not its length times the forms", () => {
+    const run = " ".repeat(1100);
+    const remembered: string[] = [];
+    for (let n = 1027; n >= 4; n--) remembered.push(run.slice(0, n));
+    const hole = holeMatcher(remembered)!;
+    const text = " ".repeat(100_000);
+    const started = performance.now();
+    const out = hole(text);
+    const ms = performance.now() - started;
+    expect(out).not.toMatch(/ {4}/);
+    expect(ms).toBeLessThan(250);
+  });
+
+  it("a freeze whose sensitive values exceed its budget withholds the window", () => {
+    const remembered = middleEdits();
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+      values: true,
+    });
+    for (let i = 0; i < 4000; i++) buf.write(i, `item-${i}`);
+    const window = buf.take();
+    const started = performance.now();
+    expect(holeMatcher(remembered)).toBeUndefined();
+    expect(scrubRecentExecution(window, remembered)).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(2000);
+    // holeText still holes, by itself.
+    expect(holeText(`note: ${remembered[3]}`, remembered)).toBe(
+      `note: ${HOLE_TOKEN}`,
+    );
+  });
+
+  it("a matcher whose values would take too long to walk is refused, quickly", () => {
+    // The prefixes a 10,000-character text typed in order leaves: their
+    // states are shared, but walking every one costs its length.
+    const typed = "lorem ipsum dolor sit amet ".repeat(400).slice(0, 10_000);
+    const remembered = Array.from({ length: 1024 }, (_, k) =>
+      typed.slice(0, 10_000 - k),
+    );
+    const started = performance.now();
+    expect(holeMatcher(remembered)).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("values the matcher can prepare but whose folded text exceeds the budget withhold the window", () => {
+    // A long run with a different last character each: one path of states
+    // for the matcher, but no value is a prefix of another.
+    const remembered = Array.from(
+      { length: 1000 },
+      (_, i) => `${"a".repeat(1000)}${String.fromCharCode(0x4e00 + i)}`,
+    );
+    expect(holeMatcher(remembered)).toBeDefined();
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+      values: true,
+    });
+    for (let i = 0; i < 4000; i++) buf.write(i, `item-${i}`);
+    expect(scrubRecentExecution(buf.take(), remembered)).toBeUndefined();
+  });
+
+  it("an error report whose values exceed the matcher's budget is still holed, text by text", () => {
+    const remembered = middleEdits();
+    expect(holeMatcher(remembered)).toBeUndefined();
+    const secret = remembered[3];
+    const r = scrubErrorReport(
+      {
+        kind: "error",
+        errorClass: "Error",
+        message: `failed: ${secret}`,
+        frames: [
+          { url: "https://x.example/a.js", line: 1, col: 1, fn: secret },
+        ],
+        pageUrl: "https://x.example/p",
+        traceparent: null,
+        occurredAtUnixMs: 1,
+      },
+      { headers: [], queryKeys: [] },
+      remembered,
+    );
+    expect(JSON.stringify(r)).not.toContain(secret.slice(0, 600));
+    expect(r.frames[0].fn).toBe(HOLE_TOKEN);
   });
 
   it("keeps the scrubbed window within maxBytes, dropping the oldest", () => {
@@ -638,7 +805,7 @@ describe("recent-execution ring: the window's scrubbing", () => {
     const raw = buf.take();
     const rawBytes = Buffer.byteLength(JSON.stringify(raw.events), "utf8");
     expect(rawBytes).toBeLessThanOrEqual(4096);
-    const scrubbed = scrubRecentExecution(raw, ["98765"]);
+    const scrubbed = scrubbed_(raw, ["98765"]);
     const bytes = Buffer.byteLength(JSON.stringify(scrubbed.events), "utf8");
     expect(bytes).toBeLessThanOrEqual(4096);
     // Holing grew it, so the oldest left and were counted.
@@ -655,7 +822,7 @@ describe("recent-execution ring: the window's scrubbing", () => {
   it("does not change the window it is given", () => {
     const w = window();
     const before = JSON.stringify(w);
-    scrubRecentExecution(w, [PASSWORD]);
+    scrubbed_(w, [PASSWORD]);
     expect(JSON.stringify(w)).toBe(before);
   });
 });

@@ -70,6 +70,7 @@ import {
 import {
   currentSensitiveValues,
   holeMatcher,
+  holeText,
   sensitiveState,
   type SensitiveState,
 } from "./sensitive.js";
@@ -291,7 +292,9 @@ export function scrubErrorReport(
   holes: readonly string[],
 ): BrowserErrorReport {
   // One matcher for the report's texts: the page may remember many values.
-  const hole = holeMatcher(holes);
+  // Values past the matcher's budget are holed text by text.
+  const hole =
+    holeMatcher(holes) ?? ((text: string): string => holeText(text, holes));
   const url = (u: string): string =>
     u === "" ? u : cut(scrubUrl(hole(u), lists), MAX_URL);
   const errorClass = hole(raw.errorClass);
@@ -624,9 +627,12 @@ export function installErrorReporter(
         } catch {
           recent = undefined;
         }
-        if (recent !== undefined) {
-          report.recent_execution = scrubRecentExecution(recent, holes);
-        }
+        // A window its scrubbing cannot afford is withheld.
+        const scrubbed =
+          recent === undefined
+            ? undefined
+            : scrubRecentExecution(recent, holes);
+        if (scrubbed !== undefined) report.recent_execution = scrubbed;
         // The last report this page may capture: nothing will freeze the
         // ring again.
         if (status.captured >= maxReports) releaseRing();

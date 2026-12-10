@@ -1046,58 +1046,85 @@ function encodedForms(v: string): string[] {
  * `text` with every occurrence of every value of `values` (and of its
  * encoded forms) replaced by the hole token (§5.2.1). `values` longest
  * first, as {@link currentSensitiveValues} gives them. To hole many texts
- * with the same values, make one {@link holeMatcher} instead.
+ * with the same values, see {@link holeMatcher}.
  */
 export function holeText(text: string, values: readonly string[]): string {
   if (text === "" || values.length === 0) return text;
-  return holeMatcher(values)(text);
+  const forms = values
+    .flatMap(encodedForms)
+    .sort((a, b) => b.length - a.length);
+  let out = text;
+  for (const f of forms) {
+    if (out.includes(f)) out = out.split(f).join(HOLE_TOKEN);
+  }
+  return out;
 }
 
 /**
- * The holing of {@link holeText} for `values`, prepared once: their encoded
- * forms are made once and put in an Aho-Corasick automaton over UTF-16 code
- * units (https://doi.org/10.1145/360825.360855), so finding which forms a
- * text holds costs its length plus the forms found, never the number of
- * forms or the forms' lengths at each position. The page may remember up
- * to {@link MAX_REMEMBERED} values (each prefix of what was typed into a
- * sensitive field), and a caller that holes many texts (a report's frames,
- * the recent-execution window) on the page's thread must not pay for them
- * at each text, or at each position (a typed run of one character matches
- * at every position of a text that repeats it).
+ * The most code units {@link holeMatcher} walks while it builds, and the
+ * most states it makes: what preparing the values may cost the page's
+ * thread at most. Prefixes of one typed text share their states (800 typed
+ * characters: about 3,000 states, 1.6 million units walked); values that
+ * share little (a visitor editing the middle of a long text) would take
+ * seconds and hundreds of megabytes, and are refused.
+ */
+export const HOLE_MATCHER_BUDGET = { units: 4_000_000, states: 65_536 };
+
+/**
+ * {@link holeText} for `values`, prepared once to hole many texts (a
+ * report's frames, the recent-execution window) on the page's thread: the
+ * values' encoded forms in an Aho-Corasick automaton over UTF-16 code units
+ * (https://doi.org/10.1145/360825.360855), so finding which forms a text
+ * holds costs its length plus the forms found, never the number of forms
+ * or their lengths at each position (a typed run of one character matches
+ * at every position of a text that repeats it). The forms found are then
+ * replaced as `holeText` replaces them: longest first, and among forms of
+ * one length in the order `holeText` makes them, so the result is
+ * `holeText`'s (but for a form that only the hole token itself contains,
+ * which `holeText` replaces inside a token already put in).
  *
- * The forms found in the text are then replaced longest first, as
- * `holeText` always did: a shorter form inside a longer one's occurrence
- * goes with it. (Unlike before, a form that only the hole token itself
- * contains is not replaced inside a token already put in.)
+ * `undefined` when preparing would exceed {@link HOLE_MATCHER_BUDGET}: the
+ * caller then holes with `holeText` or withholds what it would have holed.
  */
 export function holeMatcher(
   values: readonly string[],
-): (text: string) => string {
+): ((text: string) => string) | undefined {
   const node = (): AcNode => ({
     next: new Map(),
     form: undefined,
+    order: 0,
     fail: undefined,
     out: undefined,
   });
   const root = node();
-  let any = false;
+  let states = 1;
+  let units = 0;
+  let order = 0;
   for (const v of values) {
     for (const f of encodedForms(v)) {
+      units += f.length;
+      if (units > HOLE_MATCHER_BUDGET.units) return undefined;
       let n = root;
       for (let i = 0; i < f.length; i++) {
         const c = f.charCodeAt(i);
         let child = n.next.get(c);
         if (child === undefined) {
+          if (++states > HOLE_MATCHER_BUDGET.states) return undefined;
           child = node();
           n.next.set(c, child);
         }
         n = child;
       }
-      n.form = f;
-      any = true;
+      // The order of the form's first appearance, as holeText's stable
+      // sort keeps it among forms of one length.
+      if (n.form === undefined) {
+        n.form = f;
+        n.order = order;
+      }
+      order++;
     }
   }
-  if (!any) return (text) => text;
+  if (order === 0) return (text) => text;
   // Failure links (the longest proper suffix that is a trie path) and
   // output links (the nearest such suffix where a form ends), breadth first.
   const queue: AcNode[] = [];
@@ -1117,8 +1144,8 @@ export function holeMatcher(
   }
   return (text: string): string => {
     if (text.length < MIN_HOLED_LENGTH) return text;
-    const found = new Set<string>();
-    // A node whose forms (its own and along its output links) were taken:
+    const found: AcNode[] = [];
+    // A state whose forms (its own and along its output links) were taken:
     // the chain past it was taken with it, so each is walked once.
     const taken = new Set<AcNode>();
     let state = root;
@@ -1130,14 +1157,15 @@ export function holeMatcher(
       let o: AcNode | undefined = state.form !== undefined ? state : state.out;
       while (o !== undefined && !taken.has(o)) {
         taken.add(o);
-        found.add(o.form!);
+        found.push(o);
         o = o.out;
       }
     }
-    if (found.size === 0) return text;
+    if (found.length === 0) return text;
+    found.sort((a, b) => b.form!.length - a.form!.length || a.order - b.order);
     let out = text;
-    for (const f of [...found].sort((a, b) => b.length - a.length)) {
-      if (out.includes(f)) out = out.split(f).join(HOLE_TOKEN);
+    for (const { form } of found) {
+      if (out.includes(form!)) out = out.split(form!).join(HOLE_TOKEN);
     }
     return out;
   };
@@ -1145,12 +1173,14 @@ export function holeMatcher(
 
 /**
  * A state of {@link holeMatcher}'s automaton: a form ends here if `form` is
- * set; `fail` is the longest proper suffix state, `out` the nearest suffix
+ * set (`order`: where holeText's sort puts it among forms of its length);
+ * `fail` is the longest proper suffix state, `out` the nearest suffix
  * state where a form ends.
  */
 interface AcNode {
   next: Map<number, AcNode>;
   form: string | undefined;
+  order: number;
   fail: AcNode | undefined;
   out: AcNode | undefined;
 }

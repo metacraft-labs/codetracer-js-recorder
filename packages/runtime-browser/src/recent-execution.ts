@@ -413,18 +413,34 @@ function foldSpaces(text: string): string {
 }
 
 /**
+ * The most code units of folded values a freeze searches each recorded
+ * text in, for each fold. The prefixes of one typed text collapse to the
+ * longest, so a paragraph typed in order costs its length; values that
+ * share little (a visitor editing the middle of a long text) would make
+ * each text's search cost all of them, and the window is withheld.
+ */
+const FOLDED_BUDGET = 65_536;
+
+/**
  * The folded values, joined by a separator neither fold keeps (a newline),
- * so one search tells whether a folded text is part of any of them. A value
- * that is part of a longer one is left out: the remembered prefixes of a
- * typed text collapse to the longest, and the search costs the distinct
+ * so one search tells whether a folded text is part of any of them, or
+ * `undefined` past {@link FOLDED_BUDGET}. A value that is a prefix of
+ * another is left out (in sorted order a prefix comes right before the
+ * values that extend it, and only before them): the remembered prefixes of
+ * a typed text collapse to the longest, and the search costs the distinct
  * text typed, not the number of values remembered.
  */
-function joinFolded(values: readonly string[], fold: (t: string) => string) {
-  const folded = [...new Set(values.map(fold))]
-    .filter((f) => f !== "")
-    .sort((a, b) => b.length - a.length);
+function joinFolded(
+  values: readonly string[],
+  fold: (t: string) => string,
+): string | undefined {
+  const folded = [...new Set(values.map(fold))].filter((f) => f !== "").sort();
   let joined = "";
-  for (const f of folded) if (!joined.includes(f)) joined += `\n${f}`;
+  for (let i = 0; i < folded.length; i++) {
+    if (i + 1 < folded.length && folded[i + 1].startsWith(folded[i])) continue;
+    joined += `\n${folded[i]}`;
+    if (joined.length > FOLDED_BUDGET) return undefined;
+  }
   return joined;
 }
 
@@ -439,12 +455,18 @@ interface Holes {
   spaces: string;
 }
 
-function holesOf(values: readonly string[]): Holes {
-  return {
-    hole: holeMatcher(values),
-    words: joinFolded(values, foldWords),
-    spaces: joinFolded(values, foldSpaces),
-  };
+/**
+ * `undefined` when the values cannot be prepared within the freeze's
+ * budget (`HOLE_MATCHER_BUDGET` in `sensitive.ts`, {@link FOLDED_BUDGET}).
+ */
+function holesOf(values: readonly string[]): Holes | undefined {
+  const hole = holeMatcher(values);
+  if (hole === undefined) return undefined;
+  const words = joinFolded(values, foldWords);
+  if (words === undefined) return undefined;
+  const spaces = joinFolded(values, foldSpaces);
+  if (spaces === undefined) return undefined;
+  return { hole, words, spaces };
 }
 
 /** Whether all of `text`, folded either way, is part of a sensitive value. */
@@ -473,12 +495,22 @@ function scrubText(text: string, holes: Holes): string {
   return redactCredentials(holes.hole(text));
 }
 
+/** The digits of `n`'s magnitude, its exponent written out as zeros. */
+function digitsOf(n: number): string {
+  const [mantissa, exponent] = String(Math.abs(n)).split("e");
+  const [whole, fraction = ""] = mantissa.split(".");
+  if (exponent === undefined) return whole + fraction;
+  const zeros = Number(exponent) - fraction.length;
+  return whole + fraction + "0".repeat(Math.max(0, zeros));
+}
+
 /**
  * Whether `n` is a sensitive value parsed as a number: its text is derived
- * from one (a PIN), or it is larger than a double holds exactly and the
- * digits it kept, all but the last (which rounding may have changed), are
- * (a card number parsed with `Number`), when they are at least
- * {@link MIN_HOLED_LENGTH} (a round number keeps too few to tell).
+ * from one (a PIN), or it is larger than a double holds exactly (a card
+ * number parsed with `Number`) and either its first 15 digits, zeros
+ * included (a double keeps any 15 digits exactly), are part of one, or the
+ * digits before its trailing zeros, all but the last (which rounding may
+ * have carried into), at least {@link MIN_HOLED_LENGTH} of them, are.
  */
 function derivedNumber(n: number, holes: Holes): boolean {
   const text = String(n);
@@ -486,11 +518,9 @@ function derivedNumber(n: number, holes: Holes): boolean {
   if (!Number.isFinite(n) || Math.abs(n) <= Number.MAX_SAFE_INTEGER) {
     return false;
   }
-  const kept = String(Math.abs(n))
-    .split("e")[0]
-    .replace(/\D/g, "")
-    .replace(/0+$/, "")
-    .slice(0, -1);
+  const digits = digitsOf(n);
+  if (derivedDigits(digits.slice(0, 15), holes)) return true;
+  const kept = digits.replace(/0+$/, "").slice(0, -1);
   return kept.length >= MIN_HOLED_LENGTH && derivedDigits(kept, holes);
 }
 
@@ -566,12 +596,17 @@ function scrubEvent(e: WindowEvent, holes: Holes): WindowEvent {
  * can make a window longer, so the oldest events are then dropped (and
  * counted in `dropped`) until it is within `max_bytes` again. A new window;
  * `window` is not changed.
+ *
+ * `undefined`, the window withheld, when the sensitive values are more than
+ * the freeze can prepare on the page's thread within its budget
+ * (`HOLE_MATCHER_BUDGET` in `sensitive.ts`, {@link FOLDED_BUDGET}): failing closed.
  */
 export function scrubRecentExecution(
   window: RecentExecutionWindow,
   holes: readonly string[],
-): RecentExecutionWindow {
+): RecentExecutionWindow | undefined {
   const h = holesOf(holes);
+  if (h === undefined) return undefined;
   const events = window.events.map((e) => scrubEvent(e, h));
   // Back within the bound: the array's brackets, each event and a comma.
   let bytes = ARRAY_BYTES;
