@@ -2,8 +2,8 @@
  * `codetracer-js-recorder record <file|dir> [options] [-- app-args...]`
  * (`packages/cli/src/record-cmd.ts`), run as a user runs it: the
  * arguments it hands the program, the output directory it picks, the
- * switches it honours, the files of a directory it instruments, how it
- * refuses what it cannot record, the exit status it reports, the
+ * switches it honours, the files of a directory it instruments and stages,
+ * how it refuses what it cannot record, the exit status it reports, the
  * environment variables that disable recording or size the per-step
  * snapshot, and the staging directory it cleans up.
  *
@@ -28,6 +28,7 @@ import {
   requireCtPrint,
   type CtFullBundle,
 } from "../helpers/ct-print.js";
+import { runCommand } from "../helpers/run.js";
 import { listTree, writeTree } from "../helpers/tree.js";
 import { runnerEncoding, type RunnerValue } from "./recorded-values.js";
 
@@ -222,6 +223,162 @@ describe("record_directory", () => {
     expect(recordedFiles(decoded(r))).toEqual(["index.js"]);
   });
 
+  /**
+   * A directory whose program loads more than its sources: a JSON module,
+   * a data file read next to `__dirname`, and an installed package.
+   */
+  const APP_WITH_DATA = {
+    "app/index.js": [
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const config = require("./config.json");',
+      'const dataFile = path.join(__dirname, "data", "words.txt");',
+      'const words = fs.readFileSync(dataFile, "utf-8").trim();',
+      'console.log(require("greeting") + " " + config.name + ": " + words);',
+      "",
+    ].join("\n"),
+    "app/config.json": '{ "name": "config.json" }\n',
+    "app/data/words.txt": "read from data/words.txt\n",
+    "app/node_modules/greeting.js": 'module.exports = "hello";\n',
+  };
+
+  it.each([
+    ["no filter", []],
+    // Matches config.json and words.txt too: they still run as they are.
+    ["an --include that matches every file", ["--include", "**"]],
+    // Replaces the default exclusion of node_modules.
+    ["an --exclude", ["--exclude", "**/*.test.js"]],
+  ])(
+    "runs a program that loads the directory's other files as node does, with %s",
+    async (_, flags) => {
+      writeTree(tmp, APP_WITH_DATA);
+      const underNode = await runCommand(process.execPath, ["app/index.js"], {
+        cwd: tmp,
+        timeoutMs: 60_000,
+      });
+      expect(underNode.status, underNode.stderr).toBe(0);
+      expect(underNode.stdout).toBe(
+        "hello config.json: read from data/words.txt\n",
+      );
+
+      const r = await recordIn(["app", "-o", "out", ...flags]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toBe(
+        `${underNode.stdout}Trace written to: ${r.traceDir}\n`,
+      );
+      // The program's one source is recorded; the files it loads are not
+      // sources and run as they are, the package from the project's own
+      // node_modules.
+      expect(recordedFiles(decoded(r))).toEqual(["index.js"]);
+      // Recording wrote nothing into the project.
+      for (const [file, content] of Object.entries(APP_WITH_DATA)) {
+        expect(fs.readFileSync(path.join(tmp, file), "utf-8")).toBe(content);
+      }
+      expect(listTree(path.join(tmp, "app"))).toEqual(
+        Object.keys(APP_WITH_DATA)
+          .map((file) => file.slice("app/".length))
+          .sort(),
+      );
+    },
+  );
+
+  it("runs a directory whose package.json declares ES modules as node does", async () => {
+    // The package.json is staged with the program, so its "type" governs
+    // the staged sources as it governs them under node.
+    writeTree(tmp, {
+      "app/package.json": '{ "type": "module", "version": "1.2.3" }\n',
+      "app/index.js": [
+        'import { createRequire } from "node:module";',
+        "const require = createRequire(import.meta.url);",
+        'console.log("version " + require("./package.json").version);',
+        "",
+      ].join("\n"),
+    });
+    const underNode = await runCommand(process.execPath, ["app/index.js"], {
+      cwd: tmp,
+      timeoutMs: 60_000,
+    });
+    expect(underNode.status, underNode.stderr).toBe(0);
+    expect(underNode.stdout).toBe("version 1.2.3\n");
+
+    const r = await recordIn(["app", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe(
+      `${underNode.stdout}Trace written to: ${r.traceDir}\n`,
+    );
+    expect(recordedFiles(decoded(r))).toEqual(["index.js"]);
+  });
+
+  /**
+   * Prints, as one line of JSON, every entry of the directory the program
+   * runs from, a symbolic link marked `@` and not followed: under `record`,
+   * that is the staging directory.
+   */
+  const LIST_STAGED = [
+    'const fs = require("node:fs");',
+    'const path = require("node:path");',
+    "function list(dir, rel) {",
+    "  const out = [];",
+    "  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {",
+    '    const child = rel === "" ? e.name : rel + "/" + e.name;',
+    '    if (e.isSymbolicLink()) out.push(child + "@");',
+    "    else if (e.isDirectory()) out.push(...list(path.join(dir, e.name), child));",
+    "    else out.push(child);",
+    "  }",
+    "  return out;",
+    "}",
+    'console.log(JSON.stringify(list(__dirname, "").sort()));',
+    "",
+  ].join("\n");
+
+  it("stages no node_modules, no .git and none of the recording's own output", async () => {
+    writeTree(tmp, {
+      "app/index.js": LIST_STAGED,
+      "app/config.json": "{}\n",
+      "app/.git/HEAD": "ref: refs/heads/main\n",
+      // The project's node_modules is linked into the staging directory;
+      // a nested one is not linked, so only the walk keeps it out.
+      "app/node_modules/greeting.js": 'module.exports = "hello";\n',
+      "app/lib/node_modules/dep.js": "module.exports = 1;\n",
+      // An earlier trace in the output directory, which lies in app/.
+      "app/out/trace-1/files/index.js": 'console.log("an earlier trace");\n',
+    });
+    const r = await recordIn(["app", "-o", "app/out"]);
+    expect(r.status, r.stderr).toBe(0);
+    const staged = JSON.parse(r.stdout.split("\n")[0]) as string[];
+    expect(staged).toEqual(
+      expect.arrayContaining(["config.json", "index.js", "node_modules@"]),
+    );
+    const unstaged = new Set(["node_modules", ".git", "out"]);
+    expect(
+      staged.filter((entry) =>
+        entry
+          .replace(/@$/, "")
+          .split("/")
+          .some((segment) => unstaged.has(segment)),
+      ),
+    ).toEqual(["node_modules@"]);
+  });
+
+  it("records the program, not an earlier trace's copy of it, when the output is inside the directory", async () => {
+    // `record .` writes to ./ct-traces/, inside the directory it records,
+    // and each trace there keeps a copy of the program's sources.
+    writeTree(tmp, {
+      "app/index.js": "const answer = 6 * 7;\nconsole.log(answer);\n",
+    });
+    for (const run of ["first", "second"]) {
+      const r = await record(["."], { cwd: path.join(tmp, "app") });
+      expect(r.status, `${run} recording: ${r.stderr}`).toBe(0);
+      expect(r.stdout).toContain("42\n");
+      const { metadata, paths } = decoded(r);
+      expect(metadata.program, run).not.toContain("ct-traces");
+      expect(
+        paths.filter((p) => p.includes("ct-traces")),
+        run,
+      ).toEqual([]);
+    }
+  });
+
   it("enters a directory through its index.ts", async () => {
     writeTree(tmp, {
       "app/index.ts": "const answer: number = 6 * 7;\nconsole.log(answer);\n",
@@ -372,6 +529,26 @@ describe("record_staging", () => {
       "app.js",
       "node_modules/greeting/index.js",
     ]);
+  });
+
+  it("removes its staging directory when it refuses a directory it cannot instrument", async () => {
+    // The refusal comes after the whole directory, its data file
+    // included, was copied to the staging directory: none of it may stay
+    // behind in the temp directory.
+    writeTree(tmp, {
+      "project/index.js": "function (\n",
+      "project/data.json": '{"secret": "kept out of the temp directory"}\n',
+      "staging/.keep": "",
+    });
+    const staging = path.join(tmp, "staging");
+    const r = await recordIn(["project", "-o", "out"], {
+      env: { TMPDIR: staging, TMP: staging, TEMP: staging },
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(
+      "Error: no files were successfully instrumented.",
+    );
+    expect(fs.readdirSync(staging)).toEqual([".keep"]);
   });
 });
 
