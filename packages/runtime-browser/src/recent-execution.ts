@@ -51,6 +51,7 @@
  */
 
 import {
+  type ConsentCallback,
   type PrivacySignals,
   type TransportOriginals,
   privacySignal,
@@ -61,6 +62,7 @@ import type { CtBrowserRuntime } from "./index.js";
 import { isSecretName, redactCredentials } from "./scrub.js";
 import {
   MIN_HOLED_LENGTH,
+  type SensitiveState,
   eventField,
   fieldValue,
   holeMatcher,
@@ -165,6 +167,13 @@ export interface RecentExecutionWindow {
   max_bytes: number;
   /** Whether values were recorded (else each value is its `typeKind` only). */
   values: boolean;
+  /**
+   * Present when the values recorded were withheld at the freeze: the
+   * sensitive values remembered had reached their cap, so no recorded value
+   * could be trusted to be holed (each is its `typeKind` only, and a
+   * `Value`'s name is the hole token).
+   */
+  values_withheld?: true;
   /**
    * Events recorded since the last freeze (or the start) that a bound
    * pushed out before this one.
@@ -797,6 +806,15 @@ export interface RecentExecutionOptions
   extends Partial<RingBounds>, RingRecording {
   /** Must be `true` for the ring to do anything (it is off by default). */
   enabled?: boolean;
+  /**
+   * The site's consent callback, asked once: the ring records nothing, not
+   * even into memory, until it answers `true` or a native promise of
+   * `true`; any other answer turns the ring off. Without one the ring waits
+   * (also settable later with {@link RecentExecutionRing.consent}). Each
+   * report, and the window with it, is still shown to the reporter's own
+   * consent callback before it is sent.
+   */
+  consent?: ConsentCallback;
   /** The installed error reporter whose trigger freezes the ring. */
   reporter?: ErrorReporter;
   /** Platform functions to use instead of the resolved originals. */
@@ -807,10 +825,12 @@ export interface RecentExecutionOptions
 
 /** Where the ring is, and what it has done. */
 export interface RecentExecutionStatus {
-  state: "on" | "off";
+  /** `waiting-for-consent`: every gate passed but the consent's. */
+  state: "on" | "off" | "waiting-for-consent";
   /**
    * Why it is off: `disabled`, `dnt`, `gpc`, `boundary-recorder`,
-   * `ct-present`, `no-reporter`, `reporter-off`, `stopped`, `failed`.
+   * `ct-present`, `no-reporter`, `reporter-off`, `consent-refused`,
+   * `stopped`, `failed`.
    */
   reason: string | undefined;
   /** Events the ring recorded. */
@@ -822,8 +842,37 @@ export interface RecentExecutionStatus {
 /** The installed ring. */
 export interface RecentExecutionRing {
   status(): RecentExecutionStatus;
+  /** Set the consent callback, if none was given; it is asked at once. */
+  consent(callback: ConsentCallback): void;
   /** Stop recording and forget what the ring holds. */
   stop(): void;
+}
+
+/**
+ * `window` with no value it recorded: each value its `typeKind` only and
+ * each `Value`'s name the hole token, marked `values_withheld`. What the
+ * freeze hands the reporter once the sensitive values remembered have
+ * reached their cap, when holing could miss a value that left them.
+ */
+export function withholdValues(
+  window: RecentExecutionWindow,
+): RecentExecutionWindow {
+  const typeOnly = (v: RingValue): RingValue => ({ typeKind: v.typeKind });
+  const events = window.events.map((e): WindowEvent => {
+    switch (e.kind) {
+      case "Call":
+        return { ...e, args: e.args.map(typeOnly) };
+      case "Return":
+        return { ...e, returnValue: typeOnly(e.returnValue) };
+      case "Assignment":
+        return { ...e, value: typeOnly(e.value) };
+      case "Value":
+        return { ...e, name: HOLE_TOKEN, value: typeOnly(e.value) };
+      default:
+        return e;
+    }
+  });
+  return { ...window, events, values_withheld: true };
 }
 
 /** The `__ct` methods, writing into `buffer()` while it is there. */
@@ -896,9 +945,57 @@ export function installRecentExecutionRing(
     buffer?.clear();
     buffer = undefined;
   };
+  /** Set once every gate but the consent's has passed. */
+  let start: (() => void) | undefined;
+  let consentAsked = false;
+  let promiseThen: TransportOriginals["promiseThen"] | undefined;
+  let NativePromise: PromiseConstructor | undefined;
+  const askConsent = (callback: ConsentCallback): void => {
+    if (consentAsked || status.state !== "waiting-for-consent") return;
+    consentAsked = true;
+    const decide = (yes: unknown): void => {
+      if (status.state !== "waiting-for-consent") return;
+      if (yes === true && start !== undefined) {
+        try {
+          start();
+        } catch {
+          off("failed");
+        }
+      } else off("consent-refused");
+    };
+    let answer: unknown;
+    try {
+      answer = callback();
+    } catch {
+      answer = false;
+    }
+    if (typeof answer === "boolean") decide(answer);
+    else if (
+      NativePromise !== undefined &&
+      promiseThen !== undefined &&
+      answer instanceof NativePromise
+    ) {
+      // Only a native promise, through the captured `then`: a page's
+      // thenable would run the page's code inside the ring.
+      try {
+        (
+          promiseThen as (
+            this: Promise<unknown>,
+            ok: (v: unknown) => void,
+            err: () => void,
+          ) => unknown
+        ).call(answer, decide, () => decide(false));
+      } catch {
+        decide(false);
+      }
+    } else decide(false);
+  };
   const ring: RecentExecutionRing = {
     status(): RecentExecutionStatus {
       return { ...status };
+    },
+    consent(callback: ConsentCallback): void {
+      if (typeof callback === "function") askConsent(callback);
     },
     stop(): void {
       off("stopped");
@@ -922,45 +1019,16 @@ export function installRecentExecutionRing(
     else if (options.reporter === undefined) off("no-reporter");
     else {
       const orig = resolveTransportOriginals(options.originals);
-      const perf = w.performance;
-      const pnow = orig.performanceNow;
-      const now =
-        pnow !== undefined && perf !== undefined
-          ? () => pnow.call(perf)
-          : () => Date.now();
-      const sensitive = sensitiveState(w);
-      buffer = createRecentExecutionBuffer(ringBounds(options), now, {
-        values: options.values === true,
-      });
+      promiseThen = orig.promiseThen;
+      NativePromise = orig.Promise;
+      let sensitive: SensitiveState | undefined;
 
-      // Remember what is typed into sensitive fields, so a value the page
-      // read and the field no longer holds is still holed at the freeze.
-      if (orig.addEventListener !== undefined) {
-        const remember = (ev: Event): void => {
-          // Once the ring is off nothing it remembers could be used, and
-          // the reporter's own holing would only grow.
-          if (buffer === undefined) return;
-          try {
-            const { field, sensitive: isSensitive } = eventField(sensitive, ev);
-            if (!isSensitive || field === null) return;
-            if (!isValueField(sensitive, field)) return;
-            sensitive.seen.add(field);
-            rememberSensitive(
-              sensitive,
-              internally(sensitive, () => fieldValue(sensitive, field)),
-            );
-          } catch {
-            // A field that cannot be read holds nothing to remember.
-          }
-        };
-        for (const type of ["input", "change"]) {
-          orig.addEventListener.call(w, type, remember, { capture: true });
-        }
-      }
-
-      // The freeze: the reporter's trigger takes the window.
+      // The freeze: the reporter's trigger takes the window. The one place
+      // the freeze's policy lives: each report takes what the ring holds
+      // and empties it, so nothing recorded outlives the report it went
+      // with (or was refused with).
       const take = (): RecentExecutionWindow | undefined => {
-        if (buffer === undefined) return undefined;
+        if (buffer === undefined || sensitive === undefined) return undefined;
         // Read again: a signal turned on, or a boundary recorder that
         // appeared (a cooperating framework's bundle loads after the ring),
         // since the ring started stops it, and its window stays.
@@ -970,14 +1038,65 @@ export function installRecentExecutionRing(
           return undefined;
         }
         status.frozen++;
-        return buffer.take();
+        const window = buffer.take();
+        // Past the cap of remembered values, holing could miss one that
+        // left them: fail closed.
+        return sensitive.evicted === true ? withholdValues(window) : window;
       };
       // Released when the reporter can no longer freeze it (stopped, off,
       // or at its cap): nothing the ring holds could leave the page.
       const release = (): void => off("reporter-off");
-      if (options.reporter.attachRecentExecution(take, release)) {
-        status.state = "on";
-      } else off("reporter-off");
+      if (!options.reporter.attachRecentExecution(take, release)) {
+        off("reporter-off");
+      } else {
+        status.state = "waiting-for-consent";
+        // Recording starts here, at the consent's yes, and not before.
+        start = (): void => {
+          // A signal or a boundary recorder that came while consent was
+          // asked keeps the ring off.
+          const refused = refusalAtFreeze(w);
+          if (refused !== undefined) return off(refused);
+          const perf = w.performance;
+          const pnow = orig.performanceNow;
+          const now =
+            pnow !== undefined && perf !== undefined
+              ? () => pnow.call(perf)
+              : () => Date.now();
+          const state = sensitiveState(w);
+          sensitive = state;
+          buffer = createRecentExecutionBuffer(ringBounds(options), now, {
+            values: options.values === true,
+          });
+
+          // Remember what is typed into sensitive fields, so a value the
+          // page read and the field no longer holds is still holed at the
+          // freeze.
+          if (orig.addEventListener !== undefined) {
+            const remember = (ev: Event): void => {
+              // Once the ring is off nothing it remembers could be used,
+              // and the reporter's own holing would only grow.
+              if (buffer === undefined) return;
+              try {
+                const { field, sensitive: isSensitive } = eventField(state, ev);
+                if (!isSensitive || field === null) return;
+                if (!isValueField(state, field)) return;
+                state.seen.add(field);
+                rememberSensitive(
+                  state,
+                  internally(state, () => fieldValue(state, field)),
+                );
+              } catch {
+                // A field that cannot be read holds nothing to remember.
+              }
+            };
+            for (const type of ["input", "change"]) {
+              orig.addEventListener.call(w, type, remember, { capture: true });
+            }
+          }
+          status.state = "on";
+        };
+        if (typeof options.consent === "function") askConsent(options.consent);
+      }
     }
   } catch {
     off("failed");

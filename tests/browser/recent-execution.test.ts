@@ -83,6 +83,7 @@ import {
   installRecentExecutionRing,
   ringBounds,
   scrubRecentExecution,
+  withholdValues,
 } from "../../packages/runtime-browser/src/recent-execution.js";
 import {
   HOLER_FORMS_BUDGET,
@@ -1291,6 +1292,44 @@ describe("recent-execution ring: the window's scrubbing", () => {
     });
   });
 
+  it("withholding the values keeps each one's type and holes each Value's name", () => {
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+      values: true,
+    });
+    buf.step(1);
+    buf.enter(2, [PASSWORD, 42]);
+    buf.write(3, { pw: PASSWORD });
+    buf.value(`seen:${PASSWORD}`, PASSWORD);
+    buf.ret(2, [PASSWORD]);
+    const raw = buf.take();
+    const w = withholdValues(raw);
+    expect(w.values_withheld).toBe(true);
+    expect(w.dropped).toBe(raw.dropped);
+    expect(w.events).toEqual([
+      { kind: "Step", siteId: 1, ago_ms: 0 },
+      {
+        kind: "Call",
+        fnId: 2,
+        args: [{ typeKind: "String" }, { typeKind: "Int" }],
+        ago_ms: 0,
+      },
+      {
+        kind: "Assignment",
+        siteId: 3,
+        value: { typeKind: "Struct" },
+        ago_ms: 0,
+      },
+      {
+        kind: "Value",
+        name: HOLE_TOKEN,
+        value: { typeKind: "String" },
+        ago_ms: 0,
+      },
+      { kind: "Return", fnId: 2, returnValue: { typeKind: "Seq" }, ago_ms: 0 },
+    ]);
+    expect(leaksPassword(JSON.stringify(w))).toBe(false);
+  });
+
   it("does not change the window it is given", () => {
     const w = window();
     const before = JSON.stringify(w);
@@ -1338,6 +1377,66 @@ describe("recent-execution ring: the install gates", () => {
       // Nothing was attached, so nothing is released either.
       off.stop();
       expect(released).toBe(0);
+    }
+  });
+
+  it("waits for its consent callback, and a refusal, a throw or a page's thenable turns it off", () => {
+    const cases = [
+      [undefined, { state: "waiting-for-consent", reason: undefined }],
+      [() => false, { state: "off", reason: "consent-refused" }],
+      [
+        () => {
+          throw new Error("no");
+        },
+        { state: "off", reason: "consent-refused" },
+      ],
+      // Only a native promise: a thenable would run the page's code.
+      [
+        () => ({ then: (ok: (v: boolean) => void) => ok(true) }),
+        { state: "off", reason: "consent-refused" },
+      ],
+      [() => "yes", { state: "off", reason: "consent-refused" }],
+    ] as const;
+    for (const [consent, expected] of cases) {
+      const w = bareWindow();
+      const ring = installRecentExecutionRing({
+        enabled: true,
+        reporter,
+        window: w,
+        consent: consent as unknown as () => boolean,
+      });
+      expect(ring.status()).toMatchObject(expected);
+      const ct = (w as unknown as { __ct: CtLike }).__ct;
+      ct.write(2, PASSWORD);
+      expect(ct.bufferedCount).toBe(0);
+      expect(ring.status().recorded).toBe(0);
+    }
+  });
+
+  it("a privacy signal or a boundary recorder that came while consent was asked keeps it off", async () => {
+    for (const [extra, reason] of [
+      [{ navigator: { globalPrivacyControl: true } }, "gpc"],
+      [{ __ctBoundaryProtocol: { protocol: 1 } }, "boundary-recorder"],
+    ] as const) {
+      const w = bareWindow();
+      let grant: (yes: boolean) => void = () => undefined;
+      const ring = installRecentExecutionRing({
+        enabled: true,
+        reporter,
+        window: w,
+        consent: () =>
+          new Promise<boolean>((r) => {
+            grant = r;
+          }),
+      });
+      expect(ring.status().state).toBe("waiting-for-consent");
+      Object.assign(w, extra);
+      grant(true);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(ring.status()).toMatchObject({ state: "off", reason });
+      const ct = (w as unknown as { __ct: CtLike }).__ct;
+      ct.write(2, PASSWORD);
+      expect(ring.status().recorded).toBe(0);
     }
   });
 
@@ -1489,6 +1588,8 @@ interface PageConfig {
   /** The page's code clears the field before it throws. */
   clear?: "on";
   consent?: "yes" | "no" | "none";
+  /** The ring's own consent callback (to record at all): default yes. */
+  ringConsent?: "yes" | "no" | "none" | "later";
   maxAgeMs?: number;
   maxEvents?: number;
   warm?: number;
@@ -1513,6 +1614,15 @@ function pageHtml(config: PageConfig): string {
   // The configuration is the test's own, but it still goes into a script as
   // JSON with `<` escaped, never as text pasted into the page.
   const ringJson = JSON.stringify(ring).replace(/</g, "\\u003c");
+  const ringConsent =
+    config.ringConsent === "no"
+      ? "function () { return false; }"
+      : config.ringConsent === "none"
+        ? "undefined"
+        : config.ringConsent === "later"
+          ? // Answered when the test calls window.__grantRing().
+            "function () { return new Promise(function (r) { window.__grantRing = function () { r(true); }; }); }"
+          : "function () { return true; }";
   return `<!doctype html>
 <html>
 <head>
@@ -1532,6 +1642,7 @@ function pageHtml(config: PageConfig): string {
   });
   var ringOptions = ${ringJson};
   ringOptions.reporter = window.__reporter;
+  ringOptions.consent = ${ringConsent};
   window.__ring = CtRing.installRecentExecutionRing(ringOptions);
 </script>
 </head>
@@ -1608,6 +1719,8 @@ function startServer(bundle: string, app: InstrumentedApp): Promise<Server> {
     const config: PageConfig = {
       ring: q.get("ring") === "off" ? "off" : "on",
       consent: (q.get("consent") as PageConfig["consent"]) ?? "yes",
+      ringConsent:
+        (q.get("ringConsent") as PageConfig["ringConsent"]) ?? undefined,
       maxAgeMs: num("maxAgeMs"),
       maxEvents: num("maxEvents"),
       maxReports: num("maxReports"),
@@ -1704,6 +1817,8 @@ async function runCase(
     expectUpload?: boolean;
     /** Run in the page after it loaded, before the password is typed. */
     beforeType?: string;
+    /** What is typed into the password field (default the password). */
+    typed?: string;
   } = {},
 ): Promise<CaseResult> {
   const context = await browser.newContext();
@@ -1726,7 +1841,7 @@ async function runCase(
   if (options.beforeType !== undefined) {
     await page.evaluate(options.beforeType);
   }
-  await page.type("#pw", PASSWORD);
+  await page.type("#pw", options.typed ?? PASSWORD);
   await page.click("#boom");
   const forCase = (): Upload[] =>
     s.uploads.filter(
@@ -2075,6 +2190,94 @@ describe("recent-execution ring (real Chromium, an instrumented page)", () => {
     }
   });
 
+  it("control: without the ring's own consent it records nothing, not even in memory", async () => {
+    for (const ringConsent of ["none", "no"] as const) {
+      const r = await runCase(browser, shipped, `ring-consent-${ringConsent}`, {
+        ringConsent,
+      });
+      try {
+        expect(r.ring).toMatchObject(
+          ringConsent === "none"
+            ? { state: "waiting-for-consent", reason: undefined }
+            : { state: "off", reason: "consent-refused" },
+        );
+        expect(r.ring.recorded).toBe(0);
+        expect(r.ring.frozen).toBe(0);
+        expect(
+          await r.page.evaluate(
+            () =>
+              (window as unknown as { __ct: { bufferedCount: number } }).__ct
+                .bufferedCount,
+          ),
+        ).toBe(0);
+        // The report itself still goes, with the reporter's own consent.
+        expect(r.uploads).toHaveLength(1);
+        expect(r.uploads[0].report.recent_execution).toBeUndefined();
+        expect(leaksPassword(r.uploads[0].body)).toBe(false);
+      } finally {
+        await r.close();
+      }
+    }
+  });
+
+  it("the ring starts when its consent callback's promise answers yes, recording only after", async () => {
+    const r = await runCase(
+      browser,
+      shipped,
+      "ring-consent-later",
+      { ringConsent: "later" },
+      {
+        beforeType:
+          "window.__beforeGrant = window.__ring.status(); window.__grantRing();",
+      },
+    );
+    try {
+      const before = (await r.page.evaluate(
+        () => (window as unknown as { __beforeGrant: unknown }).__beforeGrant,
+      )) as RingStatus;
+      // The app's code ran at load, before the answer: nothing recorded.
+      expect(before).toMatchObject({
+        state: "waiting-for-consent",
+        recorded: 0,
+      });
+      expect(r.ring.state).toBe("on");
+      expect(r.ring.recorded).toBeGreaterThan(0);
+      const w = r.uploads[0].report.recent_execution;
+      expect(w).toBeDefined();
+      expect(leaksPassword(r.uploads[0].body)).toBe(false);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("past the cap of remembered values, the window keeps no value it recorded", async () => {
+    // Every prefix of what is typed is remembered: more of them than the
+    // remembered values' cap.
+    const typed = PASSWORD + "x".repeat(1_100);
+    const r = await runCase(browser, shipped, "past-cap", {}, { typed });
+    try {
+      expect(r.uploads).toHaveLength(1);
+      const w = r.uploads[0].report.recent_execution;
+      expect(w).toBeDefined();
+      expect(w!.values_withheld).toBe(true);
+      // Recorded with values (a value-recording ring), uploaded without.
+      expect(w!.values).toBe(true);
+      const kept: unknown[] = [];
+      for (const e of w!.events) {
+        if (e.kind === "Call") kept.push(...e.args);
+        if (e.kind === "Return") kept.push(e.returnValue);
+        if (e.kind === "Assignment" || e.kind === "Value") kept.push(e.value);
+        if (e.kind === "Value") expect(e.name).toBe(HOLE_TOKEN);
+      }
+      expect(kept.length).toBeGreaterThan(0); // not vacuous
+      for (const v of kept) expect(v).not.toHaveProperty("value");
+      expect(leaksPassword(r.uploads[0].body)).toBe(false);
+      expect(r.uploads[0].body.includes("xxxxxxxx")).toBe(false);
+    } finally {
+      await r.close();
+    }
+  });
+
   it("control: with consent refused nothing is uploaded", async () => {
     const r = await runCase(
       browser,
@@ -2229,7 +2432,7 @@ describe("recent-execution ring (real Chromium, an instrumented page)", () => {
 
   it("falsifier: without the input listener the cleared field's value is uploaded", async () => {
     await withMutated(
-      { find: "sensitive.seen.add(field);", replace: "return;" },
+      { find: "state.seen.add(field);", replace: "return;" },
       async (s) => {
         const r = await runCase(browser, s, "clear-unremembered", {
           clear: "on",

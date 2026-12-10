@@ -222,8 +222,14 @@ This is a monorepo managed with npm workspaces:
   is on, and **no boundary recorder** (`boundaryRecorderActive`:
   `__ctBoundaryShim`, `__ctBoundaryProtocol`, `__ctReplay`, the names the
   recorders export, pinned by a test; read again at each freeze): the ring
-  and a boundary recorder never ship together. An off ring still installs
-  an inert `__ct`, so the instrumented page runs. Pinned by `tests/browser/recent-execution.test.ts`
+  and a boundary recorder never ship together. Even then it records
+  nothing, not even into memory, until its own `consent` callback answers
+  yes (a boolean or a native promise; the reporter still asks its consent
+  for each report). An off ring still installs an inert `__ct`, so the
+  instrumented page runs. The freeze takes and empties the ring (one place,
+  `take` in `installRecentExecutionRing`); once the sensitive values
+  remembered have reached their cap (`SensitiveState.evicted`) it fails
+  closed and the window keeps each value's type only (`withholdValues`). Pinned by `tests/browser/recent-execution.test.ts`
   (real Chromium against a page the shipped instrumenter instrumented; the
   scrubber-removed and boundary-test-removed falsifiers are built in and
   must keep failing).

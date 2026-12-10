@@ -55,6 +55,13 @@ export interface SensitiveState {
    * and the field no longer holds is still holed when the page sends it.
    */
   remembered: string[];
+  /**
+   * Whether a value ever left {@link SensitiveState.remembered} for its cap:
+   * from then on the remembered values are not every value seen, and a
+   * holder of captured values that must fail closed (the recent-execution
+   * ring) keeps none of them.
+   */
+  evicted?: boolean;
   /** Fields that received input, which may since have left the document. */
   seen: Set<Element>;
   /**
@@ -148,6 +155,7 @@ export function sensitiveState(w: Window & typeof globalThis): SensitiveState {
   const state: SensitiveState = {
     marks: new WeakMap(),
     remembered: [],
+    evicted: false,
     seen: new Set(),
     shadowRoots: new WeakMap(),
     keysInFlight: new Set(),
@@ -986,7 +994,10 @@ export function fieldValue(s: SensitiveState, el: Element): string {
 export function rememberSensitive(s: SensitiveState, value: string): void {
   if (value.length < MIN_HOLED_LENGTH || s.remembered.includes(value)) return;
   s.remembered.push(value);
-  if (s.remembered.length > MAX_REMEMBERED) s.remembered.shift();
+  if (s.remembered.length > MAX_REMEMBERED) {
+    s.remembered.shift();
+    s.evicted = true;
+  }
   s.remembered.sort((a, b) => b.length - a.length);
 }
 
