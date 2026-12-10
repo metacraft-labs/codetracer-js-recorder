@@ -231,8 +231,8 @@ This is a monorepo managed with npm workspaces:
   keeping each value's type only (`withholdValues`), once the sensitive
   values remembered have reached their cap (`SensitiveState.evicted`),
   whenever the ring did not see every input (its consent answered after
-  the install, or it was installed once the document had loaded: a value
-  typed before was never remembered), and when a sensitive field came
+  the install, or it was installed once the document had a `<body>`: a
+  value typed before was never remembered), and when a sensitive field came
   filled in (`prefilledSensitiveField`). The consent is asked after the
   page's `__ct` is in place. Pinned by `tests/browser/recent-execution.test.ts`
   (real Chromium against a page the shipped instrumenter instrumented; the

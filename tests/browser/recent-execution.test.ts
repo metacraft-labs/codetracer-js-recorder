@@ -1609,6 +1609,8 @@ interface PageConfig {
   save?: "on";
   /** The ring (and the app after it) installed at DOMContentLoaded. */
   lateRing?: "on";
+  /** The ring installed by a script in the body, after the field. */
+  ringInBody?: "on";
   /** The password field comes with a value from the server. */
   prefill?: "on";
   consent?: "yes" | "no" | "none";
@@ -1675,13 +1677,21 @@ function pageHtml(config: PageConfig): string {
     app.src = "/app.js";
     document.body.appendChild(app);
   });`
-      : "window.__ring = CtRing.installRecentExecutionRing(ringOptions);"
+      : config.ringInBody === "on"
+        ? ""
+        : "window.__ring = CtRing.installRecentExecutionRing(ringOptions);"
   }
 </script>
 </head>
 <body>
 <input id="pw" type="password"${config.prefill === "on" ? ` value="${PREFILL}"` : ""}>
 <button id="boom">boom</button>
+${
+  config.ringInBody === "on"
+    ? // Still loading, but the field is there to be typed into.
+      "<script>window.__ring = CtRing.installRecentExecutionRing(ringOptions);</script>"
+    : ""
+}
 ${
   config.late === "on"
     ? // A cooperating framework's bundle, loaded after the ring, declares
@@ -1761,6 +1771,7 @@ function startServer(bundle: string, app: InstrumentedApp): Promise<Server> {
       late: q.get("late") === "on" ? "on" : undefined,
       save: q.get("save") === "on" ? "on" : undefined,
       lateRing: q.get("lateRing") === "on" ? "on" : undefined,
+      ringInBody: q.get("ringInBody") === "on" ? "on" : undefined,
       prefill: q.get("prefill") === "on" ? "on" : undefined,
     };
     switch (url.pathname) {
@@ -2331,6 +2342,23 @@ describe("recent-execution ring (real Chromium, an instrumented page)", () => {
       expect(w).toBeDefined();
       expect(w!.events.some((e) => e.kind === "Call")).toBe(true);
       // The visitor could have typed before it, unseen.
+      expect(w!.values_withheld).toBe(true);
+      expect(leaksPassword(r.uploads[0].body)).toBe(false);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("a ring installed while the document loads, but after a field, keeps no value", async () => {
+    const r = await runCase(browser, shipped, "ring-in-body", {
+      ringInBody: "on",
+    });
+    try {
+      expect(r.ring.state).toBe("on");
+      expect(r.uploads).toHaveLength(1);
+      const w = r.uploads[0].report.recent_execution;
+      expect(w).toBeDefined();
+      // The field was there to be typed into before the ring.
       expect(w!.values_withheld).toBe(true);
       expect(leaksPassword(r.uploads[0].body)).toBe(false);
     } finally {

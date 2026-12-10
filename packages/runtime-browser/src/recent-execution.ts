@@ -280,7 +280,7 @@ export interface RingRecording {
    * typed is holed only as far as {@link scrubRecentExecution} recognises it.
    * Even then a window keeps types only (`values_withheld`) when the ring
    * could miss a sensitive value: its consent answered after the install,
-   * it was installed once the document had loaded, a sensitive field came
+   * it was installed once the document had a body, a sensitive field came
    * filled in, or the remembered values reached their cap.
    */
   values?: boolean;
@@ -988,24 +988,36 @@ export function installRecentExecutionRing(
   let installing = true;
   /**
    * Whether the ring saw every input its window's values could hold: its
-   * recording started inside an install made while the document was still
-   * loading (no field could have been typed into yet), and its listener of
-   * input is in place. A later yes, or a ring installed once the document
+   * recording started inside an install made before the document had any
+   * field (`beforeAnyField`), and its listener of input is in place. A later yes, or a ring installed once the document
    * has loaded, comes after the page could read what was typed, which the
    * ring never saw and cannot hole: its values are then never trusted (see
    * `take`). Nothing about the visitor is kept to know this.
    */
   let sawEveryInput = false;
-  let loadingAtInstall = false;
+  /**
+   * Whether no field could have been typed into before the install: the
+   * document is still loading and has no `<body>` yet (a field is always in
+   * the body: the parser opens it for the first one), so the install runs
+   * from the `<head>`. Loading alone is not enough: a field parsed before a
+   * script in the body can be typed into while the parser waits for it.
+   */
+  let beforeAnyField = false;
   try {
+    const proto = (w as unknown as { Document: { prototype: object } }).Document
+      .prototype;
     const readyState = Object.getOwnPropertyDescriptor(
-      (w as unknown as { Document: { prototype: object } }).Document.prototype,
+      proto,
       "readyState",
     )?.get;
-    loadingAtInstall =
-      readyState !== undefined && readyState.call(w.document) === "loading";
+    const body = Object.getOwnPropertyDescriptor(proto, "body")?.get;
+    beforeAnyField =
+      readyState !== undefined &&
+      body !== undefined &&
+      readyState.call(w.document) === "loading" &&
+      body.call(w.document) === null;
   } catch {
-    loadingAtInstall = false;
+    beforeAnyField = false;
   }
   let consentAsked = false;
   let promiseThen: TransportOriginals["promiseThen"] | undefined;
@@ -1163,9 +1175,7 @@ export function installRecentExecutionRing(
           }
           status.state = "on";
           sawEveryInput =
-            installing &&
-            loadingAtInstall &&
-            orig.addEventListener !== undefined;
+            installing && beforeAnyField && orig.addEventListener !== undefined;
         };
       }
     }
