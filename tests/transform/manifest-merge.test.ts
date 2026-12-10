@@ -5,7 +5,8 @@
  *
  *   * a slice must land exactly at the bases it declares, a base below its
  *     position as much as one above it, each id space checked on its own,
- *     and the error says which space, where and which slice;
+ *     and the error says which space, where and which slice, under its
+ *     own name;
  *   * a slice without declared bases (a pre-`idBases` build) counts as
  *     based at 0, so it merges alone and is refused anywhere else;
  *   * `paths` are de-duplicated, first sight winning the index;
@@ -115,6 +116,19 @@ describe("mergeManifestSlices", () => {
     expect(siteHigh.actual).toBe(5);
     expect(siteHigh.sliceIndex).toBe(2);
     expect(siteHigh.message).toContain("slice #2");
+  });
+
+  it("names its error, so a printed refusal says what refused", () => {
+    // A caller that logs the refusal shows `String(error)`, which leads
+    // with the name.
+    const err = mismatch([
+      slice("/a.js", 1, 0, { functionIdBase: 0, siteIdBase: 0 }),
+      slice("/b.js", 1, 0, { functionIdBase: 0, siteIdBase: 0 }),
+    ]);
+    expect(err.name).toBe("ManifestIdBaseMismatchError");
+    expect(String(err)).toMatch(
+      /^ManifestIdBaseMismatchError: manifest slice #1 /,
+    );
   });
 
   it("treats a slice without bases as based at 0", () => {
