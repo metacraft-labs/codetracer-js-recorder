@@ -31,7 +31,13 @@ import {
 function computeSwcBaseOffset(source: string, moduleSpanStart: number): number {
   // Skip leading whitespace and line comments to find where SWC's
   // module.span.start points to in the source.
-  let pos = 0;
+  //
+  // Start after a leading byte order mark (U+FEFF): SWC leaves it out of
+  // its spans, but the line starts the mapper indexes count its 3 UTF-8
+  // bytes, so the base must subtract them too. The CLI reads files with
+  // `fs.readFileSync(file, "utf-8")`, which keeps the mark. See
+  // https://tc39.es/ecma262/#sec-white-space (U+FEFF is ZWNBSP).
+  let pos = source.charCodeAt(0) === 0xfeff ? 1 : 0;
   const len = source.length;
   while (pos < len) {
     // Skip whitespace
@@ -62,10 +68,12 @@ function computeSwcBaseOffset(source: string, moduleSpanStart: number): number {
     break;
   }
 
-  // pos is now the 0-based position of the first non-comment content.
-  // module.span.start is the SWC offset for this position.
-  // So: base = module.span.start - pos
-  return moduleSpanStart - pos;
+  // pos is now the 0-based position of the first non-comment content, in
+  // UTF-16 code units. module.span.start is the SWC offset for this
+  // position, and SWC offsets count UTF-8 bytes (a comment before it may
+  // hold multi-byte characters).
+  // So: base = module.span.start - (the byte offset of pos)
+  return moduleSpanStart - Buffer.byteLength(source.slice(0, pos), "utf-8");
 }
 
 /**
