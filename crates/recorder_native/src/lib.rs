@@ -661,6 +661,11 @@ impl TypeRegistry {
             (id, Some(event))
         }
     }
+
+    /// The type id `kind` is registered under, or `None` before it is.
+    fn id_of(&self, kind: TypeKind) -> Option<usize> {
+        self.map.get(&(kind as u8)).copied()
+    }
 }
 
 /// Tracks registered variable names so we emit VariableName events and
@@ -1047,6 +1052,9 @@ fn encoded_to_value_record(
                 type_id,
             }
         }
+        // A function is recorded by its name.  The trace format has no
+        // function value, so it is `Raw` text; its `type_id`, the declared
+        // `function` type, is what `local_value_to_upstream` records it as.
         TypeKind::FunctionKind => {
             let text = match &ev.value {
                 serde_json::Value::String(s) => s.clone(),
@@ -1775,8 +1783,13 @@ fn local_type_kind_to_upstream(k: TypeKind) -> codetracer_trace_types::TypeKind 
 
 /// Convert a local `ValueRecord` to an upstream `codetracer_trace_types::ValueRecord`,
 /// using the `NimTraceWriter` to allocate type IDs on the fly.
+///
+/// `types` is the registry the local value's `type_id` comes from: `Raw` is
+/// the one local variant more than one kind is recorded as, and only its
+/// `type_id` tells which.
 fn local_value_to_upstream(
     local: &ValueRecord,
+    types: &TypeRegistry,
     writer: &mut NimTraceWriter,
 ) -> codetracer_trace_types::ValueRecord {
     match local {
@@ -1837,8 +1850,15 @@ fn local_value_to_upstream(
                 type_id: tid,
             }
         }
-        ValueRecord::Raw { r, type_id: _ } => {
-            let tid = writer.ensure_type_id(codetracer_trace_types::TypeKind::Raw, "raw");
+        ValueRecord::Raw { r, type_id } => {
+            // A function is `Raw` text like a value the addon does not
+            // model (`encoded_to_value_record`), but it keeps the `function`
+            // type the recording declares (`new_recorder_state`).
+            let tid = if types.id_of(TypeKind::FunctionKind) == Some(*type_id) {
+                writer.ensure_type_id(codetracer_trace_types::TypeKind::FunctionKind, "function")
+            } else {
+                writer.ensure_type_id(codetracer_trace_types::TypeKind::Raw, "raw")
+            };
             codetracer_trace_types::ValueRecord::Raw {
                 r: r.clone(),
                 type_id: tid,
@@ -2163,7 +2183,7 @@ fn write_binary_trace(
                         .find(|(_, &id)| id == a.variable_id)
                         .map(|(name, _)| name.clone())
                         .unwrap_or_else(|| format!("_param{}", a.variable_id));
-                    let v = local_value_to_upstream(&a.value, &mut writer);
+                    let v = local_value_to_upstream(&a.value, &state.type_registry, &mut writer);
                     // `arg` registers the variable on the current step AND
                     // stages it for the upcoming call record's args field.
                     writer.arg(&var_name, v);
@@ -2174,7 +2194,8 @@ fn write_binary_trace(
                 writer.register_call(fid, Vec::new());
             }
             TraceEvent::Return(rr) => {
-                let v = local_value_to_upstream(&rr.return_value, &mut writer);
+                let v =
+                    local_value_to_upstream(&rr.return_value, &state.type_registry, &mut writer);
                 writer.register_return(v);
             }
             TraceEvent::Value(fvr) => {
@@ -2191,7 +2212,7 @@ fn write_binary_trace(
                     .find(|(_, &id)| id == fvr.variable_id)
                     .map(|(name, _)| name.clone())
                     .unwrap_or_else(|| format!("var_{}", fvr.variable_id));
-                let v = local_value_to_upstream(&fvr.value, &mut writer);
+                let v = local_value_to_upstream(&fvr.value, &state.type_registry, &mut writer);
                 writer.register_variable_with_full_value(&var_name, v);
             }
             TraceEvent::Assignment(ar) => {

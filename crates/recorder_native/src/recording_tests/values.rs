@@ -27,8 +27,7 @@ fn javascript_types() -> Vec<(String, String)> {
 
 /// A step lands on its site's file, line and column -- the manifest's `col`
 /// is a 0-based byte offset, the trace's column 1-based -- and records every
-/// local the site names, under that name, as the JavaScript type it is (a
-/// function's type aside; see below).
+/// local the site names, under that name, as the JavaScript type it is.
 #[test]
 fn a_step_records_its_position_and_each_local_as_its_javascript_type() {
     let recording = Recording::start(
@@ -89,17 +88,8 @@ fn a_step_records_its_position_and_each_local_as_its_javascript_type() {
         ],
         "the entry step, then each step at its site",
     );
-    let mut values = trace.values_at(1);
-    // A function is recorded by its name.  Its type is not asserted: the
-    // runtime sends `FunctionKind`, but the value is recorded as `raw`, not
-    // as the `function` type the recording declares.
-    let (name, _, value) = values.remove(5);
     assert_eq!(
-        (name.as_str(), value.as_str()),
-        ("callback", "Raw(\"onReady\")")
-    );
-    assert_eq!(
-        values,
+        trace.values_at(1),
         vec![
             named("count", "number", "Int(5)"),
             named("flag", "boolean", "Bool(false)"),
@@ -107,6 +97,8 @@ fn a_step_records_its_position_and_each_local_as_its_javascript_type() {
             named("missing", "undefined", "None"),
             // A kind the addon does not model keeps its text.
             named("big", "raw", "Raw(\"123456789012345678901234567890\")"),
+            // A function is recorded by its name.
+            named("callback", "function", "Raw(\"onReady\")"),
             // Compound values are written as a placeholder of their shape.
             named("list", "array", "Raw(\"[...]\")"),
             named("point", "object", "Raw(\"{...}\")"),
@@ -338,6 +330,82 @@ fn an_assignment_records_its_value_and_where_the_value_came_from() {
             named("f", "number", "Int(2)"),
             named("g", "boolean", "Bool(true)"),
         ],
+    );
+}
+
+/// A function is recorded by its name, as the `function` type the recording
+/// declares: the runtime tags it `FunctionKind` (`encodeValue()` in
+/// `packages/runtime/src/runtime.ts`), the trace-format kind of a function.
+/// It is text, like a value the addon does not model, yet it keeps its own
+/// type wherever a value is recorded -- as a step's local, an assigned value,
+/// a call's argument and its return value -- while a `raw` value beside it
+/// stays `raw`.
+#[test]
+fn a_function_value_is_recorded_as_the_declared_function_type() {
+    let recording = Recording::start(
+        "function-values",
+        json!({
+            "formatVersion": 1,
+            "paths": ["/src/main.js"],
+            "functions": [
+                {"name": "subscribe", "pathIndex": 0, "line": 4, "col": 0, "params": ["listener"]}
+            ],
+            "sites": [
+                {"kind": "step", "pathIndex": 0, "line": 1, "col": 0, "vars": ["callback", "label"]},
+                {"kind": "write", "pathIndex": 0, "line": 2, "col": 0, "target": "handler",
+                 "rvalueKind": "Simple", "rvalueSource": "callback"}
+            ]
+        }),
+    );
+    recording.append(
+        Batch::new()
+            .step(
+                0,
+                &[
+                    encoded("FunctionKind", json!("onReady")),
+                    encoded("Raw", json!("Symbol(ready)")),
+                ],
+            )
+            .assign(1, encoded("FunctionKind", json!("onReady")))
+            .enter(0, &[encoded("FunctionKind", json!("onReady"))])
+            .ret(0, Some(encoded("FunctionKind", json!("anonymous")))),
+    );
+    let trace = recording.finish();
+
+    assert_eq!(
+        trace.values_at(1),
+        vec![
+            named("callback", "function", "Raw(\"onReady\")"),
+            named("label", "raw", "Raw(\"Symbol(ready)\")"),
+            named("handler", "function", "Raw(\"onReady\")"),
+        ],
+        "a step's locals, then the value assigned at that step",
+    );
+    let calls = trace.calls();
+    assert_eq!(calls.len(), 1, "one call: {calls:?}");
+    let call = &calls[0];
+    assert_eq!(
+        trace.values_at(call.entry_step),
+        vec![named("listener", "function", "Raw(\"onReady\")")],
+        "the argument, as a variable of the call's first step",
+    );
+    assert_eq!(
+        (call.args.clone(), call.arg_types.clone()),
+        (
+            vec![("listener".to_string(), "Raw(\"onReady\")".to_string())],
+            vec!["function".to_string()],
+        ),
+        "the argument, as the call records it",
+    );
+    assert_eq!(
+        (call.returned.as_str(), call.returned_type.as_str()),
+        ("Raw(\"anonymous\")", "function"),
+        "the return value",
+    );
+    assert_eq!(
+        trace.types(),
+        javascript_types(),
+        "a function's type is the declared one, not one of its own",
     );
 }
 

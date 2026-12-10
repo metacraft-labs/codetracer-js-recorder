@@ -301,8 +301,12 @@ struct Call {
     entry_step: u64,
     /// `(parameter, value)` as [`shown`] renders it.
     args: Vec<(String, String)>,
+    /// The name of each argument's type, in the order of `args`.
+    arg_types: Vec<String>,
     /// The return value as [`shown`] renders it, or `void` for none.
     returned: String,
+    /// The name of the return value's type, or `void` for none.
+    returned_type: String,
 }
 
 /// A recording written and opened for reading.
@@ -388,6 +392,24 @@ impl Trace {
             .collect()
     }
 
+    /// The name of the type a value the call table holds refers to.  The
+    /// addon writes only the variants [`shown`] spells out; any other is
+    /// named by its variant instead, so a test that meets one says so.
+    fn type_of(&self, value: &Recorded) -> String {
+        let type_id = match value {
+            Recorded::Int { type_id, .. }
+            | Recorded::Float { type_id, .. }
+            | Recorded::Bool { type_id, .. }
+            | Recorded::String { type_id, .. }
+            | Recorded::Raw { type_id, .. }
+            | Recorded::None { type_id } => type_id.0 as u64,
+            other => return format!("<untyped {other:?}>"),
+        };
+        self.reader
+            .type_name(type_id)
+            .expect("the type table holds the value's type")
+    }
+
     /// The calls the program made (the writer's `<toplevel>` root left out).
     fn calls(&self) -> Vec<Call> {
         (0..self.reader.call_count())
@@ -399,28 +421,37 @@ impl Trace {
                     .reader
                     .function(record["function_id"].as_u64().expect("a function id"))
                     .expect("the function table holds the call's function");
-                let args = record["args"]
+                let (args, arg_types) = record["args"]
                     .as_array()
                     .expect("an argument list")
                     .iter()
                     .map(|arg| {
+                        let value = decode_cbor_value_record(&bytes(&arg["value"]));
                         (
-                            self.varname(arg["varname_id"].as_u64().expect("a name id")),
-                            shown(&decode_cbor_value_record(&bytes(&arg["value"]))),
+                            (
+                                self.varname(arg["varname_id"].as_u64().expect("a name id")),
+                                shown(&value),
+                            ),
+                            self.type_of(&value),
                         )
                     })
-                    .collect();
-                let returned = match bytes(&record["return_value"]).as_slice() {
+                    .unzip();
+                let (returned, returned_type) = match bytes(&record["return_value"]).as_slice() {
                     // `VoidReturnMarker` in codetracer-trace-format-nim's
                     // `call_stream.nim`: the call returned no value.
-                    [0xff] => "void".to_string(),
-                    value => shown(&decode_cbor_value_record(value)),
+                    [0xff] => ("void".to_string(), "void".to_string()),
+                    value => {
+                        let value = decode_cbor_value_record(value);
+                        (shown(&value), self.type_of(&value))
+                    }
                 };
                 Call {
                     function,
                     entry_step: record["entry_step"].as_u64().expect("an entry step"),
                     args,
+                    arg_types,
                     returned,
+                    returned_type,
                 }
             })
             .filter(|call| call.function != "<toplevel>")
