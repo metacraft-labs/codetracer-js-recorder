@@ -9,7 +9,7 @@
  *     own map;
  *   * sites resolve through the map at their column, not just their
  *     line, so two statements on one generated line keep their own
- *     original positions;
+ *     original positions, on a one-line bundle's only line too;
  *   * the output source map is chained through the input map, to the
  *     same original line and column.
  *
@@ -127,7 +127,7 @@ describe("finding an inline source map", () => {
     });
   }
 
-  it("EXPECTED FAILURE: a one-line bundle's statements resolve through their own columns", () => {
+  it("resolves a one-line bundle's statements through their own columns", () => {
     // A minified bundle: all its code on one line, then the map comment,
     // which the instrumenter strips, leaving the code as the last line.
     const generated = "var first = 1; var second = 2;";
@@ -139,13 +139,10 @@ describe("finding an inline source map", () => {
       `${generated}\n//# sourceMappingURL=data:application/json;base64,${base64(map)}\n`,
       { filename: "/proj/dist/app.js" },
     );
-    // Fixture: the map is used, and the first statement resolves.
-    const locations = stepLocations(result);
-    expect(locations).toHaveLength(2);
-    expect(locations[0]).toBe(`${ORIGINAL}:1:0`);
-    expectedFailure("the second statement resolves to line 2, column 2", () => {
-      expect(locations[1]).toBe(`${ORIGINAL}:2:2`);
-    });
+    expect(stepLocations(result)).toEqual([
+      `${ORIGINAL}:1:0`,
+      `${ORIGINAL}:2:2`,
+    ]);
   });
 
   it("keeps generated positions when the file names no map", () => {
