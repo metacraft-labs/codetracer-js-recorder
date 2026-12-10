@@ -67,6 +67,7 @@ import {
   fieldValue,
   holeMatcher,
   internally,
+  isSensitive,
   isValueField,
   rememberSensitive,
   sensitiveState,
@@ -277,6 +278,10 @@ export interface RingRecording {
    * Record values (encoded with {@link RING_LIMITS}), not only their types.
    * Off by default: a value the page's code derives from what a visitor
    * typed is holed only as far as {@link scrubRecentExecution} recognises it.
+   * Even then a window keeps types only (`values_withheld`) when the ring
+   * could miss a sensitive value: its consent answered after the install,
+   * it was installed once the document had loaded, a sensitive field came
+   * filled in, or the remembered values reached their cap.
    */
   values?: boolean;
 }
@@ -875,6 +880,38 @@ export function withholdValues(
   return { ...window, events, values_withheld: true };
 }
 
+/**
+ * Whether a sensitive field in `w`'s document has a value it came with: an
+ * `<input>`'s `value` attribute or a `<textarea>`'s text (the server filled
+ * it in). Such a value reaches the page without an input event, so the
+ * ring never remembers it. Read through the getters captured before the
+ * page's code; a document that cannot be read counts as having one.
+ */
+function prefilledSensitiveField(
+  w: Window & typeof globalThis,
+  s: SensitiveState,
+): boolean {
+  return internally(s, () => {
+    try {
+      const list = s.getters.querySelectorAll.call(
+        w.document,
+        "input[value], textarea",
+      );
+      for (let i = 0; i < list.length; i++) {
+        const el = list[i];
+        if (!isSensitive(s, el)) continue;
+        const given = s.getters.hasAttribute.call(el, "value")
+          ? s.getters.getAttribute.call(el, "value")
+          : s.getters.textContent.call(el);
+        if (given !== null && given !== "") return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  });
+}
+
 /** The `__ct` methods, writing into `buffer()` while it is there. */
 function ringRuntime(
   buffer: () => RecentExecutionBuffer | undefined,
@@ -950,13 +987,26 @@ export function installRecentExecutionRing(
   /** True while this function runs: no page event can come before it ends. */
   let installing = true;
   /**
-   * Whether recording started inside the install (the consent answered
-   * `true` at once). A later yes comes after the page could read what was
-   * typed, which the ring never saw and cannot hole: its values are then
-   * never trusted (see `take`). Nothing about the visitor is kept to know
-   * this.
+   * Whether the ring saw every input its window's values could hold: its
+   * recording started inside an install made while the document was still
+   * loading (no field could have been typed into yet), and its listener of
+   * input is in place. A later yes, or a ring installed once the document
+   * has loaded, comes after the page could read what was typed, which the
+   * ring never saw and cannot hole: its values are then never trusted (see
+   * `take`). Nothing about the visitor is kept to know this.
    */
-  let startedAtInstall = false;
+  let sawEveryInput = false;
+  let loadingAtInstall = false;
+  try {
+    const readyState = Object.getOwnPropertyDescriptor(
+      (w as unknown as { Document: { prototype: object } }).Document.prototype,
+      "readyState",
+    )?.get;
+    loadingAtInstall =
+      readyState !== undefined && readyState.call(w.document) === "loading";
+  } catch {
+    loadingAtInstall = false;
+  }
   let consentAsked = false;
   let promiseThen: TransportOriginals["promiseThen"] | undefined;
   let NativePromise: PromiseConstructor | undefined;
@@ -1050,10 +1100,14 @@ export function installRecentExecutionRing(
         status.frozen++;
         const window = buffer.take();
         // Fail closed when holing could miss a value: past the cap of
-        // remembered values (one left them), or when recording started
-        // after the install (a value typed before the consent was never
-        // remembered, and the page may still hold it).
-        return sensitive.evicted === true || !startedAtInstall
+        // remembered values (one left them); when the ring did not see
+        // every input (a late consent or install: a value typed before was
+        // never remembered, and the page may still hold it); or when a
+        // sensitive field came with a value (the server filled it in; no
+        // input event ever showed it).
+        return sensitive.evicted === true ||
+          !sawEveryInput ||
+          prefilledSensitiveField(w, sensitive)
           ? withholdValues(window)
           : window;
       };
@@ -1108,7 +1162,10 @@ export function installRecentExecutionRing(
             }
           }
           status.state = "on";
-          startedAtInstall = installing;
+          sawEveryInput =
+            installing &&
+            loadingAtInstall &&
+            orig.addEventListener !== undefined;
         };
       }
     }

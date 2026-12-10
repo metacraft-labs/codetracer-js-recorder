@@ -114,6 +114,8 @@ const RING_SRC = path.join(
 
 /** What the visitor types into the password field. */
 const PASSWORD = "Tr0ub4dor&3-horse";
+/** A sensitive field's value the server sent (an HTML-safe text). */
+const PREFILL = "Prefilled-Secret-9q7";
 /** A bearer token the page's code puts into a header string. */
 const TOKEN =
   "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ2aXNpdG9yIn0.c2lnbmF0dXJlLXNpZ24";
@@ -1605,6 +1607,10 @@ interface PageConfig {
   clear?: "on";
   /** The page keeps what is typed as it is typed (`save`). */
   save?: "on";
+  /** The ring (and the app after it) installed at DOMContentLoaded. */
+  lateRing?: "on";
+  /** The password field comes with a value from the server. */
+  prefill?: "on";
   consent?: "yes" | "no" | "none";
   /** The ring's own consent callback (to record at all): default yes. */
   ringConsent?: "yes" | "no" | "none" | "later";
@@ -1661,11 +1667,20 @@ function pageHtml(config: PageConfig): string {
   var ringOptions = ${ringJson};
   ringOptions.reporter = window.__reporter;
   ringOptions.consent = ${ringConsent};
-  window.__ring = CtRing.installRecentExecutionRing(ringOptions);
+  ${
+    config.lateRing === "on"
+      ? `document.addEventListener("DOMContentLoaded", function () {
+    window.__ring = CtRing.installRecentExecutionRing(ringOptions);
+    var app = document.createElement("script");
+    app.src = "/app.js";
+    document.body.appendChild(app);
+  });`
+      : "window.__ring = CtRing.installRecentExecutionRing(ringOptions);"
+  }
 </script>
 </head>
 <body>
-<input id="pw" type="password">
+<input id="pw" type="password"${config.prefill === "on" ? ` value="${PREFILL}"` : ""}>
 <button id="boom">boom</button>
 ${
   config.late === "on"
@@ -1674,7 +1689,7 @@ ${
       `<script>globalThis.__ctBoundaryProtocol = { protocol: 1, framework: "late/0.0.0", capabilities: ["input"] };</script>`
     : ""
 }
-<script src="/app.js"></script>
+${config.lateRing === "on" ? "" : '<script src="/app.js"></script>'}
 </body>
 </html>
 `;
@@ -1745,6 +1760,8 @@ function startServer(bundle: string, app: InstrumentedApp): Promise<Server> {
       values: q.get("values") === "off" ? "off" : "on",
       late: q.get("late") === "on" ? "on" : undefined,
       save: q.get("save") === "on" ? "on" : undefined,
+      lateRing: q.get("lateRing") === "on" ? "on" : undefined,
+      prefill: q.get("prefill") === "on" ? "on" : undefined,
     };
     switch (url.pathname) {
       case "/page":
@@ -2300,6 +2317,37 @@ describe("recent-execution ring (real Chromium, an instrumented page)", () => {
       // Consent came after the page could read what was typed: the ring
       // cannot know every value to hole, so it keeps none.
       expect(w!.values_withheld).toBe(true);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("a ring installed after the document loaded keeps no value, even with a synchronous yes", async () => {
+    const r = await runCase(browser, shipped, "late-ring", { lateRing: "on" });
+    try {
+      expect(r.ring.state).toBe("on");
+      expect(r.uploads).toHaveLength(1);
+      const w = r.uploads[0].report.recent_execution;
+      expect(w).toBeDefined();
+      expect(w!.events.some((e) => e.kind === "Call")).toBe(true);
+      // The visitor could have typed before it, unseen.
+      expect(w!.values_withheld).toBe(true);
+      expect(leaksPassword(r.uploads[0].body)).toBe(false);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("a sensitive field the server filled in keeps the window's values out", async () => {
+    const r = await runCase(browser, shipped, "prefill", { prefill: "on" });
+    try {
+      expect(r.uploads).toHaveLength(1);
+      const w = r.uploads[0].report.recent_execution;
+      expect(w).toBeDefined();
+      // The value came with the page, never through an input event.
+      expect(w!.values_withheld).toBe(true);
+      expect(r.uploads[0].body.includes(PREFILL)).toBe(false);
+      expect(leaksPassword(r.uploads[0].body)).toBe(false);
     } finally {
       await r.close();
     }

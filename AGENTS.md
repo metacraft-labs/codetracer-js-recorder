@@ -229,10 +229,12 @@ This is a monorepo managed with npm workspaces:
   instrumented page runs. The freeze takes and empties the ring (one place,
   `take` in `installRecentExecutionRing`); it fails closed, the window
   keeping each value's type only (`withholdValues`), once the sensitive
-  values remembered have reached their cap (`SensitiveState.evicted`) and
-  whenever the consent answered after the install (a value typed before it
-  was never remembered). The consent is asked after the page's `__ct` is
-  in place. Pinned by `tests/browser/recent-execution.test.ts`
+  values remembered have reached their cap (`SensitiveState.evicted`),
+  whenever the ring did not see every input (its consent answered after
+  the install, or it was installed once the document had loaded: a value
+  typed before was never remembered), and when a sensitive field came
+  filled in (`prefilledSensitiveField`). The consent is asked after the
+  page's `__ct` is in place. Pinned by `tests/browser/recent-execution.test.ts`
   (real Chromium against a page the shipped instrumenter instrumented; the
   scrubber-removed and boundary-test-removed falsifiers are built in and
   must keep failing).
