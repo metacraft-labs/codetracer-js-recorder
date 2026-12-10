@@ -5,7 +5,9 @@
  * stdout, `warn` and `error` as stderr). The program's own output must not
  * change: each wrapper still calls the method it replaced, a failure of the
  * capture never reaches the program, and removing the capture puts every
- * method back.
+ * method back. Removing it (what `session.stop()` does) must not break a
+ * wrapper the program kept while it recorded either: a cached method, a
+ * bound copy or a logger still prints through the method it replaced.
  *
  * Each test swaps in its own console methods and restores the real ones
  * afterwards, so nothing here depends on how the test runner prints.
@@ -86,6 +88,35 @@ describe("test_console_capture_is_transparent", () => {
     for (const method of METHODS) {
       expect(console[method], method).toBe(fakes[method]);
     }
+  });
+
+  it("keeps the methods the program kept during recording working after the capture is removed", () => {
+    const { calls, fakes } = fakeConsole();
+    installConsoleCapture(() => {});
+    // While it records, the program takes the console's methods the ways
+    // programs do: a cached method, a bound copy, a logger built from them.
+    const cachedLog = console.log;
+    const boundInfo = console.info.bind(console);
+    const logger = { warn: console.warn, error: console.error };
+    // What it kept are the capture's wrappers, not the methods they replaced.
+    expect(cachedLog).not.toBe(fakes.log);
+    expect(logger.warn).not.toBe(fakes.warn);
+    expect(logger.error).not.toBe(fakes.error);
+
+    // session.stop() removes the capture (packages/runtime/src/runtime.ts).
+    removeConsoleCapture();
+
+    expect(() => cachedLog("l", 1)).not.toThrow();
+    expect(() => boundInfo("i", 2)).not.toThrow();
+    expect(() => logger.warn("w", 3)).not.toThrow();
+    expect(() => logger.error("e", 4)).not.toThrow();
+    // The program's output still went out, through the methods it replaced.
+    expect(calls).toEqual([
+      ["log", ["l", 1]],
+      ["info", ["i", 2]],
+      ["warn", ["w", 3]],
+      ["error", ["e", 4]],
+    ]);
   });
 
   it("keeps a failing capture away from the program", () => {

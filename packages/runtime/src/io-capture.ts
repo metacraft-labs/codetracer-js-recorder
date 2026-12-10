@@ -45,14 +45,23 @@ function formatArgs(args: unknown[]): string {
  * @param onWrite Callback invoked for each console write with (kind, content)
  */
 export function installConsoleCapture(onWrite: WriteCallback): void {
-  // Save originals
-  savedLog = console.log;
-  savedWarn = console.warn;
-  savedError = console.error;
-  savedInfo = console.info;
+  // Each wrapper calls the method it replaced through its own closure, never
+  // through the saved* slots: removeConsoleCapture() clears those, while a
+  // wrapper the program kept during recording (a cached `console.log`, a
+  // bound copy, a logger) is still called after the recording has stopped.
+  const originalLog = console.log;
+  const originalInfo = console.info;
+  const originalWarn = console.warn;
+  const originalError = console.error;
+
+  // Save originals for removeConsoleCapture()
+  savedLog = originalLog;
+  savedWarn = originalWarn;
+  savedError = originalError;
+  savedInfo = originalInfo;
 
   console.log = (...args: unknown[]) => {
-    savedLog!.apply(console, args);
+    originalLog.apply(console, args);
     try {
       onWrite("stdout", formatArgs(args));
     } catch {
@@ -61,7 +70,7 @@ export function installConsoleCapture(onWrite: WriteCallback): void {
   };
 
   console.info = (...args: unknown[]) => {
-    savedInfo!.apply(console, args);
+    originalInfo.apply(console, args);
     try {
       onWrite("stdout", formatArgs(args));
     } catch {
@@ -70,7 +79,7 @@ export function installConsoleCapture(onWrite: WriteCallback): void {
   };
 
   console.warn = (...args: unknown[]) => {
-    savedWarn!.apply(console, args);
+    originalWarn.apply(console, args);
     try {
       onWrite("stderr", formatArgs(args));
     } catch {
@@ -79,7 +88,7 @@ export function installConsoleCapture(onWrite: WriteCallback): void {
   };
 
   console.error = (...args: unknown[]) => {
-    savedError!.apply(console, args);
+    originalError.apply(console, args);
     try {
       onWrite("stderr", formatArgs(args));
     } catch {
