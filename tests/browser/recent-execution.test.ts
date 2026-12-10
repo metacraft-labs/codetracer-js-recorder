@@ -84,8 +84,11 @@ import {
   scrubRecentExecution,
 } from "../../packages/runtime-browser/src/recent-execution.js";
 import {
+  HOLER_FORMS_BUDGET,
+  holeForms,
   holeMatcher,
   holeText,
+  holerFor,
 } from "../../packages/runtime-browser/src/sensitive.js";
 import {
   encodeValue,
@@ -890,6 +893,161 @@ describe("recent-execution ring: the window's scrubbing", () => {
     const started = performance.now();
     expect(holeMatcher(remembered)).toBeUndefined();
     expect(performance.now() - started).toBeLessThan(100);
+  });
+
+  it("the window's longest text is found in every place a text is holed", () => {
+    // In each case only one place holds the password, and no other text
+    // of the window is as long: the window's matcher must be made with it.
+    const pw = "Tr0ub4dor&3-horse";
+    const cases: [
+      string,
+      (b: ReturnType<typeof createRecentExecutionBuffer>) => void,
+      string,
+    ][] = [
+      ["a Value's name", (b) => b.value(`seen:${pw}`, 1), `seen:${HOLE_TOKEN}`],
+      [
+        "an object's key",
+        (b) => b.write(1, { [`k-${pw}`]: 2 }),
+        `k-${HOLE_TOKEN}`,
+      ],
+      [
+        "an array's element",
+        (b) => b.write(1, [1, `k-${pw}`]),
+        `k-${HOLE_TOKEN}`,
+      ],
+      ["a call's argument", (b) => b.enter(1, [`a-${pw}`]), `a-${HOLE_TOKEN}`],
+      ["a return value", (b) => b.ret(1, `r-${pw}`), `r-${HOLE_TOKEN}`],
+    ];
+    for (const [where, record, holed] of cases) {
+      const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+        values: true,
+      });
+      buf.write(9, "ok");
+      record(buf);
+      const text = JSON.stringify(scrubbed_(buf.take(), [pw]));
+      expect(leaksPassword(text), where).toBe(false);
+      expect(text, where).toContain(JSON.stringify(holed).slice(1, -1));
+    }
+    // A number whose text holds a sensitive value it is not derived from.
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+      values: true,
+    });
+    buf.write(1, 1234567890123);
+    expect(
+      (
+        scrubbed_(buf.take(), ["56789"]).events[0] as {
+          value: { value: unknown };
+        }
+      ).value.value,
+    ).toBe(HOLE_TOKEN);
+  });
+
+  it("past its budget, the report's holer holes a text exactly or, if it is as long as a value left out, whole", () => {
+    // mulberry32, as above.
+    let seed = 11;
+    const rnd = (n: number): number => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
+    };
+    const word = (n: number, alphabet: string): string => {
+      let w = "";
+      for (; n > 0; n--) w += alphabet[rnd(alphabet.length)];
+      return w;
+    };
+    for (let round = 0; round < 1; round++) {
+      // Long values whose forms exceed the budget (some encode to three
+      // times their length), and short ones every text can hold.
+      const values: string[] = [];
+      for (let k = 0; k < 110; k++) {
+        values.push(
+          word(20_000 + rnd(50_000), k % 3 === 0 ? "ab\u00e9" : "abcd"),
+        );
+      }
+      for (let k = 0; k < 6; k++) values.push(word(4 + rnd(4), "abcd"));
+      values.sort((x, y) => y.length - x.length);
+      let units = 0;
+      for (const v of values)
+        units += holeForms([v]).reduce((n, f) => n + f.length, 0);
+      expect(units).toBeGreaterThan(2 * HOLER_FORMS_BUDGET); // not vacuous
+      // Every value is a text too, the first left out among them.
+      const texts = [...values];
+      for (let k = 0; k < 12; k++) {
+        const v = values[rnd(values.length)];
+        const at = rnd(v.length);
+        texts.push(`x${v.slice(at, at + 1 + rnd(30_000))}y`);
+      }
+      texts.push(values[3] + values[7]);
+      const hole = holerFor(values, texts);
+      let whole = Infinity;
+      let exactLongest = 0;
+      for (const t of texts) {
+        const got = hole(t);
+        const exact = holeText(t, values);
+        if (got === exact) {
+          if (exact !== HOLE_TOKEN)
+            exactLongest = Math.max(exactLongest, t.length);
+          continue;
+        }
+        // Not exact: holed whole, never a text the values leave alone.
+        expect(got).toBe(HOLE_TOKEN);
+        whole = Math.min(whole, t.length);
+      }
+      // Holed whole only past a length every shorter text is exact under,
+      // and some texts are (the budget was reached).
+      expect(whole).toBeLessThan(Infinity);
+      expect(exactLongest).toBeLessThan(whole);
+      expect(exactLongest).toBeGreaterThan(1_000);
+    }
+  });
+
+  it("an error report with a text as long as the remembered values stays within its budget, holing that text whole", () => {
+    // The Chinese draft edited in its middle, and an error message that
+    // carries a server's 30,000-character answer: every value could be in
+    // the message, and their forms would be 200 million code units.
+    let draft = "\u6211\u4eec\u7684\u4ea7\u54c1".repeat(4000);
+    const values: string[] = [];
+    for (let k = 0; k < 1024; k++) {
+      draft = draft.slice(0, 10_000) + "\u5b57" + draft.slice(10_000);
+      values.push(draft);
+    }
+    values.reverse();
+    const answer = "<html>" + "x".repeat(30_000) + "</html>";
+    const started = performance.now();
+    const r = scrubErrorReport(
+      {
+        kind: "unhandledrejection",
+        errorClass: "Error",
+        message: answer,
+        frames: [
+          {
+            url: "https://x.example/a.js",
+            line: 1,
+            col: 1,
+            fn: `go ${values[9].slice(0, 6)}`,
+          },
+        ],
+        pageUrl: "https://x.example/compose",
+        traceparent: null,
+        occurredAtUnixMs: 0,
+      },
+      { headers: [], queryKeys: [] },
+      // Short values too, which every text is holed with.
+      [...values, "\u6211\u4eec\u7684\u4ea7"],
+    );
+    expect(performance.now() - started).toBeLessThan(500);
+    // The message, as long as the values the budget left out, is holed
+    // whole; the frame's name is holed with the values that fit.
+    expect(r.message).toBe(HOLE_TOKEN);
+    expect(r.frames[0].fn).toBe(`go ${HOLE_TOKEN}\u54c1\u6211`);
+    // Exactly as all the values hole it: none of the long ones is in it.
+    expect(r.frames[0].fn).toBe(
+      holeText(`go ${values[9].slice(0, 6)}`, [
+        ...values,
+        "\u6211\u4eec\u7684\u4ea7",
+      ]),
+    );
   });
 
   it("a window is scrubbed with the values its texts can hold, so long values do not withhold it", () => {

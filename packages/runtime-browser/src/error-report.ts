@@ -273,8 +273,28 @@ export interface RawErrorReport {
   occurredAtUnixMs: number;
 }
 
-/** The longest raw key kept to skip a repeated error before scrubbing. */
+/** The longest raw key kept as it is to skip a repeated error before scrubbing. */
 const MAX_RAW_KEY = 16 * 1024;
+
+/**
+ * What the reporter keeps of an error's raw key (see `capture`): the key
+ * itself when short, otherwise its length and two 32-bit FNV-1a hashes of
+ * its UTF-16 code units (http://www.isthe.com/chongo/tech/comp/fnv/), with
+ * different offset bases. A key always starts with `[` (it is a JSON
+ * array) and a digest with `#`, so the two never coincide; two long keys
+ * share a digest only by a 64-bit collision, which would skip a report.
+ */
+function rawKeyDigest(key: string): string {
+  if (key.length <= MAX_RAW_KEY) return key;
+  let a = 0x811c9dc5;
+  let b = 0x01000193 ^ 0x5bd1e995;
+  for (let i = 0; i < key.length; i++) {
+    const c = key.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193);
+    b = Math.imul(b ^ c, 0x01000193);
+  }
+  return `#${key.length}:${(a >>> 0).toString(16)}:${(b >>> 0).toString(16)}`;
+}
 
 function cut(s: string, n: number): string {
   return s.length > n ? s.slice(0, n) : s;
@@ -612,13 +632,17 @@ export function installErrorReporter(
         occurredAtUnixMs: now.call(Date),
       };
       // The same error raised again, exactly (a handler that throws on
-      // every frame), is not scrubbed again: it would be one report.
-      const rawKey = JSON.stringify([
-        raw.kind,
-        raw.errorClass,
-        raw.message,
-        raw.frames[0] ?? null,
-      ]);
+      // every frame), is not scrubbed again: it was one report. (Not
+      // exactly the outcome of scrubbing it again: had the page remembered
+      // new sensitive values since, they could make it another report.)
+      const rawKey = rawKeyDigest(
+        JSON.stringify([
+          raw.kind,
+          raw.errorClass,
+          raw.message,
+          raw.frames[0] ?? null,
+        ]),
+      );
       if (rawSeen.has(rawKey)) return;
       const holes = currentSensitiveValues(w, sensitive);
       const report = scrubErrorReport(raw, lists, holes);
@@ -632,8 +656,9 @@ export function installErrorReporter(
       ]);
       if (seen.has(key)) return;
       seen.add(key);
-      // Kept in memory only, never sent; at most as many as reports.
-      if (rawKey.length <= MAX_RAW_KEY) rawSeen.add(rawKey);
+      // Kept in memory only, never sent; at most as many as reports, each
+      // at most `MAX_RAW_KEY` code units.
+      rawSeen.add(rawKey);
       status.captured++;
       // The error freezes the ring: its window goes with this report,
       // scrubbed by the same holes, before the consent callback sees it.

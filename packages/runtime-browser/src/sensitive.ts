@@ -1092,7 +1092,15 @@ export function valuesWithin(
  * text ({@link valuesWithin}), by one {@link holeMatcher}, or past its
  * budget by the forms made once ({@link holeForms}). The page may remember
  * many long values (a draft edited in a sensitive field, whose URI form is
- * nine times its length in Chinese); a report's texts are short.
+ * nine times its length in Chinese); a report's texts are mostly short.
+ *
+ * When a text is as long as such values, holing with all of them could
+ * cost seconds: the values are prepared shortest first while their forms
+ * fit {@link HOLER_FORMS_BUDGET}, and a text at least as long as the first
+ * value left out is holed whole (the hole token alone), since it could hold
+ * that value. Every shorter text can hold only values shorter than it, all
+ * prepared, and is holed exactly as `holeText` holes it (the reasoning of
+ * `valuesWithin`).
  */
 export function holerFor(
   values: readonly string[],
@@ -1101,10 +1109,33 @@ export function holerFor(
   let longest = 0;
   for (const t of texts) longest = Math.max(longest, t.length);
   const usable = valuesWithin(values, longest);
-  const matcher = holeMatcher(usable);
-  if (matcher !== undefined) return matcher;
-  const forms = holeForms(usable);
-  return (text: string): string => holeTextWith(text, forms);
+  // Shortest first (a stable sort); the values kept stay in their order,
+  // which decides the order of forms of one length.
+  const byLength = usable
+    .map((v, i) => i)
+    .sort((i, j) => usable[i].length - usable[j].length);
+  const kept = new Array<boolean>(usable.length).fill(false);
+  let units = 0;
+  let cut = Infinity;
+  for (const i of byLength) {
+    for (const f of encodedForms(usable[i])) units += f.length;
+    if (units > HOLER_FORMS_BUDGET) {
+      cut = usable[i].length;
+      break;
+    }
+    kept[i] = true;
+  }
+  const admitted = usable.filter((_, i) => kept[i]);
+  const matcher = holeMatcher(admitted);
+  let hole: TextHoler;
+  if (matcher !== undefined) hole = matcher;
+  else {
+    const forms = holeForms(admitted);
+    hole = (text: string): string => holeTextWith(text, forms);
+  }
+  if (cut === Infinity) return hole;
+  return (text: string): string =>
+    text.length >= cut ? HOLE_TOKEN : hole(text);
 }
 
 /** A text holed: what {@link holeMatcher} makes. */
@@ -1119,6 +1150,14 @@ export type TextHoler = (text: string) => string;
  * seconds and hundreds of megabytes, and are refused.
  */
 export const HOLE_MATCHER_BUDGET = { units: 4_000_000, states: 65_536 };
+
+/**
+ * The most code units of encoded forms {@link holerFor} prepares: the
+ * values it holes with, shortest first, until their forms would exceed it.
+ * The same as {@link HOLE_MATCHER_BUDGET}'s units, so the forms that are
+ * prepared can always be walked by the matcher.
+ */
+export const HOLER_FORMS_BUDGET = HOLE_MATCHER_BUDGET.units;
 
 /**
  * {@link holeText} for `values`, prepared once to hole many texts (a
