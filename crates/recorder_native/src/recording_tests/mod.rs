@@ -15,6 +15,7 @@
 //! `<out>/trace-<handle>` and install the state [`new_recorder_state`]
 //! builds.
 
+mod events;
 mod values;
 
 use super::*;
@@ -28,6 +29,9 @@ use serde_json::{json, Value};
 const STEP: u8 = 0;
 const ENTER: u8 = 1;
 const RET: u8 = 2;
+const THREAD_START: u8 = 4;
+const THREAD_SWITCH: u8 = 5;
+const THREAD_EXIT: u8 = 6;
 const ASSIGNMENT: u8 = 7;
 
 /// The program every test recording names.
@@ -173,6 +177,13 @@ impl Batch {
             .push(json!({"eventIndex": at, "assignmentValue": value}));
         self
     }
+
+    /// A thread-lifecycle event (`THREAD_START`, `THREAD_SWITCH` or
+    /// `THREAD_EXIT`) for the async context `thread`.
+    fn thread(mut self, kind: u8, thread: u32) -> Self {
+        self.push(kind, thread);
+        self
+    }
 }
 
 /// A recording in progress.
@@ -242,6 +253,8 @@ impl Recording {
 /// One entry of the execution stream: a step, or a thread-lifecycle event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Exec {
+    /// The reader's name for the record (`absolute_step`, `thread_switch`, ...).
+    kind: String,
     /// The async context of a thread-lifecycle event.
     thread: Option<u64>,
     path: String,
@@ -332,6 +345,7 @@ impl Trace {
                 )
                 .expect("the step JSON parses");
                 Exec {
+                    kind: record["kind"].as_str().expect("a step kind").to_string(),
                     thread: record["thread_id"].as_u64(),
                     path: self.path(paths[n]),
                     line: lines[n],
