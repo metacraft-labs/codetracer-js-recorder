@@ -105,6 +105,10 @@ describe("test_console_capture_is_transparent", () => {
 
     // session.stop() removes the capture (packages/runtime/src/runtime.ts).
     removeConsoleCapture();
+    // Then the program installs console methods of its own. What it kept
+    // must still reach the methods the capture replaced, as it would have
+    // unrecorded, not whatever the console holds now.
+    const later = fakeConsole();
 
     expect(() => cachedLog("l", 1)).not.toThrow();
     expect(() => boundInfo("i", 2)).not.toThrow();
@@ -117,6 +121,7 @@ describe("test_console_capture_is_transparent", () => {
       ["warn", ["w", 3]],
       ["error", ["e", 4]],
     ]);
+    expect(later.calls).toEqual([]);
   });
 
   it("keeps a failing capture away from the program", () => {
