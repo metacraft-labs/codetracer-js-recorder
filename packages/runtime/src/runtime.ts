@@ -134,6 +134,44 @@ export interface EncodeValueOptions {
 }
 
 /**
+ * The trace type of a finite JavaScript number.
+ *
+ * A number is an `Int` only when it is a safe integer
+ * (`Number.isSafeInteger`) and not negative zero. Every other finite number
+ * is a `Float`:
+ *
+ * - `-0` is a whole number to `Number.isInteger`, but an `Int` has no
+ *   negative zero, so recording it as one drops its sign.
+ * - An integer past 2^53 is no longer exact (`2 ** 53 + 1 === 2 ** 53`), and
+ *   past 2^63 it does not fit the trace's 64-bit `Int` at all.
+ *
+ * NaN and the infinities never reach here: `encodeValue` records them as
+ * `Raw`. The runner `record` emits (`generateRunner()` in
+ * `packages/cli/src/record-cmd.ts`) and the browser runtimes repeat this
+ * rule; keep them in step.
+ */
+export function numberTypeKind(value: number): "Int" | "Float" {
+  return Number.isSafeInteger(value) && !Object.is(value, -0) ? "Int" : "Float";
+}
+
+/**
+ * `JSON.stringify` for the batches handed to the native addon, keeping the
+ * sign of negative zero.
+ *
+ * `JSON.stringify(-0)` is `"0"`, so a `Float` of `-0` would reach the addon
+ * as `+0`. JSON itself can spell `-0`, but `JSON.stringify` never writes it
+ * and a replacer cannot emit a bare number token, so `-0` is sent as the
+ * string `"-0"`, which the addon decodes back to `-0.0` for a `Float`
+ * (`decode_js_number` in `crates/recorder_native/src/lib.rs`). Only a
+ * recorded value can be `-0`: the batches' indices and ids are counters.
+ */
+export function stringifyBatchJson(data: unknown): string {
+  return JSON.stringify(data, (_key, v: unknown) =>
+    typeof v === "number" && Object.is(v, -0) ? "-0" : v,
+  );
+}
+
+/**
  * Encode a JavaScript value into a serializable format with type annotation.
  *
  * Handles primitive types, arrays, plain objects, Map, Set, Error, RegExp,
@@ -186,10 +224,7 @@ function encodeValueInner(
             typeKind: "Raw",
           };
         }
-        if (Number.isInteger(value)) {
-          return { value, typeKind: "Int" };
-        }
-        return { value, typeKind: "Float" };
+        return { value, typeKind: numberTypeKind(value) };
 
       case "string": {
         const truncated =
@@ -1146,9 +1181,9 @@ export function startRecording(
     if (!stopped) {
       try {
         const valuesJson =
-          batch.values.length > 0 ? JSON.stringify(batch.values) : "[]";
+          batch.values.length > 0 ? stringifyBatchJson(batch.values) : "[]";
         const writesJson =
-          batch.writes.length > 0 ? JSON.stringify(batch.writes) : "[]";
+          batch.writes.length > 0 ? stringifyBatchJson(batch.writes) : "[]";
         const markersJson =
           batch.markers.length > 0 ? JSON.stringify(batch.markers) : "[]";
         addon.appendEvents(
