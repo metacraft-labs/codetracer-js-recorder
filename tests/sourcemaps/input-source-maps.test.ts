@@ -336,4 +336,78 @@ describe("the chained output source map", () => {
       });
     }
   });
+
+  it("maps a bundler's glue between two files' code to neither file", () => {
+    // Lines 1 and 3 come from src/a.ts and src/b.ts; line 2 is glue the
+    // bundler added between them, which the input map does not cover.
+    // Unlike a footer, the glue has covered code after it.
+    const A = "src/a.ts";
+    const B = "src/b.ts";
+    const gen = new GenMapping({ file: "bundle.js" });
+    addMapping(gen, {
+      generated: { line: 1, column: 0 },
+      source: A,
+      original: { line: 1, column: 0 },
+    });
+    addMapping(gen, {
+      generated: { line: 3, column: 0 },
+      source: B,
+      original: { line: 1, column: 0 },
+    });
+    const map = JSON.stringify(toEncodedMap(gen));
+    const result = instrument(
+      `var a = 1;\nvar glue = 2;\nvar b = 3;\n// end\n//# sourceMappingURL=data:application/json;base64,${base64(map)}\n`,
+      { filename: "/proj/dist/bundle.js" },
+    );
+    const consumer = new TraceMap(result.map!);
+    // Fixture: the code after the glue is chained to its own file.
+    const b = originalPositionFor(
+      consumer,
+      generatedPosition(result.code, "var b = 3"),
+    );
+    expect([b.source, b.line]).toEqual([B, 1]);
+    // No column of the glue's statement maps to an original file.
+    const glue = "var glue = 2;";
+    const start = generatedPosition(result.code, glue);
+    for (let c = start.column; c < start.column + glue.length; c++) {
+      const pos = originalPositionFor(consumer, {
+        line: start.line,
+        column: c,
+      });
+      expect({ column: c, source: pos.source }).toEqual({
+        column: c,
+        source: null,
+      });
+    }
+  });
+
+  it("keeps code the input map marks as unmapped unmapped after mapped code on its line", () => {
+    // One generated line: the input map sends column 0 to src/a.ts and
+    // marks column 12 (`q`) with a one-field segment, code with no
+    // original source. Dropping the chained segment, instead of keeping
+    // it unmapped, would let a lookup at `q` take the segment before it
+    // on the line, in src/a.ts.
+    const A = "src/a.ts";
+    const gen = new GenMapping({ file: "bundle.js" });
+    addMapping(gen, {
+      generated: { line: 1, column: 0 },
+      source: A,
+      original: { line: 1, column: 0 },
+    });
+    addMapping(gen, { generated: { line: 1, column: 12 } });
+    const map = JSON.stringify(toEncodedMap(gen));
+    const result = instrument(
+      `var x = p + q;\n// end\n//# sourceMappingURL=data:application/json;base64,${base64(map)}\n`,
+      { filename: "/proj/dist/bundle.js" },
+    );
+    const consumer = new TraceMap(result.map!);
+    const start = generatedPosition(result.code, "var x = p + q");
+    // Fixture: the line's mapped code is chained to its file.
+    expect(originalPositionFor(consumer, start).source).toBe(A);
+    const q = originalPositionFor(consumer, {
+      line: start.line,
+      column: start.column + "var x = p + ".length,
+    });
+    expect([q.source, q.line]).toEqual([null, null]);
+  });
 });
