@@ -1101,6 +1101,8 @@ export function valuesWithin(
  * that value. Every shorter text can hold only values shorter than it, all
  * prepared, and is holed exactly as `holeText` holes it (the reasoning of
  * `valuesWithin`).
+ * Past the matcher's budget, a text is also holed whole when searching it
+ * for every form would exceed {@link HOLER_SEARCH_BUDGET}.
  */
 export function holerFor(
   values: readonly string[],
@@ -1130,8 +1132,13 @@ export function holerFor(
   let hole: TextHoler;
   if (matcher !== undefined) hole = matcher;
   else {
+    // Each form is searched for in the whole text: past the search budget
+    // the text is holed whole.
     const forms = holeForms(admitted);
-    hole = (text: string): string => holeTextWith(text, forms);
+    hole = (text: string): string =>
+      formsWithin(forms, text.length) * text.length > HOLER_SEARCH_BUDGET
+        ? HOLE_TOKEN
+        : holeTextWith(text, forms);
   }
   if (cut === Infinity) return hole;
   return (text: string): string =>
@@ -1158,6 +1165,28 @@ export const HOLE_MATCHER_BUDGET = { units: 4_000_000, states: 65_536 };
  * prepared can always be walked by the matcher.
  */
 export const HOLER_FORMS_BUDGET = HOLE_MATCHER_BUDGET.units;
+
+/**
+ * The most a report text is searched for when {@link holerFor} holes it by
+ * its forms (past the matcher's budget): the number of forms that fit in
+ * the text times its length, in code units. A few thousand forms that
+ * share little (each a search of the whole text) in a message of millions
+ * of characters would hold the page's thread for seconds; such a text is
+ * holed whole instead. About a tenth of a second on a laptop.
+ */
+export const HOLER_SEARCH_BUDGET = 200_000_000;
+
+/** How many of `forms` (longest first) are no longer than `length`. */
+function formsWithin(forms: readonly string[], length: number): number {
+  let lo = 0;
+  let hi = forms.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (forms[mid].length > length) lo = mid + 1;
+    else hi = mid;
+  }
+  return forms.length - lo;
+}
 
 /**
  * {@link holeText} for `values`, prepared once to hole many texts (a

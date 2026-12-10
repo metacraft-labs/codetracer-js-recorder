@@ -278,21 +278,35 @@ const MAX_RAW_KEY = 16 * 1024;
 
 /**
  * What the reporter keeps of an error's raw key (see `capture`): the key
- * itself when short, otherwise its length and two 32-bit FNV-1a hashes of
- * its UTF-16 code units (http://www.isthe.com/chongo/tech/comp/fnv/), with
- * different offset bases. A key always starts with `[` (it is a JSON
- * array) and a digest with `#`, so the two never coincide; two long keys
- * share a digest only by a 64-bit collision, which would skip a report.
+ * itself when short, otherwise its length and two independent 32-bit
+ * hashes of its UTF-16 code units: FNV-1a
+ * (http://www.isthe.com/chongo/tech/comp/fnv/) and MurmurHash3's x86_32
+ * mixing with each code unit as a block
+ * (https://github.com/aappleby/smhasher/blob/master/src/MurmurHash3.cpp).
+ * FNV-1a's multiplication carries a difference only upward; Murmur's
+ * rotations carry it down too, so the two do not fail together. A key
+ * always starts with `[` (it is a JSON array) and a digest with `#`, so the
+ * two never coincide; two long keys share a digest only by a collision of
+ * both hashes, which would skip a report (never send one).
  */
-function rawKeyDigest(key: string): string {
+export function rawKeyDigest(key: string): string {
   if (key.length <= MAX_RAW_KEY) return key;
   let a = 0x811c9dc5;
-  let b = 0x01000193 ^ 0x5bd1e995;
+  let b = 0x9747b28c;
   for (let i = 0; i < key.length; i++) {
     const c = key.charCodeAt(i);
     a = Math.imul(a ^ c, 0x01000193);
-    b = Math.imul(b ^ c, 0x01000193);
+    let k = Math.imul(c, 0xcc9e2d51);
+    k = Math.imul((k << 15) | (k >>> 17), 0x1b873593);
+    b ^= k;
+    b = (b << 13) | (b >>> 19);
+    b = (Math.imul(b, 5) + 0xe6546b64) | 0;
   }
+  // Murmur's finalisation, which mixes every bit into every other.
+  b ^= key.length;
+  b = Math.imul(b ^ (b >>> 16), 0x85ebca6b);
+  b = Math.imul(b ^ (b >>> 13), 0xc2b2ae35);
+  b ^= b >>> 16;
   return `#${key.length}:${(a >>> 0).toString(16)}:${(b >>> 0).toString(16)}`;
 }
 

@@ -69,6 +69,7 @@ import { HOLE_TOKEN } from "../../packages/boundary-format/src/index.js";
 import {
   type BrowserErrorReport,
   installErrorReporter,
+  rawKeyDigest,
   scrubErrorReport,
 } from "../../packages/runtime-browser/src/error-report.js";
 import {
@@ -1000,6 +1001,64 @@ describe("recent-execution ring: the window's scrubbing", () => {
       expect(exactLongest).toBeLessThan(whole);
       expect(exactLongest).toBeGreaterThan(1_000);
     }
+  });
+
+  it("past the matcher's budget, a report text the forms would take too long to search is holed whole", () => {
+    // mulberry32, as above.
+    let seed = 5;
+    const rnd = (n: number): number => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
+    };
+    const word = (n: number): string => {
+      let w = "";
+      for (; n > 0; n--) w += 'abcdefghij "!'[rnd(13)];
+      return w;
+    };
+    // A thousand short values that share little (four forms each, too many
+    // automaton states) and one long one, which sets where texts are holed
+    // whole far beyond the message's length.
+    const short: string[] = [];
+    for (let k = 0; k < 1023; k++) short.push(word(24));
+    expect(holeMatcher(short)).toBeUndefined(); // the forms' path, not vacuous
+    const values = [word(1_500_000), ...short];
+    const message = word(1_499_999);
+    const started = performance.now();
+    const hole = holerFor(values, [message, "a"]);
+    const holed = hole(message);
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(holed).toBe(HOLE_TOKEN);
+    // A short text is still holed exactly.
+    const text = `at ${short[7]} and ${short[900].slice(3)}`;
+    expect(hole(text)).toBe(holeText(text, values));
+    expect(hole(text)).toContain(HOLE_TOKEN);
+  });
+
+  it("an error's long raw key is kept as a digest that two different keys do not share", () => {
+    expect(rawKeyDigest('["error","Error","x",null]')).toBe(
+      '["error","Error","x",null]',
+    );
+    // Two keys that differ only in the top bit of some characters: one
+    // FNV-1a hash carries such a difference only upward, so two of them
+    // with the same prime collided after half a million tries.
+    const mark = (bits: number): string => {
+      let s = "";
+      for (let i = 0; i < 22; i++) {
+        s += String.fromCharCode((bits >> i) & 1 ? 0xce00 : 0x4e00);
+      }
+      return `["error","Error","${"x".repeat(17_000)} ${s}",null]`;
+    };
+    const one = rawKeyDigest(mark(15_488));
+    const two = rawKeyDigest(mark(533_504));
+    expect(one.startsWith("#")).toBe(true);
+    expect(one).not.toBe(two);
+    // No two of many keys that differ in such bits share a digest.
+    const digests = new Set<string>();
+    for (let bits = 0; bits < 1 << 12; bits++)
+      digests.add(rawKeyDigest(mark(bits)));
+    expect(digests.size).toBe(1 << 12);
   });
 
   it("an error report with a text as long as the remembered values stays within its budget, holing that text whole", () => {
