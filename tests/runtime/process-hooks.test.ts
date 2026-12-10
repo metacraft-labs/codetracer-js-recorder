@@ -139,16 +139,20 @@ describe("test_runtime_process_hooks", () => {
     expect(run.stderr).toContain("boom from the recorded program");
   });
 
-  it("flushes the buffered events as soon as an unhandled rejection is reported", () => {
+  it("flushes the buffered events by the time an unhandled rejection ends the program", () => {
     const run = runProgram(`
       runtime.__ct.buffer.onFlush = printBatch;
       runtime.__ct.step(1);
       Promise.reject(new Error("rejected"));
       // Runs only after the rejection has been reported, and only if the
-      // program is still alive by then.
+      // program is still alive by then: Node ends it at the rejection.
       setTimeout(() => fs.writeSync(1, "later\\n"), 0);
     `);
-    expect(run.lines[0], run.stderr).toBe('{"ids":[1]}');
+    // The exit hook flushes at the latest. That the crash hook flushes
+    // earlier, as soon as the rejection is reported, is pinned by
+    // test_runtime_process_hooks_leave_crashes_to_node.
+    expect(run.lines, run.stderr).toEqual(['{"ids":[1]}']);
+    expect(run.status).toBe(1);
   });
 });
 
