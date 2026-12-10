@@ -2896,3 +2896,6 @@ mod number_value_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod recording_tests;
