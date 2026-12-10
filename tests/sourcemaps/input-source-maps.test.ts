@@ -11,7 +11,8 @@
  *     line, so two statements on one generated line keep their own
  *     original positions;
  *   * the output source map is chained through the input map, to the
- *     same original line and column.
+ *     same original line and column, and code the input map does not
+ *     cover (a bundler's footer) maps to no original file at all.
  *
  * The input maps are built with `@jridgewell/gen-mapping` and read back
  * with `@jridgewell/trace-mapping`, the libraries the instrumenter
@@ -246,7 +247,7 @@ describe("the chained output source map", () => {
     ]);
   });
 
-  it("EXPECTED FAILURE: code the input map does not cover is not attributed to an original source", () => {
+  it("code the input map does not cover is not attributed to an original source", () => {
     // The input map covers the first two lines only; the third line (a
     // bundler's footer, say) comes from no original source. A fourth
     // line keeps the footer off the file's last line.
@@ -266,15 +267,73 @@ describe("the chained output source map", () => {
       generatedPosition(result.code, "var second = 2"),
     );
     expect([second.source, second.line]).toEqual([ORIGINAL, 2]);
-    expectedFailure(
-      "the footer's statement maps to no line of the original source",
-      () => {
-        const footer = originalPositionFor(
-          consumer,
-          generatedPosition(result.code, "var footer = 3"),
-        );
-        expect(footer.source).not.toBe(ORIGINAL);
-      },
+    // The footer's statement maps to no line of the original source.
+    const footer = originalPositionFor(
+      consumer,
+      generatedPosition(result.code, "var footer = 3"),
     );
+    expect(footer.source).not.toBe(ORIGINAL);
+  });
+
+  it("maps a footer the input map does not cover to none of a bundle's original files", () => {
+    // A bundle of two original files and a footer the bundler added: the
+    // input map sends the first line to src/a.ts and the second to
+    // src/b.ts, and does not cover the third. The output map's only
+    // source is the bundle, so the footer's segments there name source
+    // 0, which among the chained map's sources is src/a.ts: a file the
+    // footer does not come from, at a line that file does not have. A
+    // fourth line keeps the footer off the file's last line.
+    const A = "src/a.ts";
+    const B = "src/b.ts";
+    const gen = new GenMapping({ file: "bundle.js" });
+    addMapping(gen, {
+      generated: { line: 1, column: 0 },
+      source: A,
+      original: { line: 1, column: 0 },
+    });
+    addMapping(gen, {
+      generated: { line: 2, column: 0 },
+      source: B,
+      original: { line: 1, column: 0 },
+    });
+    setSourceContent(gen, A, "const a: number = 1;\n");
+    setSourceContent(gen, B, "const b: number = 2;\n");
+    const map = JSON.stringify(toEncodedMap(gen));
+    const result = instrument(
+      `var a = 1;\nvar b = 2;\nvar footer = 3;\n// end\n//# sourceMappingURL=data:application/json;base64,${base64(map)}\n`,
+      { filename: "/proj/dist/bundle.js" },
+    );
+    const consumer = new TraceMap(result.map!);
+    // Fixture: each covered line is chained to its own file.
+    const covered: [string, string][] = [
+      ["var a = 1", A],
+      ["var b = 2", B],
+    ];
+    for (const [statement, file] of covered) {
+      const pos = originalPositionFor(
+        consumer,
+        generatedPosition(result.code, statement),
+      );
+      expect([statement, pos.source, pos.line, pos.column]).toEqual([
+        statement,
+        file,
+        1,
+        0,
+      ]);
+    }
+    // No column of the footer's statement maps to an original file.
+    const footer = "var footer = 3;";
+    const start = generatedPosition(result.code, footer);
+    for (let c = start.column; c < start.column + footer.length; c++) {
+      const pos = originalPositionFor(consumer, {
+        line: start.line,
+        column: c,
+      });
+      expect({ column: c, source: pos.source, line: pos.line }).toEqual({
+        column: c,
+        source: null,
+        line: null,
+      });
+    }
   });
 });
