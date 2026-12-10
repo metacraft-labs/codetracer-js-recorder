@@ -838,7 +838,9 @@ struct RecorderState {
     spans: Vec<PendingSpan>,
 }
 
-// Global handle counter
+// Global handle counter.  A handle names a recording in this process's
+// calls (`append_events`, `flush_and_stop`, ...); it is not the number of
+// the recording's `trace-<n>` directory, which `create_trace_dir` picks.
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 
 // We use a simple global mutex-protected HashMap for handle management.
@@ -1132,6 +1134,58 @@ fn new_recorder_state(
     }
 }
 
+/// Create the directory a new recording is written to, `<out_dir>/trace-<n>`,
+/// numbered one past the highest `trace-<n>` already in `out_dir`.
+///
+/// Each recording has a directory of its own (the README's
+/// `<out-dir>/trace-<N>/`): one that reused an earlier recording's
+/// directory would write its container over the earlier one.  The number
+/// cannot be the recorder handle, which counts only this process's
+/// recordings: every `record` run is a new process, whose first handle is 1.
+/// Numbering past the highest entry, not into the first gap, keeps the
+/// numbers in the order the recordings were made when an earlier one has
+/// been deleted.  `create_dir` fails when the name is taken, so two
+/// recorders that start at once in the same output directory each claim a
+/// number of their own.
+fn create_trace_dir(out_dir: &Path) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(out_dir)?;
+    // An empty `out_dir` is the working directory, where `join` below puts
+    // the trace directory, so that is the directory to look in.
+    let listed = if out_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        out_dir
+    };
+    let mut n: u64 = 0;
+    // An entry that cannot be read is skipped: the scan only picks where to
+    // start, and `create_dir` below never takes a name that exists.
+    for entry in fs::read_dir(listed)?.flatten() {
+        let taken = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("trace-"))
+            .and_then(|number| number.parse::<u64>().ok());
+        if let Some(taken) = taken {
+            n = n.max(taken);
+        }
+    }
+    loop {
+        n = n.checked_add(1).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "no trace-<n> number is left above the highest in {}",
+                out_dir.display()
+            ))
+        })?;
+        let trace_dir = out_dir.join(format!("trace-{n}"));
+        match fs::create_dir(&trace_dir) {
+            Ok(()) => return Ok(trace_dir),
+            // Another recorder claimed this number after the scan.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[napi]
 pub fn start_recording(opts: JsObject) -> Result<u32> {
     // Extract fields from the options object
@@ -1185,16 +1239,11 @@ pub fn start_recording(opts: JsObject) -> Result<u32> {
     // Allocate a handle
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
 
-    // Create trace directory
-    let trace_dir = Path::new(&out_dir).join(format!("trace-{handle}"));
-    fs::create_dir_all(&trace_dir).map_err(|e| {
+    // Create this recording's own trace directory
+    let trace_dir = create_trace_dir(Path::new(&out_dir)).map_err(|e| {
         Error::new(
             Status::GenericFailure,
-            format!(
-                "Failed to create trace directory {}: {}",
-                trace_dir.display(),
-                e
-            ),
+            format!("Failed to create a trace directory in {out_dir}: {e}"),
         )
     })?;
 
@@ -2894,5 +2943,70 @@ mod number_value_tests {
             ValueRecord::Raw { .. } => {}
             other => panic!("expected Raw, got {other:?}"),
         }
+    }
+}
+
+/// `create_trace_dir`: each recording claims a `trace-<n>` directory of its
+/// own, numbered past every `trace-<n>` already in its output directory.
+#[cfg(test)]
+mod trace_dir_tests {
+    use super::*;
+
+    /// A fresh directory under the system temp dir for one test.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ct-js-trace-dir-{name}-{}-{}",
+            std::process::id(),
+            wall_clock_ns()
+        ));
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn creates_the_output_directory_and_numbers_from_one() {
+        let root = scratch_dir("fresh");
+        let out = root.join("nested").join("out");
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-1"));
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-2"));
+        assert!(out.join("trace-1").is_dir() && out.join("trace-2").is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn numbers_past_every_trace_entry_and_takes_none_of_them() {
+        let out = scratch_dir("existing");
+        fs::create_dir(out.join("trace-1")).unwrap();
+        fs::create_dir(out.join("trace-3")).unwrap();
+        // A file of that name counts too, and is left as it is.
+        fs::write(out.join("trace-4"), b"not a recording").unwrap();
+        // Names that are not `trace-<n>` do not count.
+        for name in ["trace-x", "trace-", "traces-9", "9"] {
+            fs::create_dir(out.join(name)).unwrap();
+        }
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-5"));
+        assert_eq!(fs::read(out.join("trace-4")).unwrap(), b"not a recording");
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn refuses_an_output_directory_that_is_a_file() {
+        let root = scratch_dir("file");
+        let out = root.join("out");
+        fs::write(&out, b"").unwrap();
+        assert!(create_trace_dir(&out).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn refuses_when_no_number_is_left_above_the_highest() {
+        let out = scratch_dir("exhausted");
+        fs::create_dir(out.join(format!("trace-{}", u64::MAX))).unwrap();
+        let err = create_trace_dir(&out).unwrap_err();
+        assert!(
+            err.to_string().contains("no trace-<n> number is left"),
+            "{err}"
+        );
+        fs::remove_dir_all(&out).unwrap();
     }
 }
