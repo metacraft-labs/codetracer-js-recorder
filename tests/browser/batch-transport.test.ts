@@ -239,9 +239,8 @@ function transport(
 
 /**
  * A transport whose configuration (`config`, default `{enabled: true}`)
- * arrived and whose first batch, the `Header`, was accepted. Handed back
- * inside an object: the transport has a method named `then`, so a promise
- * resolved with the transport itself would call it as a thenable's.
+ * arrived and whose first batch, the `Header`, was accepted, handed back
+ * as `{ t }`.
  */
 async function opened(
   page: Page,
@@ -406,6 +405,33 @@ describe("what the transport refuses to start with", () => {
     const t = transport(page, { ingest: "ftp://ingest.example/site" });
     expect(t.status().state).toBe("off");
     expect(page.requests).toEqual([]);
+  });
+});
+
+describe("a cooperating framework", () => {
+  it("can build the transport in an async function and await it", async () => {
+    // A framework uses the transport as the shim does (AGENTS.md), and its
+    // setup may be async. An async function's result and the value given
+    // to Promise.resolve (or to `await`) are adopted as a thenable when
+    // they have a callable `then`, private in TypeScript or not
+    // (https://tc39.es/ecma262/#sec-promise-resolve-functions), so the
+    // transport must have none.
+    const page = new Page();
+    const build = async (): Promise<HttpBatchTransport> => {
+      const t = transport(page);
+      t.append(HEADER, undefined);
+      return t;
+    };
+    const t = await build();
+    expect(t).toBeInstanceOf(HttpBatchTransport);
+    expect(await Promise.resolve(t)).toBe(t);
+    // Awaiting it ran none of its code: it still waits for the one
+    // configuration it asked for, and opens with it.
+    expect(t.status().state).toBe("configuring");
+    expect(page.requests.map((r) => r.url)).toEqual([`${INGEST}/config`]);
+    await page.requests[0].answer(200, { enabled: true });
+    expect(t.status().state).toBe("open");
+    expect(page.batchRequests()).toHaveLength(1);
   });
 });
 
