@@ -2,12 +2,14 @@
   "name": "@codetracer/cli",
   "version": "0.1.0",
   "license": "Apache-2.0",
-  "private": true,
   "description": "CodeTracer JS recorder CLI — instrument and record commands",
   "main": "dist/index.js",
   "bin": {
     "codetracer-js-recorder": "dist/index.js"
   },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc"
   },
