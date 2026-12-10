@@ -1077,14 +1077,29 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       flush();
     });
 
-    process.on("uncaughtException", (err) => {
-      flush();
-      // Re-throw so the default handler still fires.
-      throw err;
-    });
-
-    process.on("unhandledRejection", (_reason) => {
-      flush();
+    // Flush as soon as an uncaught exception is reported, and so a promise
+    // rejection nothing handles (by default Node raises it as one): the
+    // program's own handler may keep it running, or end the process without
+    // the exit listeners. Only as a monitor, which observes the exception
+    // without handling it, so that the crash stays Node's: its exit status,
+    // its report and the exit listeners it runs (where the hook above
+    // flushes again and `startRecording` finalises the trace). An
+    // `uncaughtException` listener would handle the exception instead
+    // (re-throwing from one ends the process with status 7, skipping the
+    // exit listeners and every later listener, another runtime's or the
+    // program's own), and under the default `--unhandled-rejections=throw`
+    // an `unhandledRejection` listener makes Node take the rejection as
+    // handled, so that it neither reports it nor exits.
+    //   https://nodejs.org/api/process.html#event-uncaughtexceptionmonitor
+    //   https://nodejs.org/api/cli.html#--unhandled-rejectionsmode
+    //   https://nodejs.org/api/process.html#exit-codes
+    process.on("uncaughtExceptionMonitor", () => {
+      try {
+        flush();
+      } catch {
+        // A monitor runs inside Node's fatal-exception handler, where
+        // anything thrown replaces the program's own report and status.
+      }
     });
   }
 
@@ -1255,7 +1270,11 @@ export function startRecording(
     }
   }
 
-  // Register process exit hooks to auto-stop
+  // Register process exit hooks to auto-stop. Node runs exit listeners when
+  // a crash (an uncaught exception, or an unhandled rejection it raises as
+  // one) ends the process too, which is why the runtime's crash hook only
+  // observes (`createRuntime`): a hook that re-threw would skip them, and a
+  // program that dies would lose its trace.
   if (!skipProcessHooks) {
     process.on("exit", () => {
       if (!stopped) {

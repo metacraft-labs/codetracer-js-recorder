@@ -357,6 +357,21 @@ describe("test_start_recording_exit_hook", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  /**
+   * Run `script` in a new Node process with the runtime enabled and without
+   * `NODE_OPTIONS`, so that Node's defaults decide how a crash ends it.
+   */
+  function runScript(script: string) {
+    const env = { ...process.env };
+    delete env.CODETRACER_JS_RECORDER_DISABLED;
+    delete env.NODE_OPTIONS;
+    return spawnSync(process.execPath, ["-e", script], {
+      encoding: "utf-8",
+      env,
+      timeout: 60_000,
+    });
+  }
+
   /** Record in a child process that exits without calling stop(). */
   function recordWithoutStop(skipProcessHooks: boolean): string {
     const outDir = path.join(tmpDir, "traces");
@@ -377,15 +392,39 @@ describe("test_start_recording_exit_hook", () => {
       rt.step(1);
       rt.step(2);
     `;
-    const env = { ...process.env };
-    delete env.CODETRACER_JS_RECORDER_DISABLED;
-    const child = spawnSync(process.execPath, ["-e", script], {
-      encoding: "utf-8",
-      env,
-      timeout: 60_000,
-    });
+    const child = runScript(script);
     expect(child.status, child.stderr).toBe(0);
     return outDir;
+  }
+
+  /**
+   * Record in a child process through the `__ct` singleton, whose crash hooks
+   * are installed as in any program that embeds the recorder by importing
+   * it, and end the program with `crash` before it stops the recording.
+   */
+  function recordUntilCrash(crash: string): {
+    status: number | null;
+    stderr: string;
+    outDir: string;
+  } {
+    const outDir = path.join(tmpDir, "traces");
+    const script = `
+      const path = require("node:path");
+      const { __ct, startRecording } = require(${JSON.stringify(RUNTIME_ENTRY)});
+      __ct.init(path.join(${JSON.stringify(tmpDir)}, "codetracer.manifest.json"));
+      const session = startRecording({
+        runtime: __ct,
+        addonPath: ${JSON.stringify(ADDON_PATH)},
+        outDir: ${JSON.stringify(outDir)},
+        program: "app.js",
+      });
+      if (!session) process.exit(3);
+      __ct.step(1);
+      __ct.step(2);
+      ${crash}
+    `;
+    const child = runScript(script);
+    return { status: child.status, stderr: child.stderr, outDir };
   }
 
   /** Every `.ct` container written under `dir`. */
@@ -410,4 +449,38 @@ describe("test_start_recording_exit_hook", () => {
     const outDir = recordWithoutStop(true);
     expect(containers(outDir)).toEqual([]);
   });
+
+  // A failing program's trace is usually the one worth reading, and Node's
+  // own exit status for the crash is what tells its caller it failed
+  // (https://nodejs.org/api/process.html#exit-codes): the runtime's crash
+  // hooks must keep both. The `uncaughtException` hook used to re-throw,
+  // which ends the process with status 7 without running the exit hook that
+  // writes the trace; the `unhandledRejection` hook turned the crash into a
+  // normal exit with status 0.
+  it.each([
+    {
+      name: "an uncaught exception",
+      crash: `throw new Error("boom after recording");`,
+      report: "Error: boom after recording",
+    },
+    {
+      name: "an unhandled rejection",
+      crash: `Promise.reject(new Error("rejected after recording"));`,
+      report: "Error: rejected after recording",
+    },
+  ])(
+    "finalizes a recording when the program dies of $name, which Node still reports with status 1",
+    ({ crash, report }) => {
+      const run = recordUntilCrash(crash);
+      expect(
+        { status: run.status, traces: containers(run.outDir).length },
+        run.stderr,
+      ).toEqual({ status: 1, traces: 1 });
+      expect(run.stderr).toContain(report);
+
+      requireCtPrint();
+      const bundle = ctPrintJson(containers(run.outDir)[0]) as CtPrintBundle;
+      expect(bundle.steps!.length).toBeGreaterThanOrEqual(2);
+    },
+  );
 });
