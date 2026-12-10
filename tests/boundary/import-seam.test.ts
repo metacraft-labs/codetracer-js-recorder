@@ -30,6 +30,8 @@ import {
   buildBundleManifest,
   rewriteDynamicImports,
   rewriteHtmlImports,
+  rewriteWithEdits,
+  shiftMappings,
   stripImportSeam,
 } from "../../packages/boundary-shim/src/index.js";
 import { codetracerBoundaryShimPlugin } from "../../packages/vite-plugin/src/index.js";
@@ -309,5 +311,110 @@ describe("the dynamic import() seam", { timeout: TIMEOUT }, () => {
     expect(pos.source?.endsWith("main.js")).toBe(true);
     expect(pos.line).toBe(1);
     expect(pos.column).toBe(`import("./lazy.js").`.length);
+  });
+
+  it("import_seam_moves_every_source_map_segment_with_the_text_it_maps", () => {
+    // Source Map v3 (https://sourcemaps.info/spec.html), decoded and encoded
+    // by @jridgewell/sourcemap-codec, an implementation independent of the
+    // seam's own.
+    const codec = createRequire(
+      require.resolve("../../packages/instrumenter/package.json"),
+    )(
+      "@jridgewell/sourcemap-codec",
+    ) as typeof import("@jridgewell/sourcemap-codec");
+    const src = `let o = {};\nf(import("./x.js"), import("./y.js", o));`;
+    const { code, original, edits } = rewriteWithEdits(src, "m.js");
+    expect(original).toBe(src);
+    const token = /import|"[^"]*"|\w+|[^\s\w]/g;
+    const line = src.split("\n")[1];
+    const starts = [...line.matchAll(token)].map((m) => m.index);
+    // A segment at the start of every token of the second line, mapping to
+    // the original columns in reverse order, so that the relative fields
+    // the encoding carries are negative.
+    const decoded: [number, number, number, number][][] = [
+      [[0, 0, 0, 0]],
+      starts.map((col, i) => [col, 0, 1, starts[starts.length - 1 - i]]),
+    ];
+    const shifted = codec.decode(
+      shiftMappings(codec.encode(decoded), original, edits),
+    );
+    expect(shifted[0]).toEqual(decoded[0]);
+    const out = code.split("\n")[1];
+    expect(shifted[1].length).toBe(starts.length);
+    shifted[1].forEach((segment, i) => {
+      // Each segment maps to what it mapped to ...
+      expect(segment.slice(1)).toEqual(decoded[1][i].slice(1));
+      // ... from where its text is now: the keyword's segment from the
+      // seam that replaced it, every other one from its own token.
+      const text = line.slice(starts[i]).match(token)![0];
+      const now = text === "import" ? IMPORT_SEAM_CALLEE : text;
+      expect(out.slice(segment[0]).startsWith(now), `${i}: ${text}`).toBe(true);
+    });
+  });
+
+  it("import_seam_finds_the_call_after_comments_between_import_and_its_parenthesis", () => {
+    // `import` and `(` are two tokens: a comment may stand between them,
+    // and it is kept where it was.
+    const src = `import // why\n("./a.js"); import /* how */ ("./b.js");`;
+    const out = rewriteDynamicImports(src, "c.js");
+    expect(out).toBe(
+      `${IMPORT_SEAM_CALLEE} // why\n(${IMPORT_SEAM_LOAD_1}"./a.js"); ` +
+        `${IMPORT_SEAM_CALLEE} /* how */ (${IMPORT_SEAM_LOAD_1}"./b.js");`,
+    );
+    expect(stripImportSeam(out)).toBe(src);
+  });
+
+  it("import_seam_rewrites_a_classic_script_that_is_not_a_module", () => {
+    // Sloppy-mode code (a `with` statement, `await` as a name) is a classic
+    // script, not a module: it is parsed as one and rewritten.
+    for (const src of [
+      `with (o) { import("./a.js"); }`,
+      `var await = 1; import("./a.js");`,
+    ]) {
+      const out = rewriteDynamicImports(src, "old.js");
+      expect(out, src).toContain(seam1(`"./a.js"`));
+      expect(stripImportSeam(out), src).toBe(src);
+    }
+  });
+
+  it("import_seam_rewrites_every_javascript_type_of_inline_script", () => {
+    // HTML's JavaScript MIME type essences, in any case, and no other type.
+    const types = [
+      "application/javascript",
+      "application/x-ecmascript",
+      "text/ecmascript",
+      "TEXT/JavaScript",
+      "text/javascript1.5",
+      "text/jscript",
+      "text/livescript",
+      " module ",
+    ];
+    for (const type of types) {
+      const out = rewriteHtmlImports(
+        `<script type="${type}">import("./a.js")</script>`,
+        "p.html",
+      );
+      expect(out, type).toContain(seam1(`"./a.js"`));
+    }
+    for (const type of [
+      "text/x-template",
+      "text/javascript1.6",
+      "speculationrules",
+    ]) {
+      const html = `<script type="${type}">import("./a.js")</script>`;
+      expect(rewriteHtmlImports(html, "p.html"), type).toBe(html);
+    }
+  });
+
+  it("import_seam_keeps_text_of_the_page_that_only_looks_like_the_loader", () => {
+    // Only the calls change: a string holding the loader's text, with no
+    // rewritten call in the code, is the page's and is kept.
+    const src = `const s = "${IMPORT_SEAM_LOAD_1}"; import("./a.js");`;
+    expect(rewriteDynamicImports(src, "l.js")).toBe(
+      `const s = "${IMPORT_SEAM_LOAD_1}"; ${seam1(`"./a.js"`)};`,
+    );
+    expect(stripImportSeam(`"${IMPORT_SEAM_LOAD_1}"`)).toBe(
+      `"${IMPORT_SEAM_LOAD_1}"`,
+    );
   });
 });
