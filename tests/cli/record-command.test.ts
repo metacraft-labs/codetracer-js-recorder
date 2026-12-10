@@ -292,6 +292,76 @@ describe("record_directory", () => {
     expect(recordedFiles(decoded(r))).toEqual(["index.js"]);
   });
 
+  /**
+   * Prints, as one line of JSON, every entry of the directory the program
+   * runs from, a symbolic link marked `@` and not followed: under `record`,
+   * that is the staging directory.
+   */
+  const LIST_STAGED = [
+    'const fs = require("node:fs");',
+    'const path = require("node:path");',
+    "function list(dir, rel) {",
+    "  const out = [];",
+    "  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {",
+    '    const child = rel === "" ? e.name : rel + "/" + e.name;',
+    '    if (e.isSymbolicLink()) out.push(child + "@");',
+    "    else if (e.isDirectory()) out.push(...list(path.join(dir, e.name), child));",
+    "    else out.push(child);",
+    "  }",
+    "  return out;",
+    "}",
+    'console.log(JSON.stringify(list(__dirname, "").sort()));',
+    "",
+  ].join("\n");
+
+  it("stages no node_modules, no .git and none of the recording's own output", async () => {
+    writeTree(tmp, {
+      "app/index.js": LIST_STAGED,
+      "app/config.json": "{}\n",
+      "app/.git/HEAD": "ref: refs/heads/main\n",
+      // The project's node_modules is linked into the staging directory;
+      // a nested one is not linked, so only the walk keeps it out.
+      "app/node_modules/greeting.js": 'module.exports = "hello";\n',
+      "app/lib/node_modules/dep.js": "module.exports = 1;\n",
+      // An earlier trace in the output directory, which lies in app/.
+      "app/out/trace-1/files/index.js": 'console.log("an earlier trace");\n',
+    });
+    const r = await recordIn(["app", "-o", "app/out"]);
+    expect(r.status, r.stderr).toBe(0);
+    const staged = JSON.parse(r.stdout.split("\n")[0]) as string[];
+    expect(staged).toEqual(
+      expect.arrayContaining(["config.json", "index.js", "node_modules@"]),
+    );
+    const unstaged = new Set(["node_modules", ".git", "out"]);
+    expect(
+      staged.filter((entry) =>
+        entry
+          .replace(/@$/, "")
+          .split("/")
+          .some((segment) => unstaged.has(segment)),
+      ),
+    ).toEqual(["node_modules@"]);
+  });
+
+  it("records the program, not an earlier trace's copy of it, when the output is inside the directory", async () => {
+    // `record .` writes to ./ct-traces/, inside the directory it records,
+    // and each trace there keeps a copy of the program's sources.
+    writeTree(tmp, {
+      "app/index.js": "const answer = 6 * 7;\nconsole.log(answer);\n",
+    });
+    for (const run of ["first", "second"]) {
+      const r = await record(["."], { cwd: path.join(tmp, "app") });
+      expect(r.status, `${run} recording: ${r.stderr}`).toBe(0);
+      expect(r.stdout).toContain("42\n");
+      const { metadata, paths } = decoded(r);
+      expect(metadata.program, run).not.toContain("ct-traces");
+      expect(
+        paths.filter((p) => p.includes("ct-traces")),
+        run,
+      ).toEqual([]);
+    }
+  });
+
   it("enters a directory through its index.ts", async () => {
     writeTree(tmp, {
       "app/index.ts": "const answer: number = 6 * 7;\nconsole.log(answer);\n",

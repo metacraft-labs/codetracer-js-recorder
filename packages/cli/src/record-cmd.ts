@@ -47,20 +47,36 @@ import type {
 } from "@codetracer/instrumenter";
 
 /**
+ * The directories, by name, that the walk of a directory entry does not
+ * descend into. `node_modules` is linked into the staging directory instead
+ * (`linkNodeModules`), never copied: a copy made through that link would
+ * write into the project's own `node_modules`. `.git` holds the
+ * repository's history, which can be far larger than the program, and
+ * changes while `git` runs (its lock files come and go); a program that
+ * reads it finds nothing there under `record`.
+ */
+const UNSTAGED_DIRECTORIES: ReadonlySet<string> = new Set([
+  "node_modules",
+  ".git",
+]);
+
+/**
  * Recursively collect the files of a directory entry: every regular file
- * under `dir`, in the order the walk meets them, except the files inside a
- * `node_modules` directory.
+ * under `dir`, in the order the walk meets them, except those inside an
+ * {@link UNSTAGED_DIRECTORIES} directory or inside `outputDir`, the
+ * recording's own output directory, when it lies in `dir` (`record .`
+ * writes to `./ct-traces/`, and each trace there keeps a copy of the
+ * program's sources, which would otherwise be staged, instrumented and even
+ * taken for the program's `index.js`).
  *
  * The program runs from a staging copy of the directory, so the copy must
  * hold every file the program may load or read, not only the sources that
  * are instrumented: under `node`, `require("./config.json")` or a data file
  * read next to `__dirname` resolves against the directory itself. The
  * caller decides which of these files are instrumented and copies the rest
- * as they are. `node_modules` is linked into the staging directory instead
- * (`linkNodeModules`): a copy made through that link would write into the
- * project's own `node_modules`.
+ * as they are.
  */
-function collectFiles(dir: string): string[] {
+function collectFiles(dir: string, outputDir: string): string[] {
   const results: string[] = [];
 
   function walk(current: string): void {
@@ -68,7 +84,9 @@ function collectFiles(dir: string): string[] {
     for (const entry of entries) {
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name !== "node_modules") walk(fullPath);
+        if (!UNSTAGED_DIRECTORIES.has(entry.name) && fullPath !== outputDir) {
+          walk(fullPath);
+        }
       } else if (entry.isFile()) {
         results.push(fullPath);
       }
@@ -834,6 +852,9 @@ export function recordCommand(args: string[]): void {
         }
       : undefined;
 
+  // Resolve output directory for traces (a directory entry's walk skips it)
+  const traceOutDir = path.resolve(outDir);
+
   // Collect files to instrument
   let files: string[];
   let baseDir: string;
@@ -845,7 +866,7 @@ export function recordCommand(args: string[]): void {
     // may load or read any of them. Select the entry independently of
     // instrumentation filters. Excluded source files must still exist when
     // the instrumented app requires them.
-    files = collectFiles(entryPath);
+    files = collectFiles(entryPath, traceOutDir);
     // Look for index.js or index.ts as entry point
     const indexFile = files.find(
       (f) => path.basename(f) === "index.js" || path.basename(f) === "index.ts",
@@ -907,8 +928,19 @@ export function recordCommand(args: string[]): void {
         !(shouldInstrument(relPath) && shouldInstrument(relPath, filterOpts))
       ) {
         const plainPath = path.join(tmpDir, relPath);
-        fs.mkdirSync(path.dirname(plainPath), { recursive: true });
-        fs.copyFileSync(file, plainPath);
+        try {
+          fs.mkdirSync(path.dirname(plainPath), { recursive: true });
+          fs.copyFileSync(file, plainPath);
+        } catch (err) {
+          // The walk lists files the program may never open: one this user
+          // cannot read, or one deleted since it was listed.  Under `node`
+          // such a file does not stop the program, so it must not stop the
+          // recording either: it is left out, and the program fails only if
+          // it opens it.
+          console.error(
+            `Warning: could not stage '${file}' (${err}); the recorded program will not find it.`,
+          );
+        }
         continue;
       }
       const originalCode = fs.readFileSync(file, "utf-8");
@@ -1056,9 +1088,6 @@ export function recordCommand(args: string[]): void {
       );
       process.exit(1);
     }
-
-    // Resolve output directory for traces
-    const traceOutDir = path.resolve(outDir);
 
     // Determine the instrumented entry file path.  The instrumented
     // output keeps the original filename (autoformat only changes
