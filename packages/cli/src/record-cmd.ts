@@ -1041,7 +1041,10 @@ export function recordCommand(args: string[]): void {
 
     if (slices.length === 0) {
       console.error("Error: no files were successfully instrumented.");
-      process.exit(1);
+      // `return`, not `process.exit()`: the `finally` below must still
+      // remove the staging directory, which holds a copy of the project.
+      process.exitCode = 1;
+      return;
     }
 
     // Merge manifests and write
@@ -1086,7 +1089,9 @@ export function recordCommand(args: string[]): void {
       console.error(
         `Error: native addon not found at '${addonPath}'. Run 'just build-native' first.`,
       );
-      process.exit(1);
+      // As above: let the `finally` remove the staging directory.
+      process.exitCode = 1;
+      return;
     }
 
     // Determine the instrumented entry file path.  The instrumented

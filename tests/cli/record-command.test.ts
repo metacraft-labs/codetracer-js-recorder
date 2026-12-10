@@ -478,6 +478,26 @@ describe("record_staging", () => {
       "node_modules/greeting/index.js",
     ]);
   });
+
+  it("removes its staging directory when it refuses a directory it cannot instrument", async () => {
+    // The refusal comes after the whole directory, its data file
+    // included, was copied to the staging directory: none of it may stay
+    // behind in the temp directory.
+    writeTree(tmp, {
+      "project/index.js": "function (\n",
+      "project/data.json": '{"secret": "kept out of the temp directory"}\n',
+      "staging/.keep": "",
+    });
+    const staging = path.join(tmp, "staging");
+    const r = await recordIn(["project", "-o", "out"], {
+      env: { TMPDIR: staging, TMP: staging, TEMP: staging },
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(
+      "Error: no files were successfully instrumented.",
+    );
+    expect(fs.readdirSync(staging)).toEqual([".keep"]);
+  });
 });
 
 describe("record_step_locals_budget", () => {
