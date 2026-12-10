@@ -15,6 +15,7 @@
 //! `<out>/trace-<handle>` and install the state [`new_recorder_state`]
 //! builds.
 
+mod container;
 mod events;
 mod values;
 mod web_spans;
