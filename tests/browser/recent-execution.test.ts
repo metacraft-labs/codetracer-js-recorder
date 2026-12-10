@@ -510,6 +510,12 @@ describe("recent-execution ring: the window's scrubbing", () => {
     ]);
   });
 
+  /** The largest window the ring can be configured to keep. */
+  const largest = ringBounds({
+    maxEvents: RING_LIMITS.maxEvents.max,
+    maxBytes: RING_LIMITS.maxBytes.max,
+  });
+
   it("holes what a page keeps of a typed value after stripping its punctuation", () => {
     const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
       values: true,
@@ -525,11 +531,19 @@ describe("recent-execution ring: the window's scrubbing", () => {
     buf.write(9, "visitor@example.com"); // not derived: kept
     buf.write(10, 2.5); // not derived: kept
     buf.write(11, Number.MAX_VALUE); // a huge number not derived: kept
+    buf.write(12, 25e19); // a huge round number: too few digits to tell
+    buf.write(13, "&"); // a password's symbols, read one key at a time
+    buf.write(14, "!");
+    buf.write(15, "%^&");
+    buf.write(16, "\u{1F511}"); // an emoji of a password
     const scrubbed = scrubRecentExecution(buf.take(), [
       "+1 (555) 123-4567",
       "12/31/1990",
       "4111-1111-1111-1111",
       "6212 3456 7890 1234 567",
+      "Tr0ub4dor&3!",
+      "!@#$%^&*()",
+      "open \u{1F511} sesame",
     ]);
     const values = scrubbed.events.map(
       (e) => (e as { value: { value: unknown } }).value.value,
@@ -539,6 +553,8 @@ describe("recent-execution ring: the window's scrubbing", () => {
       "visitor@example.com",
       2.5,
       Number.MAX_VALUE,
+      25e19,
+      ...Array.from({ length: 4 }, () => HOLE_TOKEN),
     ]);
   });
 
@@ -559,7 +575,7 @@ describe("recent-execution ring: the window's scrubbing", () => {
     expect(names).toEqual([HOLE_TOKEN, `k-${HOLE_TOKEN}`, "plain"]);
   });
 
-  it("scrubs a full window against a long typed text within a few hundred milliseconds", () => {
+  it("scrubs a full window at the largest bounds against a long typed text within a few hundred milliseconds", () => {
     // The ring remembers each value a sensitive field held while typed: a
     // visitor's paragraph in an undeclared textarea leaves hundreds of
     // prefixes. The freeze runs in the error's listener on the page's
@@ -570,18 +586,47 @@ describe("recent-execution ring: the window's scrubbing", () => {
     ).join("");
     const remembered: string[] = [];
     for (let n = typed.length; n >= 4; n--) remembered.push(typed.slice(0, n));
-    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+    const buf = createRecentExecutionBuffer(largest, () => 0, {
       values: true,
     });
-    for (let i = 0; i < 4000; i++) {
-      buf.write(i, i % 8 !== 0 ? `item-${i}` : { id: i, label: `row ${i}` });
+    for (let i = 0; i < 20_000; i++) {
+      buf.write(
+        i,
+        i % 8 === 0
+          ? { id: i, label: `row ${i}` }
+          : i % 8 === 1
+            ? // Holed through the matcher (not derived as a whole).
+              `Draft: ${typed.slice(0, 4 + (i % 200))}`
+            : `item-${i}`,
+      );
     }
     const window = buf.take();
-    expect(window.events.length).toBeGreaterThan(1000);
+    expect(window.events.length).toBeGreaterThan(3000);
     const started = performance.now();
     const scrubbed = scrubRecentExecution(window, remembered);
     const ms = performance.now() - started;
     expect(scrubbed.events.length).toBe(window.events.length);
+    // Vacuity guard: the matcher's match path ran.
+    expect(JSON.stringify(scrubbed)).toContain(`Draft: ${HOLE_TOKEN}`);
+    expect(ms).toBeLessThan(500);
+  });
+
+  it("scrubs a window of long runs at the largest bounds against a typed run of one character within a few hundred milliseconds", () => {
+    // The worst input for matching from each position: every remembered
+    // prefix of the typed text matches at every position of every text.
+    const typed = " ".repeat(1100);
+    const remembered: string[] = [];
+    for (let n = 1024 + 3; n >= 4; n--) remembered.push(typed.slice(0, n));
+    const buf = createRecentExecutionBuffer(largest, () => 0, {
+      values: true,
+    });
+    for (let i = 0; i < 20_000; i++) buf.write(i, `x${" ".repeat(250)}${i}`);
+    const window = buf.take();
+    expect(window.events.length).toBeGreaterThan(1200);
+    const started = performance.now();
+    const scrubbed = scrubRecentExecution(window, remembered);
+    const ms = performance.now() - started;
+    expect(JSON.stringify(scrubbed)).toContain(`x${HOLE_TOKEN}`);
     expect(ms).toBeLessThan(500);
   });
 

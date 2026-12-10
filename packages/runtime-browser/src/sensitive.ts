@@ -1055,37 +1055,84 @@ export function holeText(text: string, values: readonly string[]): string {
 
 /**
  * The holing of {@link holeText} for `values`, prepared once: their encoded
- * forms are made and indexed by their first {@link MIN_HOLED_LENGTH} code
- * units (every form is at least that long), so holing a text costs its
- * length plus the forms that start where it has those units, not the number
- * of forms. The page may remember up to {@link MAX_REMEMBERED} values (each
- * prefix of what was typed into a sensitive field), and a caller that holes
- * many texts (a report's frames, the recent-execution window) on the page's
- * thread must not pay their forms for each text.
+ * forms are made once and put in an Aho-Corasick automaton over UTF-16 code
+ * units (https://doi.org/10.1145/360825.360855), so finding which forms a
+ * text holds costs its length plus the forms found, never the number of
+ * forms or the forms' lengths at each position. The page may remember up
+ * to {@link MAX_REMEMBERED} values (each prefix of what was typed into a
+ * sensitive field), and a caller that holes many texts (a report's frames,
+ * the recent-execution window) on the page's thread must not pay for them
+ * at each text, or at each position (a typed run of one character matches
+ * at every position of a text that repeats it).
  *
  * The forms found in the text are then replaced longest first, as
  * `holeText` always did: a shorter form inside a longer one's occurrence
- * goes with it.
+ * goes with it. (Unlike before, a form that only the hole token itself
+ * contains is not replaced inside a token already put in.)
  */
 export function holeMatcher(
   values: readonly string[],
 ): (text: string) => string {
-  const forms = [...new Set(values.flatMap(encodedForms))];
-  if (forms.length === 0) return (text) => text;
-  const byStart = new Map<string, string[]>();
-  for (const f of forms) {
-    const key = f.slice(0, MIN_HOLED_LENGTH);
-    const bucket = byStart.get(key);
-    if (bucket === undefined) byStart.set(key, [f]);
-    else bucket.push(f);
+  const node = (): AcNode => ({
+    next: new Map(),
+    form: undefined,
+    fail: undefined,
+    out: undefined,
+  });
+  const root = node();
+  let any = false;
+  for (const v of values) {
+    for (const f of encodedForms(v)) {
+      let n = root;
+      for (let i = 0; i < f.length; i++) {
+        const c = f.charCodeAt(i);
+        let child = n.next.get(c);
+        if (child === undefined) {
+          child = node();
+          n.next.set(c, child);
+        }
+        n = child;
+      }
+      n.form = f;
+      any = true;
+    }
+  }
+  if (!any) return (text) => text;
+  // Failure links (the longest proper suffix that is a trie path) and
+  // output links (the nearest such suffix where a form ends), breadth first.
+  const queue: AcNode[] = [];
+  for (const child of root.next.values()) {
+    child.fail = root;
+    queue.push(child);
+  }
+  for (let q = 0; q < queue.length; q++) {
+    const n = queue[q];
+    for (const [c, child] of n.next) {
+      let f = n.fail;
+      while (f !== undefined && !f.next.has(c)) f = f.fail;
+      child.fail = f === undefined ? root : f.next.get(c)!;
+      child.out = child.fail.form !== undefined ? child.fail : child.fail.out;
+      queue.push(child);
+    }
   }
   return (text: string): string => {
     if (text.length < MIN_HOLED_LENGTH) return text;
     const found = new Set<string>();
-    for (let i = 0; i + MIN_HOLED_LENGTH <= text.length; i++) {
-      const bucket = byStart.get(text.slice(i, i + MIN_HOLED_LENGTH));
-      if (bucket === undefined) continue;
-      for (const f of bucket) if (text.startsWith(f, i)) found.add(f);
+    // A node whose forms (its own and along its output links) were taken:
+    // the chain past it was taken with it, so each is walked once.
+    const taken = new Set<AcNode>();
+    let state = root;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      let n: AcNode | undefined = state;
+      while (n !== undefined && !n.next.has(c)) n = n.fail;
+      state = n === undefined ? root : n.next.get(c)!;
+      let o: AcNode | undefined = state.form !== undefined ? state : state.out;
+      while (o !== undefined && !taken.has(o)) {
+        taken.add(o);
+        found.add(o.form!);
+        o = o.out;
+      }
     }
     if (found.size === 0) return text;
     let out = text;
@@ -1094,6 +1141,18 @@ export function holeMatcher(
     }
     return out;
   };
+}
+
+/**
+ * A state of {@link holeMatcher}'s automaton: a form ends here if `form` is
+ * set; `fail` is the longest proper suffix state, `out` the nearest suffix
+ * state where a form ends.
+ */
+interface AcNode {
+  next: Map<number, AcNode>;
+  form: string | undefined;
+  fail: AcNode | undefined;
+  out: AcNode | undefined;
 }
 
 const utf8Encoder = new TextEncoder();

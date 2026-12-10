@@ -60,6 +60,7 @@ import type { ErrorReporter } from "./error-report.js";
 import type { CtBrowserRuntime } from "./index.js";
 import { isSecretName, redactCredentials } from "./scrub.js";
 import {
+  MIN_HOLED_LENGTH,
   eventField,
   fieldValue,
   holeMatcher,
@@ -395,40 +396,68 @@ function idOf(id: unknown): number {
 const SECRET_VALUE: EncodedValue = { value: "<secret>", typeKind: "Raw" };
 
 /**
- * Text folded for the derived-value test: lower case, its letters and
- * digits only. A page strips what was typed of its punctuation and spaces
- * (a card's spaces and dashes, a phone number's brackets, a date's slashes,
- * `value.replace(/\D/g, "")`) before it keeps it.
+ * Text folded for the derived-value test, two ways. `foldWords`: lower
+ * case, its letters and digits only; a page strips what was typed of its
+ * punctuation and spaces (a card's spaces and dashes, a phone number's
+ * brackets, a date's slashes, `value.replace(/\D/g, "")`) before it keeps
+ * it. `foldSpaces`: lower case, without whitespace and `.`, `_`, `-` only,
+ * so a text that is a value's symbols (one key of it read at a time: `&`,
+ * an emoji), which `foldWords` reduces to nothing, is still recognised.
  */
-function fold(text: string): string {
+function foldWords(text: string): string {
   return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function foldSpaces(text: string): string {
+  return text.toLowerCase().replace(/[\s._-]+/g, "");
+}
+
+/**
+ * The folded values, joined by a separator neither fold keeps (a newline),
+ * so one search tells whether a folded text is part of any of them. A value
+ * that is part of a longer one is left out: the remembered prefixes of a
+ * typed text collapse to the longest, and the search costs the distinct
+ * text typed, not the number of values remembered.
+ */
+function joinFolded(values: readonly string[], fold: (t: string) => string) {
+  const folded = [...new Set(values.map(fold))]
+    .filter((f) => f !== "")
+    .sort((a, b) => b.length - a.length);
+  let joined = "";
+  for (const f of folded) if (!joined.includes(f)) joined += `\n${f}`;
+  return joined;
 }
 
 /**
  * What a window is scrubbed with, prepared once per freeze (the freeze runs
  * on the page's thread, and the page may remember many values): the holing
- * of the values' encoded forms, and the values folded, joined by a
- * separator `fold` never keeps, so one search tells whether a folded text
- * is part of any of them.
+ * of the values' encoded forms, and the values folded both ways.
  */
 interface Holes {
   hole: (text: string) => string;
-  folded: string;
+  words: string;
+  spaces: string;
 }
 
 function holesOf(values: readonly string[]): Holes {
   return {
     hole: holeMatcher(values),
-    folded: values
-      .map(fold)
-      .filter((f) => f !== "")
-      .join("\n"),
+    words: joinFolded(values, foldWords),
+    spaces: joinFolded(values, foldSpaces),
   };
 }
 
-/** Whether `folded` (non-empty, folded) is part of a folded sensitive value. */
-function derived(folded: string, holes: Holes): boolean {
-  return folded !== "" && holes.folded.includes(folded);
+/** Whether all of `text`, folded either way, is part of a sensitive value. */
+function derived(text: string, holes: Holes): boolean {
+  const words = foldWords(text);
+  if (words !== "" && holes.words.includes(words)) return true;
+  const spaces = foldSpaces(text);
+  return spaces !== "" && holes.spaces.includes(spaces);
+}
+
+/** Whether `digits` (a number's, non-empty) are part of a sensitive value. */
+function derivedDigits(digits: string, holes: Holes): boolean {
+  return digits !== "" && holes.words.includes(digits);
 }
 
 /**
@@ -440,7 +469,7 @@ function derived(folded: string, holes: Holes): boolean {
  * is holed, then its credentials are redacted.
  */
 function scrubText(text: string, holes: Holes): string {
-  if (derived(fold(text), holes)) return HOLE_TOKEN;
+  if (derived(text, holes)) return HOLE_TOKEN;
   return redactCredentials(holes.hole(text));
 }
 
@@ -448,7 +477,8 @@ function scrubText(text: string, holes: Holes): string {
  * Whether `n` is a sensitive value parsed as a number: its text is derived
  * from one (a PIN), or it is larger than a double holds exactly and the
  * digits it kept, all but the last (which rounding may have changed), are
- * (a card number parsed with `Number`).
+ * (a card number parsed with `Number`), when they are at least
+ * {@link MIN_HOLED_LENGTH} (a round number keeps too few to tell).
  */
 function derivedNumber(n: number, holes: Holes): boolean {
   const text = String(n);
@@ -461,7 +491,7 @@ function derivedNumber(n: number, holes: Holes): boolean {
     .replace(/\D/g, "")
     .replace(/0+$/, "")
     .slice(0, -1);
-  return derived(kept, holes);
+  return kept.length >= MIN_HOLED_LENGTH && derivedDigits(kept, holes);
 }
 
 function scrubValue(v: RingValue, holes: Holes): RingValue {
