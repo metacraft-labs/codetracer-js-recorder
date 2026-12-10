@@ -154,7 +154,9 @@ const DIGEST_PAGE = page(
 /**
  * `held-observer.html`: a script observes an element no one changes and
  * sets a timer, which runs while the parser waits for the second piece; a
- * script there takes the observer's records.
+ * script there takes the observer's records. The page is cut right after
+ * the first script, in an attribute of the next element, so the parser
+ * waits right after the script, where the timer runs.
  */
 const OBSERVER_PAGE = page(
   "held observer",
@@ -167,8 +169,7 @@ const OBSERVER_PAGE = page(
       setTimeout(function () {
         slot("timer", "timer=" + (Date.now() > 0));
       }, 0);
-    </script>
-<!--ct:chunk-->
+    </script><p id="second" title="<!--ct:chunk-->">second</p>
     <script>
       slot("taken", "taken=" + observer.takeRecords().length);
     </script>`,
@@ -335,8 +336,9 @@ describe("page work the replay lets run while the document loads", () => {
       // Vacuity: the timer ran while the parser waited for the second
       // piece, and the next thing the page did was the script there taking
       // the observer's records. Nothing of the page's ran in between (input
-      // the browser dispatched may have, at the same position), so the read
-      // is due at a quiescent point, with the parser held where it waited.
+      // the browser dispatched may have, with the document as the timer
+      // left it), so the read is due at a quiescent point, with the parser
+      // held where it waited.
       const timer = indexWhere(rs, "Task", (t) => t.kind === TIMEOUT_TASK);
       const waited = loadingBefore(rs, timer);
       expect(waited.phase).toBe(1);
@@ -354,8 +356,15 @@ describe("page work the replay lets run while the document loads", () => {
             (r.record === "Task" && r.kind !== INPUT_TASK),
         ),
       ).toEqual([]);
+      // The timer's slot is the one change: an element and its text.
+      const afterTimer = {
+        ...waited,
+        seq: 0n,
+        elements: waited.elements + 1,
+        text: waited.text + "timer=true".length,
+      };
       for (const r of between.filter((x) => x.record === "Loading")) {
-        expect({ ...r, seq: 0n }).toEqual({ ...waited, seq: 0n });
+        expect({ ...r, seq: 0n }).toEqual(afterTimer);
       }
       expect(
         rs.some(
