@@ -56,8 +56,9 @@ import {
 
 const TIMEOUT = 120_000;
 
-/** `Task.kind` of a timer and of a platform task (§5.2). */
+/** `Task.kind` of a timer, of input and of a platform task (§5.2). */
 const TIMEOUT_TASK = 1;
+const INPUT_TASK = 5;
 const PLATFORM_TASK = 13;
 /** `PlatformValue.src` of a `MutationObserver`'s records (§5.2). */
 const MUTATION_OBSERVER = 3;
@@ -130,7 +131,9 @@ const LEGACY_SCRIPT = 'slot("legacy", "legacy ran");\n';
 /**
  * `loading-digest.html`: a script the parser runs digests a string; the
  * continuation writes the digest's first byte, whether the parser had
- * inserted the element after the script yet, and reads the clock.
+ * inserted the element after the script yet, and reads the clock. The
+ * page is cut right after the script, in an attribute of the next element,
+ * so the continuation runs where the parser stands right after the script.
  */
 const DIGEST_PAGE = page(
   "loading digest",
@@ -145,8 +148,7 @@ const DIGEST_PAGE = page(
               ",clock=" + (Date.now() > 0),
           );
         });
-    </script>
-    <p id="after">after</p>`,
+    </script><p id="after" title="<!--ct:chunk-->">after</p>`,
 );
 
 /**
@@ -295,7 +297,10 @@ describe("page work the replay lets run while the document loads", () => {
   it(
     "a_platform_task_settled_inside_its_script_is_taken_there_only_as_the_kind_registered",
     async () => {
-      const { records: rs, slots } = await rr.recordPage("loading-digest.html");
+      const { records: rs, slots } = await recordHeld(
+        "loading-digest.html",
+        "#digest",
+      );
       const first = createHash("sha256").update("d").digest()[0];
       // Vacuity: the digest settled before the parser went on past its
       // script, while the document parsed.
@@ -329,21 +334,29 @@ describe("page work the replay lets run while the document loads", () => {
       expect(slots).toEqual(["timer=true", "taken=0"]);
       // Vacuity: the timer ran while the parser waited for the second
       // piece, and the next thing the page did was the script there taking
-      // the observer's records: nothing ran in between, so the read is due
-      // at a quiescent point, with the parser held.
+      // the observer's records. Nothing of the page's ran in between (input
+      // the browser dispatched may have, at the same position), so the read
+      // is due at a quiescent point, with the parser held where it waited.
       const timer = indexWhere(rs, "Task", (t) => t.kind === TIMEOUT_TASK);
-      expect(loadingBefore(rs, timer).phase).toBe(1);
+      const waited = loadingBefore(rs, timer);
+      expect(waited.phase).toBe(1);
       const take = indexWhere(
         rs,
         "PlatformValue",
         (v) => v.src === MUTATION_OBSERVER && v.query === "takeRecords",
       );
       expect(take).toBeGreaterThan(timer);
+      const between = rs.slice(timer + 1, take);
       expect(
-        rs
-          .slice(timer + 1, take)
-          .filter((r) => ["Loading", "Task", "DocTask"].includes(r.record)),
+        between.filter(
+          (r) =>
+            r.record === "DocTask" ||
+            (r.record === "Task" && r.kind !== INPUT_TASK),
+        ),
       ).toEqual([]);
+      for (const r of between.filter((x) => x.record === "Loading")) {
+        expect({ ...r, seq: 0n }).toEqual({ ...waited, seq: 0n });
+      }
       expect(
         rs.some(
           (r) =>
