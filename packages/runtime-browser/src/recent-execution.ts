@@ -63,12 +63,12 @@ import {
   MIN_HOLED_LENGTH,
   eventField,
   fieldValue,
-  type TextHoler,
   holeMatcher,
   internally,
   isValueField,
   rememberSensitive,
   sensitiveState,
+  valuesWithin,
 } from "./sensitive.js";
 import {
   type EncodedValue,
@@ -423,6 +423,14 @@ function foldSpaces(text: string): string {
 const FOLDED_BUDGET = 65_536;
 
 /**
+ * The most code units of sensitive values a freeze folds (each fold reads
+ * every value): past it the window is withheld before any folding. A
+ * visitor's draft of 100,000 characters edited in its middle leaves a
+ * hundred million, which would take seconds to fold to find out.
+ */
+const FOLD_INPUT_BUDGET = 4_000_000;
+
+/**
  * The folded values, joined by a separator neither fold keeps (a newline),
  * so one search tells whether a folded text is part of any of them, or
  * `undefined` past {@link FOLDED_BUDGET}. A value that is a prefix of
@@ -512,20 +520,67 @@ interface Holes {
 
 /**
  * `undefined` when the values cannot be prepared within the freeze's
- * budget (`HOLE_MATCHER_BUDGET` in `sensitive.ts`, {@link FOLDED_BUDGET}).
- * `matcher`: `holeMatcher(values)` already made (`null`: past its budget).
+ * budget (`HOLE_MATCHER_BUDGET` in `sensitive.ts`, {@link FOLD_INPUT_BUDGET},
+ * {@link FOLDED_BUDGET}). The matcher needs only the values no longer than `longest`, the window's
+ * longest text (`valuesWithin`: it holes as all of them would); the derived
+ * test needs them all (a text can be part of a longer value).
  */
 function holesOf(
   values: readonly string[],
-  matcher?: TextHoler | null,
+  longest: number,
 ): Holes | undefined {
-  const hole = matcher === undefined ? holeMatcher(values) : matcher;
-  if (hole === undefined || hole === null) return undefined;
+  let total = 0;
+  for (const v of values) total += v.length;
+  if (total > FOLD_INPUT_BUDGET) return undefined;
+  const hole = holeMatcher(valuesWithin(values, longest));
+  if (hole === undefined) return undefined;
   const words = joinFolded(values, foldWords);
   if (words === undefined) return undefined;
   const spaces = joinFolded(values, foldSpaces);
   if (spaces === undefined) return undefined;
   return { hole, words: partOf(words), spaces: partOf(spaces) };
+}
+
+/**
+ * The longest text the scrubbing holes in `window`: a string value, an
+ * object's key, a `Value`'s name, a number's text.
+ */
+function longestText(window: RecentExecutionWindow): number {
+  let longest = 0;
+  const visit = (v: RingValue): void => {
+    if (!("value" in v)) return;
+    const inner: unknown = v.value;
+    if (typeof inner === "string" || typeof inner === "number") {
+      longest = Math.max(longest, String(inner).length);
+    } else if (Array.isArray(inner)) {
+      for (const e of inner) visit(e as RingValue);
+    } else if (inner !== null && typeof inner === "object") {
+      const fields = (inner as { fields?: unknown }).fields;
+      if (!Array.isArray(fields)) return;
+      for (const f of fields as { name: unknown; value: RingValue }[]) {
+        longest = Math.max(longest, String(f.name).length);
+        visit(f.value);
+      }
+    }
+  };
+  for (const e of window.events) {
+    switch (e.kind) {
+      case "Call":
+        e.args.forEach(visit);
+        break;
+      case "Return":
+        visit(e.returnValue);
+        break;
+      case "Assignment":
+        visit(e.value);
+        break;
+      case "Value":
+        longest = Math.max(longest, e.name.length);
+        visit(e.value);
+        break;
+    }
+  }
+  return longest;
 }
 
 /** Whether all of `text`, folded either way, is part of a sensitive value. */
@@ -667,10 +722,8 @@ function scrubEvent(e: WindowEvent, holes: Holes): WindowEvent {
 export function scrubRecentExecution(
   window: RecentExecutionWindow,
   holes: readonly string[],
-  /** `holeMatcher(holes)` already made (`null`: past its budget). */
-  matcher?: TextHoler | null,
 ): RecentExecutionWindow | undefined {
-  const h = holesOf(holes, matcher);
+  const h = holesOf(holes, longestText(window));
   if (h === undefined) return undefined;
   const events = window.events.map((e) => scrubEvent(e, h));
   // Back within the bound: the array's brackets, each event and a comma.

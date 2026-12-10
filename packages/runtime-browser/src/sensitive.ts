@@ -1072,6 +1072,41 @@ export function holeTextWith(text: string, forms: readonly string[]): string {
   return out;
 }
 
+/**
+ * The values of `values` no longer than `longest`: all that can change a
+ * text of at most that length. A longer value cannot be in it, and each of
+ * its forms is at least as long (its raw form is its shortest), so
+ * {@link holeText} tries them first, on a text it has not changed yet, and
+ * they find nothing; leaving them out holes it exactly as all of them do.
+ */
+export function valuesWithin(
+  values: readonly string[],
+  longest: number,
+): string[] {
+  return values.filter((v) => v.length <= longest);
+}
+
+/**
+ * The holing of `texts` with `values`, prepared once, holing each exactly
+ * as {@link holeText} would: with the values no longer than the longest
+ * text ({@link valuesWithin}), by one {@link holeMatcher}, or past its
+ * budget by the forms made once ({@link holeForms}). The page may remember
+ * many long values (a draft edited in a sensitive field, whose URI form is
+ * nine times its length in Chinese); a report's texts are short.
+ */
+export function holerFor(
+  values: readonly string[],
+  texts: readonly string[],
+): TextHoler {
+  let longest = 0;
+  for (const t of texts) longest = Math.max(longest, t.length);
+  const usable = valuesWithin(values, longest);
+  const matcher = holeMatcher(usable);
+  if (matcher !== undefined) return matcher;
+  const forms = holeForms(usable);
+  return (text: string): string => holeTextWith(text, forms);
+}
+
 /** A text holed: what {@link holeMatcher} makes. */
 export type TextHoler = (text: string) => string;
 
@@ -1107,7 +1142,7 @@ export function holeMatcher(values: readonly string[]): TextHoler | undefined {
   const node = (): AcNode => ({
     next: new Map(),
     form: undefined,
-    order: 0,
+    orders: [],
     fail: undefined,
     out: undefined,
   });
@@ -1138,13 +1173,15 @@ export function holeMatcher(values: readonly string[]): TextHoler | undefined {
         }
         n = child;
       }
-      // The order of the form's first appearance, as holeText's stable
-      // sort keeps it among forms of one length.
+      // Each place the form has in holeText's list (its stable sort keeps
+      // them among forms of one length): a form two values give is
+      // replaced twice, and near the hole token the second replacement
+      // can find what the first made.
       if (n.form === undefined) {
         n.form = f;
-        n.order = order;
         if (/[\uFDD0\uFDD1]/.test(f) || HOLE_TOKEN.includes(f)) edge.push(n);
       }
+      n.orders.push(order);
       order++;
     }
   }
@@ -1187,10 +1224,14 @@ export function holeMatcher(values: readonly string[]): TextHoler | undefined {
     }
     for (const e of edge) if (!taken.has(e)) found.push(e);
     if (found.length === 0) return text;
-    found.sort((a, b) => b.form!.length - a.form!.length || a.order - b.order);
+    const tries: { form: string; order: number }[] = [];
+    for (const n of found) {
+      for (const order of n.orders) tries.push({ form: n.form!, order });
+    }
+    tries.sort((a, b) => b.form.length - a.form.length || a.order - b.order);
     let out = text;
-    for (const { form } of found) {
-      if (out.includes(form!)) out = out.split(form!).join(HOLE_TOKEN);
+    for (const { form } of tries) {
+      if (out.includes(form)) out = out.split(form).join(HOLE_TOKEN);
     }
     return out;
   };
@@ -1198,14 +1239,15 @@ export function holeMatcher(values: readonly string[]): TextHoler | undefined {
 
 /**
  * A state of {@link holeMatcher}'s automaton: a form ends here if `form` is
- * set (`order`: where holeText's sort puts it among forms of its length);
+ * set (`orders`: each place holeText's sort puts it among forms of its
+ * length);
  * `fail` is the longest proper suffix state, `out` the nearest suffix
  * state where a form ends.
  */
 interface AcNode {
   next: Map<number, AcNode>;
   form: string | undefined;
-  order: number;
+  orders: number[];
   fail: AcNode | undefined;
   out: AcNode | undefined;
 }

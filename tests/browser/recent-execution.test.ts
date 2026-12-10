@@ -703,39 +703,151 @@ describe("recent-execution ring: the window's scrubbing", () => {
     expect(holeMatcher(edge)!("XXXXXXXXabcd")).toBe(
       holeText("XXXXXXXXabcd", edge),
     );
-    // Dense overlaps: few symbols, many values, prefixes and repeats, and
-    // texts made of overlapping values.
+    // A value that is another's encoded form near the token's edge: the
+    // form occurs twice in holeText's list, and its second replacement
+    // finds what the first made.
+    const twice = ['\uFDD1\\"a', '\uFDD1"a'];
+    expect(holeMatcher(twice)!('\uFDD1\\"a\\"a')).toBe(
+      holeText('\uFDD1\\"a\\"a', twice),
+    );
+    expect(holeMatcher(["ct:h", "ct:h"])!("ct:h")).toBe(
+      holeText("ct:h", ["ct:h", "ct:h"]),
+    );
+    // Dense overlaps: few symbols (with those the encodings and the hole
+    // token use), many values, prefixes, values that are other values'
+    // encoded forms, and texts made of whole and overlapping values.
+    // mulberry32 (https://gist.github.com/tommyettinger/46a874533244883189143505d203312c):
+    // the low bits of a power-of-two linear congruential generator repeat
+    // with a short period, which would leave most branches untried.
     let seed = 7;
     const rnd = (n: number): number => {
-      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
-      return seed % n;
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
+    };
+    let alphabet = "abc";
+    const word = (min: number, max: number): string => {
+      let w = "";
+      for (let n = min + rnd(max - min + 1); n > 0; n--) {
+        w += alphabet[rnd(alphabet.length)];
+      }
+      return w;
+    };
+    const alphabets = [
+      "abc",
+      "ab%",
+      "a \uFDD1",
+      "ab",
+      '\\"+%25\uFDD1',
+      "ct:hole\uFDD0\uFDD1",
+    ];
+    const tried = { pieces: 0, overlapping: 0, encoded: 0, holed: 0 };
+    for (let it = 0; it < 30_000; it++) {
+      alphabet = alphabets[it % alphabets.length];
+      const vs: string[] = [];
+      for (let n = 1 + rnd(30); n > 0; n--) vs.push(word(4, 8));
+      if (rnd(2) === 0) vs.push(...vs.map((v) => v.slice(0, 4 + rnd(3))));
+      if (rnd(2) === 0) {
+        tried.encoded++;
+        const v = vs[rnd(vs.length)];
+        vs.push(JSON.stringify(v).slice(1, -1));
+        try {
+          vs.push(encodeURIComponent(v));
+        } catch {
+          // A lone surrogate.
+        }
+      }
+      vs.sort((a, b) => b.length - a.length);
+      let text: string;
+      if (rnd(2) === 0) {
+        const n = 1 + rnd(4);
+        if (n > 1) tried.pieces++;
+        text = Array.from({ length: n }, () =>
+          rnd(2) === 0 ? vs[rnd(vs.length)] : word(0, 6),
+        ).join("");
+      } else {
+        // Values overlapping: each next one starts inside the last.
+        tried.overlapping++;
+        text = vs
+          .slice(0, 2 + rnd(3))
+          .reduce((t, v) => t.slice(0, t.length - rnd(4)) + v, "");
+      }
+      const expected = holeText(text, vs);
+      if (expected !== text) tried.holed++;
+      expect(holeMatcher(vs)!(text), JSON.stringify({ vs, text })).toBe(
+        expected,
+      );
+    }
+    // Vacuity guard: every kind of case was tried, many times.
+    expect(tried.pieces).toBeGreaterThan(5000);
+    expect(tried.overlapping).toBeGreaterThan(10_000);
+    expect(tried.encoded).toBeGreaterThan(10_000);
+    expect(tried.holed).toBeGreaterThan(15_000);
+  });
+
+  it("a report or a window is holed with the values no longer than its longest text, exactly as with all", () => {
+    // A value longer than every text holed cannot be in any of them, and
+    // each of its forms is at least as long: holeText tries those first,
+    // on texts it has not changed yet, so leaving them out changes
+    // nothing.
+    let seed = 11;
+    const rnd = (n: number): number => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
     };
     const word = (min: number, max: number): string => {
       let w = "";
       for (let n = min + rnd(max - min + 1); n > 0; n--)
-        w += alphabet[rnd(alphabet.length)];
+        w += "ab %\uFDD1"[rnd(5)];
       return w;
     };
-    let alphabet = "abc";
-    for (let it = 0; it < 30_000; it++) {
-      alphabet = ["abc", "ab%", "a \uFDD1", "ab"][it % 4];
-      const vs: string[] = [];
-      for (let n = 1 + rnd(30); n > 0; n--) vs.push(word(4, 8));
-      if (rnd(2) === 0) vs.push(...vs.map((v) => v.slice(0, 4 + rnd(3))));
-      vs.sort((a, b) => b.length - a.length);
-      const text =
-        rnd(2) === 0
-          ? Array.from({ length: 1 + rnd(4) }, () =>
-              rnd(2) === 0 ? vs[rnd(vs.length)] : word(0, 6),
-            ).join("")
-          : // Values overlapping: each next one starts inside the last.
-            vs
-              .slice(0, 2 + rnd(3))
-              .reduce((t, v) => t.slice(0, t.length - rnd(4)) + v, "");
-      expect(holeMatcher(vs)!(text), JSON.stringify({ vs, text })).toBe(
-        holeText(text, vs),
+    for (let it = 0; it < 5000; it++) {
+      const vs = Array.from({ length: 1 + rnd(20) }, () => word(4, 16)).sort(
+        (a, b) => b.length - a.length,
       );
+      const texts = Array.from({ length: 1 + rnd(4) }, () =>
+        rnd(2) === 0 ? vs[rnd(vs.length)] + word(0, 4) : word(0, 12),
+      );
+      const longest = Math.max(...texts.map((t) => t.length));
+      const kept = vs.filter((v) => v.length <= longest);
+      for (const t of texts) {
+        expect(holeText(t, kept), JSON.stringify({ vs, t })).toBe(
+          holeText(t, vs),
+        );
+      }
     }
+  });
+
+  it("an error report's holing costs what its texts can hold, however long the values", () => {
+    // A 20,000-character draft in Chinese, edited 1,024 times in its
+    // middle: each value's URI form is nine times its length, so the forms
+    // alone would be 200 million code units. The report's texts are short.
+    let draft = "\u6211\u4eec\u7684\u4ea7\u54c1".repeat(4000);
+    const values: string[] = [];
+    for (let k = 0; k < 1024; k++) {
+      draft = draft.slice(0, 10_000) + "\u5b57" + draft.slice(10_000);
+      values.push(draft);
+    }
+    values.reverse();
+    const started = performance.now();
+    const r = scrubErrorReport(
+      {
+        kind: "error",
+        errorClass: "TypeError",
+        message: `x is undefined near ${values[0].slice(0, 30)}`,
+        frames: [{ url: "https://x.example/a.js", line: 1, col: 1, fn: "go" }],
+        pageUrl: "https://x.example/compose",
+        traceparent: null,
+        occurredAtUnixMs: 0,
+      },
+      { headers: [], queryKeys: [] },
+      values,
+    );
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(r.frames[0].fn).toBe("go");
   });
 
   it("finding the forms in a text costs its length, not its length times the forms", () => {
@@ -778,6 +890,51 @@ describe("recent-execution ring: the window's scrubbing", () => {
     const started = performance.now();
     expect(holeMatcher(remembered)).toBeUndefined();
     expect(performance.now() - started).toBeLessThan(100);
+  });
+
+  it("a window is scrubbed with the values its texts can hold, so long values do not withhold it", () => {
+    // 1,000 Chinese characters typed in order: their URI forms are nine
+    // times as long, too many for the matcher together, but the window's
+    // texts are at most a few hundred characters.
+    const typed = "\u6211\u4eec\u7684\u4ea7\u54c1".repeat(200);
+    const values: string[] = [];
+    for (let n = typed.length; n >= 4 && values.length < 1024; n--) {
+      values.push(typed.slice(0, n));
+    }
+    expect(holeMatcher(values)).toBeUndefined();
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+      values: true,
+    });
+    buf.write(1, `note: ${typed.slice(0, 12)}!`);
+    buf.write(2, encodeURIComponent(typed.slice(0, 8)));
+    buf.write(3, "visitor");
+    const scrubbed = scrubbed_(buf.take(), values);
+    expect(
+      scrubbed.events.map(
+        (e) => (e as { value: { value: unknown } }).value.value,
+      ),
+    ).toEqual([`note: ${HOLE_TOKEN}!`, HOLE_TOKEN, "visitor"]);
+  });
+
+  it("values too long to fold within the budget withhold the window before folding", () => {
+    // A 100,000-character draft edited in its middle: 100 million code
+    // units of values, which would take seconds to fold.
+    let draft = "lorem ipsum ".repeat(8400).slice(0, 100_000);
+    const values: string[] = [];
+    for (let k = 0; k < 1024; k++) {
+      draft =
+        draft.slice(0, 50_000) + "abcdefghij"[k % 10] + draft.slice(50_000);
+      values.push(draft);
+    }
+    values.reverse();
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+      values: true,
+    });
+    for (let i = 0; i < 4000; i++) buf.write(i, `item-${i}`);
+    const window = buf.take();
+    const started = performance.now();
+    expect(scrubRecentExecution(window, values)).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(200);
   });
 
   it("values the matcher can prepare but whose folded text exceeds the budget withhold the window", () => {

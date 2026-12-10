@@ -69,10 +69,7 @@ import {
 } from "./scrub.js";
 import {
   currentSensitiveValues,
-  type TextHoler,
-  holeForms,
-  holeMatcher,
-  holeTextWith,
+  holerFor,
   sensitiveState,
   type SensitiveState,
 } from "./sensitive.js";
@@ -276,6 +273,9 @@ export interface RawErrorReport {
   occurredAtUnixMs: number;
 }
 
+/** The longest raw key kept to skip a repeated error before scrubbing. */
+const MAX_RAW_KEY = 16 * 1024;
+
 function cut(s: string, n: number): string {
   return s.length > n ? s.slice(0, n) : s;
 }
@@ -292,17 +292,13 @@ export function scrubErrorReport(
   raw: RawErrorReport,
   lists: ScrubLists,
   holes: readonly string[],
-  /** `holeMatcher(holes)` already made (`null`: past its budget). */
-  matcher?: TextHoler | null,
 ): BrowserErrorReport {
-  // One matcher for the report's texts: the page may remember many values.
-  // Past the matcher's budget, the forms are made once and each text is
-  // holed by holeText's own loop.
-  const prepared = matcher === undefined ? holeMatcher(holes) : matcher;
-  const forms =
-    prepared === null || prepared === undefined ? holeForms(holes) : [];
-  const hole: TextHoler =
-    prepared ?? ((text: string): string => holeTextWith(text, forms));
+  const hole = holerFor(holes, [
+    raw.errorClass,
+    raw.message,
+    raw.pageUrl,
+    ...raw.frames.flatMap((f) => [f.url, f.fn]),
+  ]);
   const url = (u: string): string =>
     u === "" ? u : cut(scrubUrl(hole(u), lists), MAX_URL);
   const errorClass = hole(raw.errorClass);
@@ -509,6 +505,8 @@ export function installErrorReporter(
     const maxReports = clampReports(options.maxReports);
     const now = originalDateNow();
     const seen = new Set<string>();
+    /** The raw keys of the errors reported (see `capture`). */
+    const rawSeen = new Set<string>();
     const then = <T>(
       p: Promise<T>,
       ok: (value: T) => unknown,
@@ -613,11 +611,17 @@ export function installErrorReporter(
         traceparent: trace?.value ?? null,
         occurredAtUnixMs: now.call(Date),
       };
+      // The same error raised again, exactly (a handler that throws on
+      // every frame), is not scrubbed again: it would be one report.
+      const rawKey = JSON.stringify([
+        raw.kind,
+        raw.errorClass,
+        raw.message,
+        raw.frames[0] ?? null,
+      ]);
+      if (rawSeen.has(rawKey)) return;
       const holes = currentSensitiveValues(w, sensitive);
-      // Prepared once for the report and the ring's window (`null`: past
-      // its budget).
-      const matcher = holeMatcher(holes) ?? null;
-      const report = scrubErrorReport(raw, lists, holes, matcher);
+      const report = scrubErrorReport(raw, lists, holes);
       // The same error raised again (a handler that throws on every click)
       // is one report.
       const key = JSON.stringify([
@@ -628,6 +632,8 @@ export function installErrorReporter(
       ]);
       if (seen.has(key)) return;
       seen.add(key);
+      // Kept in memory only, never sent; at most as many as reports.
+      if (rawKey.length <= MAX_RAW_KEY) rawSeen.add(rawKey);
       status.captured++;
       // The error freezes the ring: its window goes with this report,
       // scrubbed by the same holes, before the consent callback sees it.
@@ -642,7 +648,7 @@ export function installErrorReporter(
         const scrubbed =
           recent === undefined
             ? undefined
-            : scrubRecentExecution(recent, holes, matcher);
+            : scrubRecentExecution(recent, holes);
         if (scrubbed !== undefined) report.recent_execution = scrubbed;
         // The last report this page may capture: nothing will freeze the
         // ring again.
