@@ -8,6 +8,7 @@ import {
   createRuntime,
   startRecording,
   encodeValue,
+  stringifyBatchJson,
   EVENT_ENTER,
   EVENT_RET,
 } from "@codetracer/runtime";
@@ -16,8 +17,10 @@ import { instrument } from "@codetracer/instrumenter";
 import {
   requireCtPrint,
   ctPrintJson,
+  ctPrintFull,
   findCtFile,
   type CtPrintBundle,
+  type CtFullValue,
 } from "../helpers/ct-print.js";
 
 const EVENT_ASSIGNMENT = 7;
@@ -696,5 +699,108 @@ mixed(42, "test", true, null);
     expect(varnames).toContain("s");
     expect(varnames).toContain("b");
     expect(varnames).toContain("x");
+  });
+});
+
+// =============================================
+// test_number_classification
+// =============================================
+// A JavaScript number is recorded as `Int` only when it is a safe integer
+// (`Number.isSafeInteger`) and not negative zero; every other finite
+// number is a `Float`, negative zero with its sign. `Number.isInteger`
+// alone sends `-0` (sign dropped) and integers past 2^53 (no longer exact,
+// and past 2^63 not even representable as an i64) as `Int`.
+describe("test_number_classification", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ct-values-num-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("encodes -0 and unsafe integers as Float, safe integers as Int", () => {
+    const negZero = encodeValue(-0);
+    expect(negZero.typeKind).toBe("Float");
+    expect(Object.is(negZero.value, -0)).toBe(true);
+
+    expect(encodeValue(2 ** 60)).toEqual({ value: 2 ** 60, typeKind: "Float" });
+    expect(encodeValue(2 ** 70)).toEqual({ value: 2 ** 70, typeKind: "Float" });
+    expect(encodeValue(Number.MAX_SAFE_INTEGER + 1)).toEqual({
+      value: Number.MAX_SAFE_INTEGER + 1,
+      typeKind: "Float",
+    });
+
+    expect(encodeValue(Number.MAX_SAFE_INTEGER)).toEqual({
+      value: Number.MAX_SAFE_INTEGER,
+      typeKind: "Int",
+    });
+    expect(encodeValue(Number.MIN_SAFE_INTEGER)).toEqual({
+      value: Number.MIN_SAFE_INTEGER,
+      typeKind: "Int",
+    });
+    expect(encodeValue(0)).toEqual({ value: 0, typeKind: "Int" });
+    expect(encodeValue(5)).toEqual({ value: 5, typeKind: "Int" });
+  });
+
+  it("keeps the sign of -0 in the JSON handed to the native addon", () => {
+    // JSON.stringify(-0) is "0"; the batch encoding must not drop the sign.
+    const json = stringifyBatchJson([
+      { args: [encodeValue(-0), encodeValue(0), encodeValue(2 ** 70)] },
+    ]);
+    expect(json).toBe(
+      '[{"args":[{"value":"-0","typeKind":"Float"},{"value":0,"typeKind":"Int"},' +
+        '{"value":1.1805916207174113e+21,"typeKind":"Float"}]}]',
+    );
+  });
+
+  it("records -0 with its sign and unsafe integers as Float in the trace", () => {
+    const sourceCode = `
+const a = -0, b = 2**60, c = 2**70, d = 5;
+console.log(a, b, c, d);
+`;
+    const srcDir = path.join(tmpDir, "src");
+    fs.mkdirSync(srcDir, { recursive: true });
+    const srcFile = path.join(srcDir, "numbers.js");
+    fs.writeFileSync(srcFile, sourceCode);
+
+    const outDir = path.join(tmpDir, "traces");
+    const { stdout, stderr } = runCLI(["record", srcFile, "--out-dir", outDir]);
+    const traceDirMatch = stdout.match(/Trace written to:\s*(.+)/);
+    expect(traceDirMatch, stderr).not.toBeNull();
+    const traceDir = traceDirMatch![1].trim();
+
+    requireCtPrint();
+    const bundle = ctPrintFull(findCtFile(traceDir));
+
+    // The last value each binding was recorded with, over every step.
+    const last = new Map<string, CtFullValue>();
+    for (const ev of bundle.events) {
+      if (ev.kind !== "step") continue;
+      for (const v of ev.vars) last.set(v.varname, v.value);
+    }
+    for (const name of ["a", "b", "c", "d"]) {
+      expect(last.has(name), `no step recorded ${name}`).toBe(true);
+    }
+
+    const a = last.get("a")!;
+    expect(a.kind).toBe("Float");
+    // The sign bit survives: the decoded value is -0, not +0.
+    expect(Object.is(Number(a.f), -0), `a recorded as ${a.f}`).toBe(true);
+
+    const b = last.get("b")!;
+    expect(b.kind).toBe("Float");
+    expect(Number(b.f)).toBe(2 ** 60);
+
+    const c = last.get("c")!;
+    expect(c.kind).toBe("Float");
+    expect(Number(c.f)).toBe(2 ** 70);
+
+    // Control: a safe integer stays an Int.
+    const d = last.get("d")!;
+    expect(d.kind).toBe("Int");
+    expect(d.i).toBe(5);
   });
 });
