@@ -78,7 +78,11 @@ function stringifyNanoTimestamp(value: number | bigint | string): string {
   if (typeof value === "bigint") return value < 0n ? "0" : value.toString();
   if (typeof value === "number") {
     if (!Number.isFinite(value) || value < 0) return "0";
-    return Math.trunc(value).toFixed(0);
+    // Not `toFixed(0)`: from 1e21 up it answers in exponent form ("1e+21",
+    // https://tc39.es/ecma262/#sec-number.prototype.tofixed), which is not
+    // a decimal string. A truncated finite number is an integer, which a
+    // `bigint` holds exactly, so this writes every digit it has.
+    return BigInt(Math.trunc(value)).toString();
   }
   if (typeof value === "string" && /^[0-9]+$/.test(value)) return value;
   return "0";

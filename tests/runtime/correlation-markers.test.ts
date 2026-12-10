@@ -169,4 +169,36 @@ describe("test_span_coverage_payload", () => {
       expect(m).toMatchObject({ traceId: TRACE_ID, spanId: SPAN_ID });
     }
   });
+
+  it("writes a number timestamp of 1e21 or more in decimal digits", () => {
+    // From 1e21 up, JavaScript renders a number in exponent form ("1e+21"),
+    // which is not a decimal string: the addon parses the field as a
+    // decimal u64, and the rule for a string timestamp above refuses it.
+    // A number that large is an integer, so it has an exact decimal form,
+    // and that is what goes out: every digit it still has.
+    const cases: Array<[number, string]> = [
+      // The largest number below 1e21 (numbers are 2 ** 17 apart there).
+      [1e21 - 2 ** 17, "999999999999999868928"],
+      [1e21, "1000000000000000000000"],
+      [2 ** 70, "1180591620717411303424"],
+    ];
+    const batch = recordBatch((rt) => {
+      for (const [input] of [...cases, [Number.MAX_VALUE]]) {
+        rt.markSpanCoverage(TRACE_ID, SPAN_ID, input, input);
+      }
+    });
+    const got = batch.markers.map((m) => {
+      const s = m as { wallTimeUnixNs: string; monotonicTimeNs: string };
+      return [s.wallTimeUnixNs, s.monotonicTimeNs];
+    });
+    expect(got.slice(0, cases.length)).toEqual(
+      cases.map(([, want]) => [want, want]),
+    );
+    // The largest number there is: all 309 of its digits, which read back
+    // as that number.
+    const [wall, mono] = got[cases.length];
+    expect(wall).toMatch(/^[0-9]{309}$/);
+    expect(Number(wall)).toBe(Number.MAX_VALUE);
+    expect(mono).toBe(wall);
+  });
 });
