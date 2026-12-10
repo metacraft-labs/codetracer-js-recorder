@@ -484,11 +484,13 @@ area(2);
       stepLocals: true,
     });
     const line = lineOf(AREA, "return résultat;");
-    // A site's id is its index in the slice's `sites`.
-    const siteId = manifestSlice.sites.findIndex(
+    const index = manifestSlice.sites.findIndex(
       (s: SiteEntry) => s.kind === "step" && s.line === line,
     );
-    expect(siteId).toBeGreaterThanOrEqual(0);
+    expect(index).toBeGreaterThanOrEqual(0);
+    // A site's id is the slice's first site id (absent means 0, as
+    // `mergeManifestSlices` reads it) plus its index in `sites`.
+    const siteId = (manifestSlice.siteIdBase ?? 0) + index;
     const stepped: unknown[][] = [];
     runInstrumented(code, (id, locals) => {
       if (id === siteId) stepped.push(locals ?? []);
@@ -574,6 +576,19 @@ area(2);
 `,
       "return 𝑥;",
       ["𝑥"],
+    ],
+    [
+      // A name is more than a run of letters: ID_Continue also holds the
+      // marks a script combines with its letters, here a virama and a
+      // vowel sign. A check for letters only would drop this name.
+      "a name whose letters carry combining marks",
+      `function f() {
+  const नमस्ते = 1;
+  return नमस्ते;
+}
+`,
+      "return नमस्ते;",
+      ["नमस्ते"],
     ],
     [
       "a name joined by a zero-width non-joiner",
