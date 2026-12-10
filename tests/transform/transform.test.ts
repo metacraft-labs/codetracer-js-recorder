@@ -309,6 +309,11 @@ function f() {
     original: string;
     entry?: string;
     completion: unknown;
+    /**
+     * Functions nested in f, by manifest name, and the values each must
+     * record, one completion per call: a nested function stays instrumented.
+     */
+    nested?: Record<string, unknown[]>;
   }[] = [
     {
       name: "a finally that completes normally keeps the try's return value",
@@ -434,6 +439,83 @@ function f() {
 `,
       completion: 2,
     },
+    // The body's top-level function declarations stay outside the wrapper's
+    // `try`: in a block they would be lexical declarations, which a `var` of
+    // the same name anywhere in the function, or a second declaration of the
+    // same name in strict code, turns into a SyntaxError.
+    {
+      name: "a var and a function declaration of the same name",
+      original: `
+function f() {
+  var g = 1;
+  try {
+    return g;
+  } finally {
+    g = 2;
+  }
+  function g() {
+    return "fn";
+  }
+}
+`,
+      completion: 1,
+    },
+    {
+      name: "a var in a nested block and a function declaration of the same name",
+      original: `
+function f() {
+  if (true) {
+    var g = 2;
+  }
+  try {
+    return g;
+  } finally {
+    void 0;
+  }
+  function g() {}
+}
+`,
+      completion: 2,
+    },
+    {
+      name: "two declarations of one function in strict code",
+      original: `
+function f() {
+  "use strict";
+  try {
+    return g();
+  } finally {
+    void 0;
+  }
+  function g() {
+    return 1;
+  }
+  function g() {
+    return 2;
+  }
+}
+`,
+      completion: 2,
+    },
+    {
+      name: "a function declaration called before it, in the try and in the finally",
+      original: `
+function f() {
+  "use strict";
+  let r = h(1);
+  try {
+    return r + h(2);
+  } finally {
+    h(3);
+  }
+  function h(x) {
+    return x * 10;
+  }
+}
+`,
+      completion: 30,
+      nested: { h: [10, 20, 30] },
+    },
   ];
   for (const c of finallyCases) {
     it(`a try…finally call records one completion: ${c.name}`, () => {
@@ -452,8 +534,59 @@ function f() {
         log.filter((e) => e.method === "enter" && e.fnId === f),
       ).toHaveLength(1);
       expect(completions(f).map((e) => e.value)).toEqual([c.completion]);
+      for (const [name, values] of Object.entries(c.nested ?? {})) {
+        const id = idOf(name);
+        expect(
+          log.filter((e) => e.method === "enter" && e.fnId === id),
+          `${name} entered once per call`,
+        ).toHaveLength(values.length);
+        expect(
+          completions(id).map((e) => e.value),
+          `${name} completes once per call`,
+        ).toEqual(values);
+      }
     });
   }
+
+  it("EXPECTED FAILURE: an async generator whose returned promise rejects records no return", async () => {
+    // `return` in an async generator awaits its value after the return is
+    // marked (https://tc39.es/ecma262/#sec-return-statement-runtime-semantics-evaluation),
+    // so a rejection leaves the frame as an exception while the wrapper
+    // still reports the return of the promise.
+    const original = `
+async function* f() {
+  try {
+    return Promise.reject(new Error("r"));
+  } finally {
+    void 0;
+  }
+}
+`;
+    const { result, log, idOf, completions } = runLoggingCompletions(
+      original,
+      "f().next()",
+    );
+    // Fixture: the program rejects as the uninstrumented one does, and f was
+    // entered once.
+    await expect(result as Promise<unknown>).rejects.toThrow("r");
+    await expect(
+      new Function(original + "\nreturn f().next();")(),
+    ).rejects.toThrow("r");
+    const f = idOf("f");
+    expect(
+      log.filter((e) => e.method === "enter" && e.fnId === f),
+    ).toHaveLength(1);
+    expectedFailure(
+      "f reports no return of the promise its rejection left it by",
+      () => {
+        expect(
+          completions(f).filter(
+            (e) => e.method === "ret" && e.value instanceof Promise,
+          ),
+        ).toEqual([]);
+      },
+    );
+  });
 
   it("a try…finally call records one completion in every kind of function", async () => {
     const original = `
@@ -531,19 +664,13 @@ function* gen() {
     expect(values("gen")).toEqual(["g2"]);
   });
 
-  it("EXPECTED FAILURE: a call an exception leaves records its completion before the catching caller's next event", () => {
-    const original = `
-function g() {
-  throw new Error("x");
-}
-function h() {
-  try {
-    g();
-  } catch (e) {
-    return 3;
-  }
-}
-`;
+  /**
+   * The check of the exception defect: `h` calls `g`, which an exception
+   * leaves, catches it and returns 3. Asserts the fixture (both entered once,
+   * h completes once with 3) and holds, as an expected failure, that g
+   * records exactly one completion before h's next event.
+   */
+  function expectUnwoundFrameCompletes(original: string) {
     const { result, log, idOf, completions } = runLoggingCompletions(
       original,
       "h()",
@@ -574,6 +701,42 @@ function h() {
         expect(completions(g)).toHaveLength(1);
       },
     );
+  }
+
+  it("EXPECTED FAILURE: a call an exception leaves records its completion before the catching caller's next event", () => {
+    expectUnwoundFrameCompletes(`
+function g() {
+  throw new Error("x");
+}
+function h() {
+  try {
+    g();
+  } catch (e) {
+    return 3;
+  }
+}
+`);
+  });
+
+  it("EXPECTED FAILURE: a call whose finally throws away its return by throwing records its completion before the catching caller's next event", () => {
+    // The return in progress is discarded, and the call is left by the
+    // finally's exception: the same defect as above.
+    expectUnwoundFrameCompletes(`
+function g() {
+  try {
+    return 1;
+  } finally {
+    throw new Error("x");
+  }
+}
+function h() {
+  try {
+    g();
+  } catch (e) {
+    return 3;
+  }
+}
+`);
   });
 
   it("instruments module-level code as a top-level function", () => {

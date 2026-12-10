@@ -2348,6 +2348,15 @@ function mkLexicalDecl(
  * (`undefined` for a bare `return`): `(pending = value, returning = true,
  * pending)`. The value is evaluated before the return is marked, so a
  * `return` whose expression throws marks nothing.
+ *
+ * Except in an async generator: there `return` awaits its value after the
+ * whole argument, the mark included, has been evaluated
+ * (https://tc39.es/ecma262/#sec-return-statement-runtime-semantics-evaluation).
+ * A returned promise that rejects leaves the frame by an exception, yet the
+ * return stays marked and the wrapper reports the promise as returned. A
+ * known defect, pinned as an expected failure in
+ * tests/transform/transform.test.ts; the unwrapped `__ct.ret(fnId, value)`
+ * rewrite reports it the same way.
  */
 function mkPendingReturn(p: PendingReturn, value?: Expression): Expression {
   return mkSequence([
@@ -2421,9 +2430,10 @@ function keepPendingAcrossFinally(
  * after every `finally` of the function has:
  *
  *     "use strict";
+ *     function declared() {}   // the body's own function declarations
  *     let pending, returning = false;
  *     try {
- *       …the body, its returns rewritten by mkPendingReturn…
+ *       …the rest of the body, its returns rewritten by mkPendingReturn…
  *     } finally {
  *       if (returning) __ct.ret(fnId, pending);
  *     }
@@ -2440,8 +2450,23 @@ function keepPendingAcrossFinally(
  * A call that an exception leaves has no return in progress and reports no
  * exit, as before.
  *
- * Moving the body into a block changes no binding the program can observe:
- * every reference to the body's declarations is inside the block too.
+ * The body's top-level function declarations stay outside the block, in
+ * their order, right after the directive prologue. In a block a function
+ * declaration is a lexical declaration
+ * (https://tc39.es/ecma262/#sec-block-static-semantics-early-errors), so a
+ * `var` of the same name anywhere in the function, or, in strict code, a
+ * second declaration of the same name, would make the wrapped function a
+ * SyntaxError; at the top of a function body both are allowed
+ * (https://tc39.es/ecma262/#sec-function-definitions-static-semantics-early-errors).
+ * Function declarations are instantiated when the call starts, before any
+ * statement of the body runs
+ * (https://tc39.es/ecma262/#sec-functiondeclarationinstantiation), so where
+ * they stand among the body's statements is not observable; their own
+ * bodies were instrumented before the wrap, and the step of the line each
+ * stood on stays where it was. The body's remaining declarations (`let`,
+ * `const`, `class`) move into the block, where every reference to them is
+ * too: at the top of a function body none of them may share a name with a
+ * `var` or a function declaration of that body in the first place.
  */
 function wrapForFinally(
   stmts: Statement[],
@@ -2449,6 +2474,9 @@ function wrapForFinally(
   fnId: number,
   p: PendingReturn,
 ): Statement[] {
+  const body = stmts.slice(dirCount);
+  const declarations = body.filter((s) => s.type === "FunctionDeclaration");
+  const rest = body.filter((s) => s.type !== "FunctionDeclaration");
   const report: Statement = {
     type: "IfStatement",
     span: DUMMY_SPAN,
@@ -2459,12 +2487,13 @@ function wrapForFinally(
   const wrapper: Statement = {
     type: "TryStatement",
     span: DUMMY_SPAN,
-    block: mkBlock(stmts.slice(dirCount)),
+    block: mkBlock(rest),
     handler: null,
     finalizer: mkBlock([report]),
   } as unknown as Statement;
   return [
     ...stmts.slice(0, dirCount),
+    ...declarations,
     mkLexicalDecl("let", [
       [p.value, null],
       [p.returning, mkBooleanLiteral(false)],
