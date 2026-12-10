@@ -1090,6 +1090,14 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
     // program's own), and under the default `--unhandled-rejections=throw`
     // an `unhandledRejection` listener makes Node take the rejection as
     // handled, so that it neither reports it nor exits.
+    //
+    // The trade-off: where an unhandled rejection does not end the process
+    // (`--unhandled-rejections=warn`, `warn-with-error-code` or `none`, or a
+    // program that handles rejections itself), nothing flushes the moment
+    // one is reported; the buffer still flushes when it fills up and at
+    // exit. No listener can keep that flush without becoming the
+    // rejection's handler, which under the default mode would change how
+    // the program ends.
     //   https://nodejs.org/api/process.html#event-uncaughtexceptionmonitor
     //   https://nodejs.org/api/cli.html#--unhandled-rejectionsmode
     //   https://nodejs.org/api/process.html#exit-codes
