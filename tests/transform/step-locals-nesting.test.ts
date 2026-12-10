@@ -19,7 +19,14 @@
 import { describe, it, expect } from "vitest";
 import { instrument } from "@codetracer/instrumenter";
 import type { SiteEntry } from "@codetracer/instrumenter";
-import { expectedFailure } from "../helpers/expected-failure";
+
+/** The 1-based line of `source` holding `marker`. */
+function lineOf(source: string, marker: string): number {
+  const offset = source.indexOf(marker);
+  if (offset < 0)
+    throw new Error(`${JSON.stringify(marker)} is not in the source`);
+  return source.slice(0, offset).split("\n").length;
+}
 
 /**
  * The names captured by the step site of the statement on the line
@@ -31,10 +38,7 @@ function capturedAt(
   marker: string,
   filename = "test.js",
 ): string[] {
-  const offset = source.indexOf(marker);
-  if (offset < 0)
-    throw new Error(`${JSON.stringify(marker)} is not in the source`);
-  const line = source.slice(0, offset).split("\n").length;
+  const line = lineOf(source, marker);
   const { manifestSlice } = instrument(source, { filename, stepLocals: true });
   const steps = manifestSlice.sites.filter(
     (s: SiteEntry) => s.kind === "step" && s.line === line,
@@ -43,10 +47,18 @@ function capturedAt(
   return steps[0]!.vars ?? [];
 }
 
-/** Run instrumented code against a `__ct` that records nothing. */
-function runInstrumented(code: string): void {
+/**
+ * Run instrumented code against a `__ct` that records nothing but hands
+ * every step's site id and captured values to `onStep`.
+ */
+function runInstrumented(
+  code: string,
+  onStep: (siteId: number, locals?: unknown[]) => void = () => {},
+): void {
   const ct = {
-    step(_siteId: number, _locals?: unknown[]) {},
+    step(siteId: number, locals?: unknown[]) {
+      onStep(siteId, locals);
+    },
     enter(_fnId: number, _args: IArguments) {},
     ret(_fnId: number, value?: unknown) {
       return value;
@@ -444,18 +456,159 @@ f(2);
     expect(() => runInstrumented(code)).not.toThrow();
   });
 
-  it("EXPECTED FAILURE: a binding with a non-ASCII name is captured", () => {
-    const source = `function area(r) {
+  // JavaScript names are Unicode: an IdentifierName is a code point with
+  // the ID_Start property, `$` or `_`, then any of ID_Continue code
+  // points, `$`, ZWNJ and ZWJ
+  // (https://tc39.es/ecma262/#sec-names-and-keywords). A binding so named
+  // is as much a local as `r`; dropping it hides that variable from the
+  // State panel on every step.
+  const AREA = `function area(r) {
   const π = 3.14159;
   const résultat = π * r * r;
   return résultat;
 }
+area(2);
 `;
-    // Fixture: the ASCII parameter is captured and the program runs.
-    const captured = capturedAt(source, "return résultat;");
-    expect(captured).toContain("r");
-    expectedFailure("π and résultat are captured on the return line", () => {
-      expect(captured).toEqual(["r", "π", "résultat"]);
-    });
+
+  it("captures a binding with a non-ASCII name", () => {
+    expect(capturedAt(AREA, "return résultat;")).toEqual([
+      "r",
+      "π",
+      "résultat",
+    ]);
   });
+
+  it("hands a non-ASCII binding's value to its step", () => {
+    const { code, manifestSlice } = instrument(AREA, {
+      filename: "test.js",
+      stepLocals: true,
+    });
+    const line = lineOf(AREA, "return résultat;");
+    // A site's id is its index in the slice's `sites`.
+    const siteId = manifestSlice.sites.findIndex(
+      (s: SiteEntry) => s.kind === "step" && s.line === line,
+    );
+    expect(siteId).toBeGreaterThanOrEqual(0);
+    const stepped: unknown[][] = [];
+    runInstrumented(code, (id, locals) => {
+      if (id === siteId) stepped.push(locals ?? []);
+    });
+    expect(stepped).toEqual([[2, 3.14159, 3.14159 * 2 * 2]]);
+  });
+
+  // Every binding form reaches the one name check, so each must keep a
+  // non-ASCII binder. Each program declares its names in its first
+  // function and steps on the line holding the marker.
+  const UNICODE_BINDERS: [string, string, string, string[]][] = [
+    [
+      "a parameter",
+      `function f(δ) {
+  return δ;
+}
+`,
+      "return δ;",
+      ["δ"],
+    ],
+    [
+      "a var, after the block that declared it",
+      `function f(k) {
+  if (k) {
+    var größe = k;
+  }
+  return größe;
+}
+`,
+      "return größe;",
+      ["k", "größe"],
+    ],
+    [
+      "a let",
+      `function f() {
+  let zähler = 0;
+  return zähler;
+}
+`,
+      "return zähler;",
+      ["zähler"],
+    ],
+    [
+      "destructuring, rest included",
+      `function f(obj) {
+  const { ä, b: [ö], ...übrig } = obj;
+  return ä;
+}
+`,
+      "return ä;",
+      ["obj", "ä", "ö", "übrig"],
+    ],
+    [
+      "a loop binder",
+      `function f(xs) {
+  for (const ключ of xs) {
+    use(ключ);
+  }
+}
+`,
+      "use(ключ);",
+      ["xs", "ключ"],
+    ],
+    [
+      "a catch parameter",
+      `function f() {
+  try {
+    g();
+  } catch (エラー) {
+    log(エラー);
+  }
+}
+`,
+      "log(エラー);",
+      ["エラー"],
+    ],
+    [
+      "a name outside the Basic Multilingual Plane",
+      `function f() {
+  const 𝑥 = 1;
+  return 𝑥;
+}
+`,
+      "return 𝑥;",
+      ["𝑥"],
+    ],
+    [
+      "a name joined by a zero-width non-joiner",
+      "function f() {\n  const a\u200cb = 1;\n  return a\u200cb;\n}\n",
+      "return a\u200cb;",
+      ["a\u200cb"],
+    ],
+    [
+      // `$` has neither Unicode property and `_` is no ID_Start: the
+      // grammar adds both by name.
+      "`$` and `_` anywhere in a name",
+      `function f($el, _priv, a$b) {
+  return $el;
+}
+`,
+      "return $el;",
+      ["$el", "_priv", "a$b"],
+    ],
+    [
+      // An escape spells the same name: SWC hands the analysis the name
+      // it spells, which the step can then name directly.
+      "names spelled with Unicode escapes",
+      `function f(\\u03b4) {
+  const caf\\u{e9} = \\u03b4;
+  return caf\\u{e9};
+}
+`,
+      "return caf\\u{e9};",
+      ["δ", "café"],
+    ],
+  ];
+
+  for (const [form, source, marker, names] of UNICODE_BINDERS) {
+    it(`captures ${form}`, () => {
+      expect(capturedAt(source, marker)).toEqual(names);
+    });
+  }
 });
