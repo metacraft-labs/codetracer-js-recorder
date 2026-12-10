@@ -62,10 +62,12 @@ function computeSwcBaseOffset(source: string, moduleSpanStart: number): number {
     break;
   }
 
-  // pos is now the 0-based position of the first non-comment content.
-  // module.span.start is the SWC offset for this position.
-  // So: base = module.span.start - pos
-  return moduleSpanStart - pos;
+  // pos is now the 0-based position of the first non-comment content, in
+  // UTF-16 code units. module.span.start is the SWC offset for this
+  // position, and SWC offsets count UTF-8 bytes (a comment before it may
+  // hold multi-byte characters).
+  // So: base = module.span.start - (the byte offset of pos)
+  return moduleSpanStart - Buffer.byteLength(source.slice(0, pos), "utf-8");
 }
 
 /**

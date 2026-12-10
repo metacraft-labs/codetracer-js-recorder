@@ -6,7 +6,9 @@
  *     without JSX, `.tsx` is TypeScript with it);
  *   * every site is reported at the line and column where its statement
  *     starts in the file, whatever precedes the first statement
- *     (indentation, a licence header);
+ *     (indentation, a licence header), and whatever multi-byte characters
+ *     precede the statement: columns are UTF-8 byte offsets, like SWC's
+ *     spans and the line-length table's counts;
  *   * the manifest's line-length table counts UTF-8 bytes per line,
  *     including an unterminated last line and nothing after a final
  *     newline;
@@ -123,6 +125,9 @@ describe("site positions after what precedes the first statement", () => {
     ["a line comment", "// header\n"],
     ["blank lines and spaces", "\n\n   "],
     ["CRLF line endings", "// header\r\n\r\n"],
+    // Longer in UTF-8 bytes than in UTF-16 code units: the statements'
+    // positions are found from where the first one starts in bytes.
+    ["a comment with multi-byte characters", "// © Müller, 日本語, 😀\n"],
   ];
 
   for (const [what, preamble] of PREAMBLES) {
@@ -136,6 +141,16 @@ describe("site positions after what precedes the first statement", () => {
     });
   }
 
+  it("reports a statement after a multi-byte comment on its line at its byte column", () => {
+    const comment = "/* © */ ";
+    // Vacuity guard: the comment is longer in bytes than in code units.
+    expect(Buffer.byteLength(comment)).toBe(comment.length + 1);
+    const { manifestSlice } = inst(`${comment}var a = 1;\n`);
+    expect(stepPositions(manifestSlice.sites)).toEqual([
+      { line: 1, col: Buffer.byteLength(comment) },
+    ]);
+  });
+
   it("reports two statements on one line at their own columns", () => {
     const source = "var first = 1; var second = 2;\n";
     const { manifestSlice } = inst(source);
@@ -143,29 +158,6 @@ describe("site positions after what precedes the first statement", () => {
       { line: 1, col: 0 },
       { line: 1, col: 15 },
     ]);
-  });
-
-  it("EXPECTED FAILURE: statements after a multi-byte character keep their lines", () => {
-    // Columns are UTF-8 byte offsets (see `ManifestSlice.lineLengths`),
-    // so `var t` is at byte column 21 of line 1; the next statements
-    // start their own lines.
-    const prefix = 'var s = "日本語"; ';
-    const source = `${prefix}var t = 2;\nvar u = 3;\nvar w = 4;\n`;
-    const { manifestSlice } = inst(source);
-    // Fixture: four steps, the first at the start of the file.
-    const positions = stepPositions(manifestSlice.sites);
-    expect(positions).toHaveLength(4);
-    expect(positions[0]).toEqual({ line: 1, col: 0 });
-    expectedFailure(
-      "each later statement is reported on its own line, at its byte column",
-      () => {
-        expect(positions.slice(1)).toEqual([
-          { line: 1, col: Buffer.byteLength(prefix) },
-          { line: 2, col: 0 },
-          { line: 3, col: 0 },
-        ]);
-      },
-    );
   });
 
   it("EXPECTED FAILURE: a statement on an unterminated last line keeps its column", () => {
@@ -184,6 +176,54 @@ describe("site positions after what precedes the first statement", () => {
       ]);
     });
   });
+});
+
+// SWC's spans count UTF-8 bytes, so a line that is longer in bytes than in
+// UTF-16 code units must not move the statements after it.
+describe("site positions after a multi-byte character", () => {
+  it("statements after a multi-byte character keep their lines", () => {
+    // Columns are UTF-8 byte offsets (see `ManifestSlice.lineLengths`),
+    // so `var t` is at byte column 21 of line 1; the next statements
+    // start their own lines.
+    const prefix = 'var s = "日本語"; ';
+    const source = `${prefix}var t = 2;\nvar u = 3;\nvar w = 4;\n`;
+    const { manifestSlice } = inst(source);
+    // Fixture: four steps, the first at the start of the file.
+    const positions = stepPositions(manifestSlice.sites);
+    expect(positions).toHaveLength(4);
+    expect(positions[0]).toEqual({ line: 1, col: 0 });
+    // Each later statement is reported on its own line, at its byte column.
+    expect(positions.slice(1)).toEqual([
+      { line: 1, col: Buffer.byteLength(prefix) },
+      { line: 2, col: 0 },
+      { line: 3, col: 0 },
+    ]);
+  });
+
+  // The first case is the input the defect was found with: its steps of
+  // lines 2 and 3 were reported at 3:1 and 4:0.
+  const MULTI_BYTE_LINES: [string, string][] = [
+    ["CJK characters, 3 bytes each", 'var s = "日本語日本語";'],
+    ["accented letters, 2 bytes each", 'var s = "éàü";'],
+    ["an emoji, 4 bytes and a surrogate pair", 'var s = "😀";'],
+    // SWC is handed the source as UTF-8, where an unpaired surrogate
+    // becomes U+FFFD, 3 bytes.
+    ["an unpaired surrogate", 'var s = "\uD800";'],
+  ];
+
+  for (const [what, first] of MULTI_BYTE_LINES) {
+    it(`reports the statements after a line with ${what} on their own lines`, () => {
+      // Vacuity guard: the first line is longer in bytes than in code units.
+      expect(Buffer.byteLength(first)).toBeGreaterThan(first.length);
+      const source = `${first}\nvar a = 1;\nvar b = 2;\n`;
+      const { manifestSlice } = inst(source);
+      expect(stepPositions(manifestSlice.sites)).toEqual([
+        { line: 1, col: 0 },
+        { line: 2, col: 0 },
+        { line: 3, col: 0 },
+      ]);
+    });
+  }
 });
 
 describe("the line-length table", () => {
