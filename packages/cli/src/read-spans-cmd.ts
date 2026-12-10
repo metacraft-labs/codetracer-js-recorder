@@ -29,6 +29,31 @@ interface SpanReadingAddon {
   readSpanStream(containerPath: string, settled: boolean): string;
 }
 
+/** The `.ct` container files directly inside the directory `dir`. */
+function containersIn(dir: string): string[] {
+  return fs
+    .readdirSync(dir)
+    .filter((name) => name.endsWith(".ct"))
+    .map((name) => path.join(dir, name))
+    .filter((candidate) => fs.statSync(candidate).isFile());
+}
+
+/**
+ * Whether `entry` is a recording: a directory holding at least one container.
+ * `record` creates `trace-<n>` when a recording starts, so one that never
+ * finished can leave it without any. An entry whose containers cannot be
+ * listed (a file, a dangling or looping link, a directory without permission)
+ * is no recording either, so that it cannot keep an output directory's one
+ * recording from being read; naming it directly reports what is wrong.
+ */
+function isRecording(entry: string): boolean {
+  try {
+    return containersIn(entry).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Locate the `.ct` container a user pointed us at.
  *
@@ -46,11 +71,7 @@ export function resolveContainerPath(target: string): string {
   const direct = path.join(resolved, "trace.ct");
   if (fs.existsSync(direct)) return direct;
 
-  const containers = fs
-    .readdirSync(resolved)
-    .filter((name) => name.endsWith(".ct"))
-    .map((name) => path.join(resolved, name))
-    .filter((candidate) => fs.statSync(candidate).isFile());
+  const containers = containersIn(resolved);
   if (containers.length === 1) return containers[0];
   if (containers.length > 1) {
     throw new Error(
@@ -58,12 +79,18 @@ export function resolveContainerPath(target: string): string {
     );
   }
 
+  // An output directory. `record` writes a recording into `trace-<n>` under
+  // it and names the container after the program it recorded
+  // (`trace-<n>/<program>.ct`), so a recording is a `trace-*` directory
+  // holding a container of any name. It is read as if that directory had
+  // been named, so one holding several containers (every `record` run
+  // writes `trace-1`, whatever the program) is refused as ambiguous too.
   const traceDirs = fs
     .readdirSync(resolved)
     .filter((name) => name.startsWith("trace-"))
-    .map((name) => path.join(resolved, name, "trace.ct"))
-    .filter((candidate) => fs.existsSync(candidate));
-  if (traceDirs.length === 1) return traceDirs[0];
+    .map((name) => path.join(resolved, name))
+    .filter(isRecording);
+  if (traceDirs.length === 1) return resolveContainerPath(traceDirs[0]);
   if (traceDirs.length > 1) {
     throw new Error(
       `${resolved} holds ${traceDirs.length} recordings; name the one to read`,
