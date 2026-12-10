@@ -214,14 +214,19 @@ function main() {
     }
   });
 
-  // Known defects, held as strict expected failures (tests/helpers/expected-failure.ts):
-  // `return expr` becomes `return __ct.ret(fnId, expr)`, which runs before
-  // any enclosing `finally`, and no MVP instrumentation closes a frame an
-  // exception leaves. Both make a call report a number of completions other
-  // than one. The `__ct` here logs every runtime call in order; any method
-  // other than `step`, `enter` and `write` counts as a completion of the
-  // function id it is given, so a fix may close an unwound frame with
-  // `ret` or with a new method.
+  // A call reports exactly one completion. The `__ct` here logs every
+  // runtime call in order; any method other than `step`, `enter` and
+  // `write` counts as a completion of the function id it is given, so a fix
+  // may close an unwound frame with `ret` or with a new method.
+  //
+  // A function whose body has a `try…finally` is wrapped so its one
+  // `__ct.ret` runs once the function's own `finally` blocks have run: a
+  // `finally` can replace the value a `return` is carrying (by returning
+  // itself) or discard it (by `break`, `continue` or `throw`).
+  //
+  // Known defect, held as a strict expected failure
+  // (tests/helpers/expected-failure.ts): no instrumentation closes a frame an
+  // exception leaves.
   function runLoggingCompletions(original: string, entry: string) {
     const { code, manifestSlice } = inst(original);
     const idOf = (name: string) => {
@@ -271,7 +276,7 @@ function main() {
     return { result, log, idOf, completions };
   }
 
-  it("EXPECTED FAILURE: a call whose finally returns records one completion, with the finally's value", () => {
+  it("a call whose finally returns records one completion, with the finally's value", () => {
     const original = `
 function f() {
   try {
@@ -291,9 +296,239 @@ function f() {
     expect(
       log.filter((e) => e.method === "enter" && e.fnId === f),
     ).toHaveLength(1);
-    expectedFailure("f records exactly one completion, the value 2", () => {
-      expect(completions(f).map((e) => e.value)).toEqual([2]);
+    expect(
+      completions(f).map((e) => e.value),
+      "f records exactly one completion, the value 2",
+    ).toEqual([2]);
+  });
+
+  // Each case: a function `f` whose body has a `try…finally`, the value the
+  // uninstrumented program returns, and the one completion f must record.
+  const finallyCases: {
+    name: string;
+    original: string;
+    entry?: string;
+    completion: unknown;
+  }[] = [
+    {
+      name: "a finally that completes normally keeps the try's return value",
+      original: `
+function f() {
+  let x = "t";
+  try {
+    return x;
+  } finally {
+    x = "changed";
+  }
+}
+`,
+      completion: "t",
+    },
+    {
+      name: "a catch's return passes through the finally",
+      original: `
+function f() {
+  try {
+    throw new Error("x");
+  } catch (e) {
+    return "c";
+  } finally {
+    void 0;
+  }
+}
+`,
+      completion: "c",
+    },
+    {
+      name: "a return the finally discards with continue is not recorded",
+      original: `
+function f() {
+  for (let i = 0; i < 2; i++) {
+    try {
+      return i;
+    } finally {
+      if (i === 0) continue;
+    }
+  }
+}
+`,
+      completion: 1,
+    },
+    {
+      name: "a return discarded inside a finally does not replace the one it carries",
+      original: `
+function f() {
+  try {
+    return "outer";
+  } finally {
+    for (;;) {
+      try {
+        return "inner";
+      } finally {
+        break;
+      }
+    }
+  }
+}
+`,
+      completion: "outer",
+    },
+    {
+      name: "a call that falls off its end after a discarded return completes with undefined",
+      original: `
+function f() {
+  for (let i = 0; i < 1; i++) {
+    try {
+      return "discarded";
+    } finally {
+      continue;
+    }
+  }
+}
+`,
+      completion: undefined,
+    },
+    {
+      name: "a try…finally nested in a block and a loop",
+      original: `
+function f() {
+  let n = 0;
+  while (true) {
+    if (n < 3) {
+      try {
+        n++;
+        if (n === 3) return n * 10;
+      } finally {
+        n += 0;
+      }
+    }
+  }
+}
+`,
+      completion: 30,
+    },
+    {
+      name: "a return with no value inside the try",
+      original: `
+function f() {
+  try {
+    return;
+  } finally {
+    void 0;
+  }
+}
+`,
+      completion: undefined,
+    },
+    {
+      name: "a returned sequence expression keeps its last value",
+      original: `
+function f() {
+  let a = 1, b = 2;
+  try {
+    return a, b;
+  } finally {
+    a = 3;
+  }
+}
+`,
+      completion: 2,
+    },
+  ];
+  for (const c of finallyCases) {
+    it(`a try…finally call records one completion: ${c.name}`, () => {
+      const entry = c.entry ?? "f()";
+      const { result, log, idOf, completions } = runLoggingCompletions(
+        c.original,
+        entry,
+      );
+      // Fixture: the program computes what the uninstrumented one does.
+      expect(result).toEqual(
+        new Function(c.original + "\nreturn " + entry + ";")(),
+      );
+      expect(result).toEqual(c.completion);
+      const f = idOf("f");
+      expect(
+        log.filter((e) => e.method === "enter" && e.fnId === f),
+      ).toHaveLength(1);
+      expect(completions(f).map((e) => e.value)).toEqual([c.completion]);
     });
+  }
+
+  it("a try…finally call records one completion in every kind of function", async () => {
+    const original = `
+class Base {}
+class Derived extends Base {
+  constructor() {
+    super();
+    try {
+      return;
+    } finally {
+      this.done = true;
+    }
+  }
+  method() {
+    try {
+      return "m1";
+    } finally {
+      return "m2";
+    }
+  }
+}
+const arrow = () => {
+  try {
+    return "a1";
+  } finally {
+    return "a2";
+  }
+};
+async function asyncFn() {
+  try {
+    return await Promise.resolve("s1");
+  } finally {
+    return "s2";
+  }
+}
+function* gen() {
+  try {
+    yield "g";
+    return "g1";
+  } finally {
+    return "g2";
+  }
+}
+`;
+    const entry = `[new Derived().done, new Derived().method(), arrow(), asyncFn(), [...gen()]]`;
+    const { result, log, idOf, completions } = runLoggingCompletions(
+      original,
+      entry,
+    );
+    const [done, m, a, s, g] = result as [
+      boolean,
+      string,
+      string,
+      Promise<string>,
+      string[],
+    ];
+    expect([done, m, a, await s, g]).toEqual([true, "m2", "a2", "s2", ["g"]]);
+    // Every function entered completes exactly once (the async function's
+    // completion is recorded when its body returns, so after the await).
+    const entered = [
+      ...new Set(log.filter((e) => e.method === "enter").map((e) => e.fnId)),
+    ];
+    expect(entered.length).toBeGreaterThanOrEqual(6);
+    for (const fnId of entered) {
+      const enters = log.filter(
+        (e) => e.method === "enter" && e.fnId === fnId,
+      ).length;
+      expect(completions(fnId), `function ${fnId}`).toHaveLength(enters);
+    }
+    const values = (name: string) =>
+      completions(idOf(name)).map((e) => e.value);
+    expect(values("method")).toEqual(["m2"]);
+    expect(values("<arrow>")).toEqual(["a2"]);
+    expect(values("asyncFn")).toEqual(["s2"]);
+    expect(values("gen")).toEqual(["g2"]);
   });
 
   it("EXPECTED FAILURE: a call an exception leaves records its completion before the catching caller's next event", () => {
