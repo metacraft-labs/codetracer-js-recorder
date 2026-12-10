@@ -63,6 +63,7 @@ import {
   MIN_HOLED_LENGTH,
   eventField,
   fieldValue,
+  type TextHoler,
   holeMatcher,
   internally,
   isValueField,
@@ -445,41 +446,99 @@ function joinFolded(
 }
 
 /**
+ * Whether a text is part of `s`, answered by its suffix automaton
+ * (https://doi.org/10.1016/0304-3975(85)90157-4): at most two states per
+ * code unit of `s`, made in time proportional to `s`; a question costs the
+ * text's length, whatever `s` repeats (a substring search would retry at
+ * each place the text's first character recurs).
+ */
+function partOf(s: string): (text: string) => boolean {
+  const next: Map<number, number>[] = [new Map()];
+  const link: number[] = [-1];
+  const len: number[] = [0];
+  let last = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    const cur = next.length;
+    next.push(new Map());
+    len.push(len[last] + 1);
+    link.push(0);
+    let p = last;
+    while (p !== -1 && !next[p].has(c)) {
+      next[p].set(c, cur);
+      p = link[p];
+    }
+    if (p !== -1) {
+      const q = next[p].get(c)!;
+      if (len[p] + 1 === len[q]) {
+        link[cur] = q;
+      } else {
+        const clone = next.length;
+        next.push(new Map(next[q]));
+        len.push(len[p] + 1);
+        link.push(link[q]);
+        while (p !== -1 && next[p].get(c) === q) {
+          next[p].set(c, clone);
+          p = link[p];
+        }
+        link[q] = clone;
+        link[cur] = clone;
+      }
+    }
+    last = cur;
+  }
+  return (text: string): boolean => {
+    let state = 0;
+    for (let i = 0; i < text.length; i++) {
+      const n = next[state].get(text.charCodeAt(i));
+      if (n === undefined) return false;
+      state = n;
+    }
+    return true;
+  };
+}
+
+/**
  * What a window is scrubbed with, prepared once per freeze (the freeze runs
  * on the page's thread, and the page may remember many values): the holing
- * of the values' encoded forms, and the values folded both ways.
+ * of the values' encoded forms, and whether a text is part of a value
+ * folded either way.
  */
 interface Holes {
   hole: (text: string) => string;
-  words: string;
-  spaces: string;
+  words: (folded: string) => boolean;
+  spaces: (folded: string) => boolean;
 }
 
 /**
  * `undefined` when the values cannot be prepared within the freeze's
  * budget (`HOLE_MATCHER_BUDGET` in `sensitive.ts`, {@link FOLDED_BUDGET}).
+ * `matcher`: `holeMatcher(values)` already made (`null`: past its budget).
  */
-function holesOf(values: readonly string[]): Holes | undefined {
-  const hole = holeMatcher(values);
-  if (hole === undefined) return undefined;
+function holesOf(
+  values: readonly string[],
+  matcher?: TextHoler | null,
+): Holes | undefined {
+  const hole = matcher === undefined ? holeMatcher(values) : matcher;
+  if (hole === undefined || hole === null) return undefined;
   const words = joinFolded(values, foldWords);
   if (words === undefined) return undefined;
   const spaces = joinFolded(values, foldSpaces);
   if (spaces === undefined) return undefined;
-  return { hole, words, spaces };
+  return { hole, words: partOf(words), spaces: partOf(spaces) };
 }
 
 /** Whether all of `text`, folded either way, is part of a sensitive value. */
 function derived(text: string, holes: Holes): boolean {
   const words = foldWords(text);
-  if (words !== "" && holes.words.includes(words)) return true;
+  if (words !== "" && holes.words(words)) return true;
   const spaces = foldSpaces(text);
-  return spaces !== "" && holes.spaces.includes(spaces);
+  return spaces !== "" && holes.spaces(spaces);
 }
 
 /** Whether `digits` (a number's, non-empty) are part of a sensitive value. */
 function derivedDigits(digits: string, holes: Holes): boolean {
-  return digits !== "" && holes.words.includes(digits);
+  return digits !== "" && holes.words(digits);
 }
 
 /**
@@ -507,21 +566,25 @@ function digitsOf(n: number): string {
 /**
  * Whether `n` is a sensitive value parsed as a number: its text is derived
  * from one (a PIN), or it is larger than a double holds exactly (a card
- * number parsed with `Number`) and either its first 15 digits, zeros
- * included (a double keeps any 15 digits exactly), are part of one, or the
- * digits before its trailing zeros, all but the last (which rounding may
- * have carried into), at least {@link MIN_HOLED_LENGTH} of them, are.
+ * number parsed with `Number`) and, for it or the doubles either side of it
+ * (the value typed may have been rounded up or down to it, carrying into
+ * its digits), the first 15 digits, zeros included (a double keeps any 15
+ * digits exactly), are part of one, or the digits before its trailing
+ * zeros, all but the last, at least {@link MIN_HOLED_LENGTH} of them, are.
  */
 function derivedNumber(n: number, holes: Holes): boolean {
   const text = String(n);
   if (scrubText(text, holes) !== text) return true;
-  if (!Number.isFinite(n) || Math.abs(n) <= Number.MAX_SAFE_INTEGER) {
-    return false;
-  }
-  const digits = digitsOf(n);
-  if (derivedDigits(digits.slice(0, 15), holes)) return true;
-  const kept = digits.replace(/0+$/, "").slice(0, -1);
-  return kept.length >= MIN_HOLED_LENGTH && derivedDigits(kept, holes);
+  const a = Math.abs(n);
+  if (!Number.isFinite(a) || a <= Number.MAX_SAFE_INTEGER) return false;
+  // The spacing of doubles at `a` (2^(exponent - 52)).
+  const ulp = 2 ** (Math.floor(Math.log2(a)) - 52);
+  return [a, a - ulp, a + ulp].some((m) => {
+    const digits = digitsOf(m);
+    if (derivedDigits(digits.slice(0, 15), holes)) return true;
+    const kept = digits.replace(/0+$/, "").slice(0, -1);
+    return kept.length >= MIN_HOLED_LENGTH && derivedDigits(kept, holes);
+  });
 }
 
 function scrubValue(v: RingValue, holes: Holes): RingValue {
@@ -604,8 +667,10 @@ function scrubEvent(e: WindowEvent, holes: Holes): WindowEvent {
 export function scrubRecentExecution(
   window: RecentExecutionWindow,
   holes: readonly string[],
+  /** `holeMatcher(holes)` already made (`null`: past its budget). */
+  matcher?: TextHoler | null,
 ): RecentExecutionWindow | undefined {
-  const h = holesOf(holes);
+  const h = holesOf(holes, matcher);
   if (h === undefined) return undefined;
   const events = window.events.map((e) => scrubEvent(e, h));
   // Back within the bound: the array's brackets, each event and a comma.

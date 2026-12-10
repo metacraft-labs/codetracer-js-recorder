@@ -572,6 +572,8 @@ describe("recent-execution ring: the window's scrubbing", () => {
     buf.write(16, "\u{1F511}"); // an emoji of a password
     buf.write(17, Number("6200000000000000005")); // zeros kept by rounding
     buf.write(18, Number("6212345678901299999")); // rounding carried
+    buf.write(19, Number("9123999999999999")); // carried into its 4th digit
+    buf.write(20, Number("9999999999999999")); // carried into a new digit
     const scrubbed = scrubbed_(buf.take(), [
       "+1 (555) 123-4567",
       "12/31/1990",
@@ -582,6 +584,8 @@ describe("recent-execution ring: the window's scrubbing", () => {
       "open \u{1F511} sesame",
       "6200000000000000005",
       "6212345678901299999",
+      "9123999999999999",
+      "9999999999999999",
     ]);
     const values = scrubbed.events.map(
       (e) => (e as { value: { value: unknown } }).value.value,
@@ -592,7 +596,7 @@ describe("recent-execution ring: the window's scrubbing", () => {
       2.5,
       Number.MAX_VALUE,
       25e19,
-      ...Array.from({ length: 6 }, () => HOLE_TOKEN),
+      ...Array.from({ length: 8 }, () => HOLE_TOKEN),
     ]);
   });
 
@@ -660,8 +664,9 @@ describe("recent-execution ring: the window's scrubbing", () => {
     const few = time(32);
     const many = time(1024);
     expect(many).toBeLessThan(2000);
-    // A cost of values times texts is about 30 times higher with 1024.
-    expect(many).toBeLessThan(Math.max(4 * few, 100));
+    // A cost of values times texts is about 30 times higher with 1024;
+    // preparing the values (not the texts) grows a few times.
+    expect(many).toBeLessThan(Math.max(12 * few, few + 300));
   });
 
   it("scrubs a window of long runs at the largest bounds against a typed run of one character within a few hundred milliseconds", () => {
@@ -692,7 +697,14 @@ describe("recent-execution ring: the window's scrubbing", () => {
       holeText("abaababaa", values),
     );
     expect(holeText("abaababaa", values)).toBe(HOLE_TOKEN + HOLE_TOKEN);
-    // Dense overlaps: two letters, many values, prefixes and repeats.
+    // A form that straddles a hole token's edge, which holeText's loop
+    // finds after an earlier replacement.
+    const edge = ["XXXXXXXX", "\uFDD1abc"];
+    expect(holeMatcher(edge)!("XXXXXXXXabcd")).toBe(
+      holeText("XXXXXXXXabcd", edge),
+    );
+    // Dense overlaps: few symbols, many values, prefixes and repeats, and
+    // texts made of overlapping values.
     let seed = 7;
     const rnd = (n: number): number => {
       seed = (seed * 1103515245 + 12345) & 0x7fffffff;
@@ -700,17 +712,26 @@ describe("recent-execution ring: the window's scrubbing", () => {
     };
     const word = (min: number, max: number): string => {
       let w = "";
-      for (let n = min + rnd(max - min + 1); n > 0; n--) w += "ab%"[rnd(3)];
+      for (let n = min + rnd(max - min + 1); n > 0; n--)
+        w += alphabet[rnd(alphabet.length)];
       return w;
     };
-    for (let it = 0; it < 20_000; it++) {
+    let alphabet = "abc";
+    for (let it = 0; it < 30_000; it++) {
+      alphabet = ["abc", "ab%", "a \uFDD1", "ab"][it % 4];
       const vs: string[] = [];
       for (let n = 1 + rnd(30); n > 0; n--) vs.push(word(4, 8));
       if (rnd(2) === 0) vs.push(...vs.map((v) => v.slice(0, 4 + rnd(3))));
       vs.sort((a, b) => b.length - a.length);
-      const text = Array.from({ length: 1 + rnd(4) }, () =>
-        rnd(2) === 0 ? vs[rnd(vs.length)] : word(0, 6),
-      ).join("");
+      const text =
+        rnd(2) === 0
+          ? Array.from({ length: 1 + rnd(4) }, () =>
+              rnd(2) === 0 ? vs[rnd(vs.length)] : word(0, 6),
+            ).join("")
+          : // Values overlapping: each next one starts inside the last.
+            vs
+              .slice(0, 2 + rnd(3))
+              .reduce((t, v) => t.slice(0, t.length - rnd(4)) + v, "");
       expect(holeMatcher(vs)!(text), JSON.stringify({ vs, text })).toBe(
         holeText(text, vs),
       );
@@ -756,7 +777,7 @@ describe("recent-execution ring: the window's scrubbing", () => {
     );
     const started = performance.now();
     expect(holeMatcher(remembered)).toBeUndefined();
-    expect(performance.now() - started).toBeLessThan(1000);
+    expect(performance.now() - started).toBeLessThan(100);
   });
 
   it("values the matcher can prepare but whose folded text exceeds the budget withhold the window", () => {
@@ -795,6 +816,83 @@ describe("recent-execution ring: the window's scrubbing", () => {
     );
     expect(JSON.stringify(r)).not.toContain(secret.slice(0, 600));
     expect(r.frames[0].fn).toBe(HOLE_TOKEN);
+  });
+
+  it("an error report past the matcher's budget is holed within a few hundred milliseconds", () => {
+    // A prefilled draft of 5,000 characters in an undeclared textarea, and
+    // 1,100 characters typed into its middle: past the matcher's budget, so
+    // each of the report's texts is holed with every value's forms.
+    let draft = "the quick brown fox jumps over the lazy dog "
+      .repeat(120)
+      .slice(0, 5000);
+    const remembered: string[] = [];
+    let at = 2500;
+    for (let k = 0; k < 1100; k++) {
+      draft = draft.slice(0, at) + "abcdefghij"[k % 10] + draft.slice(at);
+      at++;
+      remembered.push(draft);
+    }
+    remembered.reverse();
+    const values = remembered.slice(0, 1024);
+    expect(holeMatcher(values)).toBeUndefined();
+    const frames = Array.from({ length: 32 }, (_, i) => ({
+      url: `https://cdn.example.com/assets/app.${i}.js`,
+      line: 1,
+      col: i,
+      fn: i === 3 ? values[5] : `onClick${i}`,
+    }));
+    const started = performance.now();
+    const r = scrubErrorReport(
+      {
+        kind: "error",
+        errorClass: "TypeError",
+        message: "x is undefined",
+        frames,
+        pageUrl: "https://example.com/compose",
+        traceparent: null,
+        occurredAtUnixMs: 0,
+      },
+      { headers: [], queryKeys: [] },
+      values,
+    );
+    const ms = performance.now() - started;
+    expect(r.frames[3].fn).toBe(HOLE_TOKEN);
+    expect(ms).toBeLessThan(1000);
+  });
+
+  it("the derived test costs each text its length, however the folded values repeat", () => {
+    // Values whose folded forms repeat a text's first letter every other
+    // character, and many short keys that start with it: a substring
+    // search over the joined values would retry at each repetition.
+    const prefix = "ex ".repeat(62).slice(0, 54);
+    const values: string[] = [];
+    for (let i = 0; i < 1024; i++) {
+      let t = prefix;
+      for (
+        let k = i;
+        t.length < 62;
+        k = Math.floor(k / 26) + i * 7 + t.length
+      ) {
+        t += String.fromCharCode(97 + (k % 26));
+      }
+      values.push(t);
+    }
+    const buf = createRecentExecutionBuffer(largest, () => 0, {
+      values: true,
+    });
+    for (let i = 0; i < 40_000; i++) {
+      const args: Record<string, string>[] = [];
+      for (let j = 0; j < 8; j++) {
+        const o: Record<string, string> = {};
+        for (let k = 0; k < 8; k++) o[`e${k}q${j}`] = `eq${(i + k) % 97}`;
+        args.push(o);
+      }
+      buf.enter(i, args);
+    }
+    const window = buf.take();
+    const started = performance.now();
+    scrubbed_(window, values);
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 
   it("keeps the scrubbed window within maxBytes, dropping the oldest", () => {

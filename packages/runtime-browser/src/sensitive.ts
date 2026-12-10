@@ -1050,15 +1050,30 @@ function encodedForms(v: string): string[] {
  */
 export function holeText(text: string, values: readonly string[]): string {
   if (text === "" || values.length === 0) return text;
-  const forms = values
-    .flatMap(encodedForms)
-    .sort((a, b) => b.length - a.length);
+  return holeTextWith(text, holeForms(values));
+}
+
+/**
+ * The forms {@link holeText} replaces for `values`, in the order it
+ * replaces them: every value's encoded forms, longest first (a stable
+ * sort, so forms of one length in the values' order). Made once, they hole
+ * many texts with {@link holeTextWith} as `holeText` would.
+ */
+export function holeForms(values: readonly string[]): readonly string[] {
+  return values.flatMap(encodedForms).sort((a, b) => b.length - a.length);
+}
+
+/** `text` holed with `forms` from {@link holeForms}: `holeText`'s loop. */
+export function holeTextWith(text: string, forms: readonly string[]): string {
   let out = text;
   for (const f of forms) {
     if (out.includes(f)) out = out.split(f).join(HOLE_TOKEN);
   }
   return out;
 }
+
+/** A text holed: what {@link holeMatcher} makes. */
+export type TextHoler = (text: string) => string;
 
 /**
  * The most code units {@link holeMatcher} walks while it builds, and the
@@ -1079,16 +1094,16 @@ export const HOLE_MATCHER_BUDGET = { units: 4_000_000, states: 65_536 };
  * or their lengths at each position (a typed run of one character matches
  * at every position of a text that repeats it). The forms found are then
  * replaced as `holeText` replaces them: longest first, and among forms of
- * one length in the order `holeText` makes them, so the result is
- * `holeText`'s (but for a form that only the hole token itself contains,
- * which `holeText` replaces inside a token already put in).
+ * one length in the order `holeText` makes them; a form that holds a
+ * character of the hole token's edges or lies inside it (which `holeText`
+ * can find only after an earlier replacement) is always tried. The result
+ * is `holeText`'s.
  *
  * `undefined` when preparing would exceed {@link HOLE_MATCHER_BUDGET}: the
- * caller then holes with `holeText` or withholds what it would have holed.
+ * caller then holes with {@link holeForms} and {@link holeTextWith}, or
+ * withholds what it would have holed.
  */
-export function holeMatcher(
-  values: readonly string[],
-): ((text: string) => string) | undefined {
+export function holeMatcher(values: readonly string[]): TextHoler | undefined {
   const node = (): AcNode => ({
     next: new Map(),
     form: undefined,
@@ -1096,10 +1111,18 @@ export function holeMatcher(
     fail: undefined,
     out: undefined,
   });
+  // The raw values alone past the walk's budget: refused before any work
+  // (each value's raw form is walked, the encoded ones as well).
+  let raw = 0;
+  for (const v of values) raw += v.length;
+  if (raw > HOLE_MATCHER_BUDGET.units) return undefined;
   const root = node();
   let states = 1;
   let units = 0;
   let order = 0;
+  // The forms holeText can find only after an earlier replacement: those
+  // that hold a character of the hole token's edges, or lie inside it.
+  const edge: AcNode[] = [];
   for (const v of values) {
     for (const f of encodedForms(v)) {
       units += f.length;
@@ -1120,6 +1143,7 @@ export function holeMatcher(
       if (n.form === undefined) {
         n.form = f;
         n.order = order;
+        if (/[\uFDD0\uFDD1]/.test(f) || HOLE_TOKEN.includes(f)) edge.push(n);
       }
       order++;
     }
@@ -1161,6 +1185,7 @@ export function holeMatcher(
         o = o.out;
       }
     }
+    for (const e of edge) if (!taken.has(e)) found.push(e);
     if (found.length === 0) return text;
     found.sort((a, b) => b.form!.length - a.form!.length || a.order - b.order);
     let out = text;

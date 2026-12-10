@@ -69,8 +69,10 @@ import {
 } from "./scrub.js";
 import {
   currentSensitiveValues,
+  type TextHoler,
+  holeForms,
   holeMatcher,
-  holeText,
+  holeTextWith,
   sensitiveState,
   type SensitiveState,
 } from "./sensitive.js";
@@ -290,11 +292,17 @@ export function scrubErrorReport(
   raw: RawErrorReport,
   lists: ScrubLists,
   holes: readonly string[],
+  /** `holeMatcher(holes)` already made (`null`: past its budget). */
+  matcher?: TextHoler | null,
 ): BrowserErrorReport {
   // One matcher for the report's texts: the page may remember many values.
-  // Values past the matcher's budget are holed text by text.
-  const hole =
-    holeMatcher(holes) ?? ((text: string): string => holeText(text, holes));
+  // Past the matcher's budget, the forms are made once and each text is
+  // holed by holeText's own loop.
+  const prepared = matcher === undefined ? holeMatcher(holes) : matcher;
+  const forms =
+    prepared === null || prepared === undefined ? holeForms(holes) : [];
+  const hole: TextHoler =
+    prepared ?? ((text: string): string => holeTextWith(text, forms));
   const url = (u: string): string =>
     u === "" ? u : cut(scrubUrl(hole(u), lists), MAX_URL);
   const errorClass = hole(raw.errorClass);
@@ -606,7 +614,10 @@ export function installErrorReporter(
         occurredAtUnixMs: now.call(Date),
       };
       const holes = currentSensitiveValues(w, sensitive);
-      const report = scrubErrorReport(raw, lists, holes);
+      // Prepared once for the report and the ring's window (`null`: past
+      // its budget).
+      const matcher = holeMatcher(holes) ?? null;
+      const report = scrubErrorReport(raw, lists, holes, matcher);
       // The same error raised again (a handler that throws on every click)
       // is one report.
       const key = JSON.stringify([
@@ -631,7 +642,7 @@ export function installErrorReporter(
         const scrubbed =
           recent === undefined
             ? undefined
-            : scrubRecentExecution(recent, holes);
+            : scrubRecentExecution(recent, holes, matcher);
         if (scrubbed !== undefined) report.recent_execution = scrubbed;
         // The last report this page may capture: nothing will freeze the
         // ring again.
