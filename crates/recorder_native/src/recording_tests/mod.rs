@@ -17,6 +17,7 @@
 
 mod events;
 mod values;
+mod web_spans;
 
 use super::*;
 use codetracer_trace_types::{RValue, TraceLowLevelEvent, ValueRecord as Recorded};

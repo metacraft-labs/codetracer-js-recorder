@@ -576,6 +576,18 @@ mod tests {
         assert!(records[0].is_open);
     }
 
+    /// A span whose start mark the replay never reached is dropped rather
+    /// than published with a range the trace never had.
+    #[test]
+    fn a_span_whose_start_was_never_reached_publishes_nothing() {
+        let spans = vec![span(1, 10, Some(12))];
+        let mut resolver = SpanResolver::new(&spans);
+        for idx in 0..=5 {
+            resolver.at_event_index(idx, idx as u64);
+        }
+        assert!(build_span_records(&spans, &resolver.finish()).is_empty());
+    }
+
     #[test]
     fn close_metadata_overrides_in_place_and_appends_in_order() {
         let mut s = span(1, 0, Some(1));
