@@ -1440,6 +1440,22 @@ describe("recent-execution ring: the install gates", () => {
     }
   });
 
+  it("the page's __ct is there when the consent callback is asked", () => {
+    const w = bareWindow();
+    let seen: unknown;
+    installRecentExecutionRing({
+      enabled: true,
+      reporter,
+      window: w,
+      consent: () => {
+        seen = (w as unknown as { __ct?: unknown }).__ct;
+        return false;
+      },
+    });
+    expect(seen).toBe((w as unknown as { __ct: unknown }).__ct);
+    expect(seen).toBeDefined();
+  });
+
   it("never replaces a __ct the page already has", () => {
     const existing = { step() {} };
     const w = bareWindow({ __ct: existing });
@@ -1587,6 +1603,8 @@ interface PageConfig {
   meter?: "on";
   /** The page's code clears the field before it throws. */
   clear?: "on";
+  /** The page keeps what is typed as it is typed (`save`). */
+  save?: "on";
   consent?: "yes" | "no" | "none";
   /** The ring's own consent callback (to record at all): default yes. */
   ringConsent?: "yes" | "no" | "none" | "later";
@@ -1726,6 +1744,7 @@ function startServer(bundle: string, app: InstrumentedApp): Promise<Server> {
       maxReports: num("maxReports"),
       values: q.get("values") === "off" ? "off" : "on",
       late: q.get("late") === "on" ? "on" : undefined,
+      save: q.get("save") === "on" ? "on" : undefined,
     };
     switch (url.pathname) {
       case "/page":
@@ -1819,6 +1838,8 @@ async function runCase(
     beforeType?: string;
     /** What is typed into the password field (default the password). */
     typed?: string;
+    /** Run in the page after the password is typed, before the click. */
+    afterType?: string;
   } = {},
 ): Promise<CaseResult> {
   const context = await browser.newContext();
@@ -1842,6 +1863,9 @@ async function runCase(
     await page.evaluate(options.beforeType);
   }
   await page.type("#pw", options.typed ?? PASSWORD);
+  if (options.afterType !== undefined) {
+    await page.evaluate(options.afterType);
+  }
   await page.click("#boom");
   const forCase = (): Upload[] =>
     s.uploads.filter(
@@ -2244,7 +2268,38 @@ describe("recent-execution ring (real Chromium, an instrumented page)", () => {
       expect(r.ring.recorded).toBeGreaterThan(0);
       const w = r.uploads[0].report.recent_execution;
       expect(w).toBeDefined();
+      // A yes after the install: values are never trusted.
+      expect(w!.values_withheld).toBe(true);
       expect(leaksPassword(r.uploads[0].body)).toBe(false);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("a value typed before the ring's consent, kept by the page and cleared from the field, is not uploaded", async () => {
+    const r = await runCase(
+      browser,
+      shipped,
+      "typed-before-consent",
+      { ringConsent: "later", save: "on" },
+      {
+        // The field's `change` fires on the blur, before the consent: no
+        // event after the consent shows the ring the value.
+        afterType:
+          "document.getElementById('pw').blur(); window.__grantRing();",
+      },
+    );
+    try {
+      expect(r.ring.state).toBe("on");
+      expect(r.uploads).toHaveLength(1);
+      const w = r.uploads[0].report.recent_execution;
+      expect(w).toBeDefined();
+      // The page's code after the consent ran with the value it kept.
+      expect(w!.events.some((e) => e.kind === "Call")).toBe(true);
+      expect(leaksPassword(r.uploads[0].body)).toBe(false);
+      // Consent came after the page could read what was typed: the ring
+      // cannot know every value to hole, so it keeps none.
+      expect(w!.values_withheld).toBe(true);
     } finally {
       await r.close();
     }

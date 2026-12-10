@@ -947,6 +947,16 @@ export function installRecentExecutionRing(
   };
   /** Set once every gate but the consent's has passed. */
   let start: (() => void) | undefined;
+  /** True while this function runs: no page event can come before it ends. */
+  let installing = true;
+  /**
+   * Whether recording started inside the install (the consent answered
+   * `true` at once). A later yes comes after the page could read what was
+   * typed, which the ring never saw and cannot hole: its values are then
+   * never trusted (see `take`). Nothing about the visitor is kept to know
+   * this.
+   */
+  let startedAtInstall = false;
   let consentAsked = false;
   let promiseThen: TransportOriginals["promiseThen"] | undefined;
   let NativePromise: PromiseConstructor | undefined;
@@ -1039,9 +1049,13 @@ export function installRecentExecutionRing(
         }
         status.frozen++;
         const window = buffer.take();
-        // Past the cap of remembered values, holing could miss one that
-        // left them: fail closed.
-        return sensitive.evicted === true ? withholdValues(window) : window;
+        // Fail closed when holing could miss a value: past the cap of
+        // remembered values (one left them), or when recording started
+        // after the install (a value typed before the consent was never
+        // remembered, and the page may still hold it).
+        return sensitive.evicted === true || !startedAtInstall
+          ? withholdValues(window)
+          : window;
       };
       // Released when the reporter can no longer freeze it (stopped, off,
       // or at its cap): nothing the ring holds could leave the page.
@@ -1094,14 +1108,19 @@ export function installRecentExecutionRing(
             }
           }
           status.state = "on";
+          startedAtInstall = installing;
         };
-        if (typeof options.consent === "function") askConsent(options.consent);
       }
     }
   } catch {
     off("failed");
   }
 
+  // The page's `__ct` first, so a consent callback that runs instrumented
+  // code finds it (inert until the yes).
+  const askAtInstall = (): void => {
+    if (typeof options.consent === "function") askConsent(options.consent);
+  };
   if (!ctPresent) {
     try {
       holder.__ct = ringRuntime(
@@ -1113,6 +1132,11 @@ export function installRecentExecutionRing(
     } catch {
       off("failed");
     }
+  }
+  try {
+    askAtInstall();
+  } finally {
+    installing = false;
   }
   return ring;
 }

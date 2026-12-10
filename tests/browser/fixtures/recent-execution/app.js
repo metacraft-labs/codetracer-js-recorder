@@ -44,4 +44,23 @@ function login() {
   checkPassword(password); // CHECK
 }
 
-document.getElementById("boom").addEventListener("click", login);
+// A page that keeps what was typed as it is typed, and uses it later (after
+// clearing the field).
+var saved = "";
+function keep() {
+  saved = document.getElementById("pw").value; // KEEP
+}
+
+function loginSaved() {
+  var kept = saved; // KEPT-READ
+  var attempt = { user: "visitor", secret: kept }; // KEPT-ATTEMPT
+  document.getElementById("pw").value = ""; // KEPT-CLEAR
+  checkPassword(kept); // KEPT-CHECK
+}
+
+if (params.get("save")) {
+  document.getElementById("pw").addEventListener("input", keep);
+  document.getElementById("boom").addEventListener("click", loginSaved);
+} else {
+  document.getElementById("boom").addEventListener("click", login);
+}
