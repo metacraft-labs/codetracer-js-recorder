@@ -816,8 +816,8 @@ export class LineColMapper {
   }
 
   /**
-   * Convert a SWC span offset (global) to { line, col }.
-   * The line is 1-based, col is 0-based and counts UTF-8 bytes.
+   * Convert a SWC span offset (global) to { line, col }: the line is
+   * 1-based, the column 0-based and counts UTF-8 bytes.
    */
   resolve(offset: number): { line: number; col: number } {
     // Subtract the base offset to get a 0-based position within the source
