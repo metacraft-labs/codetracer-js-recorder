@@ -325,6 +325,23 @@ describe("record_disabled", () => {
     },
   );
 
+  // Node has no name for a Linux real-time signal (34-64) and reports it
+  // as `signal: ""`. It is still a signal death, so `record` exits with
+  // the plain failure 1, never 0. Linux only: elsewhere `process.kill`
+  // refuses signal 40, and the program would exit 1 for that reason
+  // without reaching the signal path.
+  it.runIf(process.platform === "linux")(
+    "exits 1 for an unrecorded program killed by a signal Node cannot name",
+    async () => {
+      writeTree(tmp, { "app.js": "process.kill(process.pid, 40);\n" });
+      const r = await recordIn(["app.js"], {
+        env: { CODETRACER_JS_RECORDER_DISABLED: "1" },
+      });
+      expect(r.status, r.stderr).toBe(1);
+      expect(listTree(tmp)).toEqual(["app.js"]);
+    },
+  );
+
   it("refuses an entry that does not exist", async () => {
     const r = await recordIn(["missing.js"], {
       env: { CODETRACER_JS_RECORDER_DISABLED: "1" },

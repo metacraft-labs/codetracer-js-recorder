@@ -823,8 +823,13 @@ export function recordCommand(args: string[]): void {
       process.exit(0);
     } catch (err: unknown) {
       const exitErr = err as { status?: number | null; signal?: string | null };
-      if (exitErr.signal) {
-        // Killed by a signal: report it as the recording path below does.
+      // Killed by a signal: report it as the recording path below does.
+      // Node reports a signal it has no name for (Linux real-time signals,
+      // 34-64) as `signal: ""`, which is falsy but still a signal death:
+      // compare with null, or such a program would make `record` exit 0.
+      // `signal` is null only when the program was not killed by a signal:
+      // https://nodejs.org/api/child_process.html#child_processspawnsynccommand-args-options
+      if (exitErr.signal != null) {
         process.exit(signalExitStatus(exitErr.signal));
       }
       process.exit(exitErr.status ?? 0);
