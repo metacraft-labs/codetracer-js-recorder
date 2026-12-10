@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "license": "Apache-2.0",
   "private": true,
-  "description": "Browser-side CodeTracer runtime (__ct) — batched WebSocket producer streaming newline-delimited JSON events to the M26 daemon receiver — HttpBatchTransport, the batched upload transport of boundary recording, the scrubbing and sensitive-field rules it shares with the boundary shim, the opt-in browser error reporter with W3C trace-context propagation, and the opt-in recent-execution ring the reporter freezes, for sites that do not record at the boundary",
+  "description": "Browser-side CodeTracer runtime (__ct) — batched WebSocket producer streaming newline-delimited JSON events to the recording daemon's receiver — HttpBatchTransport, the batched upload transport of boundary recording, the scrubbing and sensitive-field rules it shares with the boundary shim, the opt-in browser error reporter with W3C trace-context propagation, and the opt-in recent-execution ring the reporter freezes, for sites that do not record at the boundary",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {

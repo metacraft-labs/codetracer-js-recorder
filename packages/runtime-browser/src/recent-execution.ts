@@ -60,10 +60,9 @@ import type { ErrorReporter } from "./error-report.js";
 import type { CtBrowserRuntime } from "./index.js";
 import { isSecretName, redactCredentials } from "./scrub.js";
 import {
-  MIN_HOLED_LENGTH,
   eventField,
   fieldValue,
-  holeText,
+  holeMatcher,
   internally,
   isValueField,
   rememberSensitive,
@@ -329,19 +328,19 @@ export function createRecentExecutionBuffer(
 
   return {
     step(siteId: number): void {
-      push({ kind: "Step", siteId });
+      push({ kind: "Step", siteId: idOf(siteId) });
     },
     enter(fnId: number, argsLike: ArrayLike<unknown>): void {
       const n = Math.min(argsLike.length, RING_LIMITS.maxArgs);
       const args: RingValue[] = [];
       for (let i = 0; i < n; i++) args.push(encode(argsLike[i]));
-      push({ kind: "Call", fnId, args });
+      push({ kind: "Call", fnId: idOf(fnId), args });
     },
     ret(fnId: number, value?: unknown): void {
-      push({ kind: "Return", fnId, returnValue: encode(value) });
+      push({ kind: "Return", fnId: idOf(fnId), returnValue: encode(value) });
     },
     write(siteId: number, value?: unknown): void {
-      push({ kind: "Assignment", siteId, value: encode(value) });
+      push({ kind: "Assignment", siteId: idOf(siteId), value: encode(value) });
     },
     value(name: string, value: unknown): void {
       push({
@@ -380,28 +379,56 @@ export function createRecentExecutionBuffer(
   };
 }
 
+/**
+ * A site's or function's id as recorded: the instrumenter writes each as a
+ * number literal, so anything else is the page's own call of `__ct`, kept
+ * as -1 (never the page's object, which could grow after it was counted,
+ * or run its code when the window is serialised).
+ */
+function idOf(id: unknown): number {
+  return typeof id === "number" ? id : -1;
+}
+
 // ── Scrubbing ───────────────────────────────────────────────────────────
 
 /** What stands for the value under a secret-named key or name. */
 const SECRET_VALUE: EncodedValue = { value: "<secret>", typeKind: "Raw" };
 
 /**
- * Text folded for the derived-value test: lower case, without whitespace
- * and the separators a page strips from what was typed (a card's spaces
- * and dashes, a phone number's dots).
+ * Text folded for the derived-value test: lower case, its letters and
+ * digits only. A page strips what was typed of its punctuation and spaces
+ * (a card's spaces and dashes, a phone number's brackets, a date's slashes,
+ * `value.replace(/\D/g, "")`) before it keeps it.
  */
 function fold(text: string): string {
-  return text.toLowerCase().replace(/[\s._-]+/g, "");
+  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
-/** The sensitive values to hole, and the same values folded. */
+/**
+ * What a window is scrubbed with, prepared once per freeze (the freeze runs
+ * on the page's thread, and the page may remember many values): the holing
+ * of the values' encoded forms, and the values folded, joined by a
+ * separator `fold` never keeps, so one search tells whether a folded text
+ * is part of any of them.
+ */
 interface Holes {
-  values: readonly string[];
-  folded: readonly string[];
+  hole: (text: string) => string;
+  folded: string;
 }
 
 function holesOf(values: readonly string[]): Holes {
-  return { values, folded: values.map(fold).filter((f) => f !== "") };
+  return {
+    hole: holeMatcher(values),
+    folded: values
+      .map(fold)
+      .filter((f) => f !== "")
+      .join("\n"),
+  };
+}
+
+/** Whether `folded` (non-empty, folded) is part of a folded sensitive value. */
+function derived(folded: string, holes: Holes): boolean {
+  return folded !== "" && holes.folded.includes(folded);
 }
 
 /**
@@ -413,11 +440,28 @@ function holesOf(values: readonly string[]): Holes {
  * is holed, then its credentials are redacted.
  */
 function scrubText(text: string, holes: Holes): string {
-  const folded = fold(text);
-  if (folded !== "" && holes.folded.some((h) => h.includes(folded))) {
-    return HOLE_TOKEN;
+  if (derived(fold(text), holes)) return HOLE_TOKEN;
+  return redactCredentials(holes.hole(text));
+}
+
+/**
+ * Whether `n` is a sensitive value parsed as a number: its text is derived
+ * from one (a PIN), or it is larger than a double holds exactly and the
+ * digits it kept, all but the last (which rounding may have changed), are
+ * (a card number parsed with `Number`).
+ */
+function derivedNumber(n: number, holes: Holes): boolean {
+  const text = String(n);
+  if (scrubText(text, holes) !== text) return true;
+  if (!Number.isFinite(n) || Math.abs(n) <= Number.MAX_SAFE_INTEGER) {
+    return false;
   }
-  return redactCredentials(holeText(text, holes.values));
+  const kept = String(Math.abs(n))
+    .split("e")[0]
+    .replace(/\D/g, "")
+    .replace(/0+$/, "")
+    .slice(0, -1);
+  return derived(kept, holes);
 }
 
 function scrubValue(v: RingValue, holes: Holes): RingValue {
@@ -428,10 +472,9 @@ function scrubValue(v: RingValue, holes: Holes): RingValue {
   }
   if (typeof inner === "number") {
     // A sensitive value the page turned into a number (a PIN, a card).
-    const text = String(inner);
-    return scrubText(text, holes) === text
-      ? v
-      : { value: HOLE_TOKEN, typeKind: "Raw" };
+    return derivedNumber(inner, holes)
+      ? { value: HOLE_TOKEN, typeKind: "Raw" }
+      : v;
   }
   if (Array.isArray(inner)) {
     return {
@@ -711,6 +754,9 @@ export function installRecentExecutionRing(
       // read and the field no longer holds is still holed at the freeze.
       if (orig.addEventListener !== undefined) {
         const remember = (ev: Event): void => {
+          // Once the ring is off nothing it remembers could be used, and
+          // the reporter's own holing would only grow.
+          if (buffer === undefined) return;
           try {
             const { field, sensitive: isSensitive } = eventField(sensitive, ev);
             if (!isSensitive || field === null) return;

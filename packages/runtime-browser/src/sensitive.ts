@@ -1045,18 +1045,55 @@ function encodedForms(v: string): string[] {
 /**
  * `text` with every occurrence of every value of `values` (and of its
  * encoded forms) replaced by the hole token (§5.2.1). `values` longest
- * first, as {@link currentSensitiveValues} gives them.
+ * first, as {@link currentSensitiveValues} gives them. To hole many texts
+ * with the same values, make one {@link holeMatcher} instead.
  */
 export function holeText(text: string, values: readonly string[]): string {
   if (text === "" || values.length === 0) return text;
-  const forms = values
-    .flatMap(encodedForms)
-    .sort((a, b) => b.length - a.length);
-  let out = text;
+  return holeMatcher(values)(text);
+}
+
+/**
+ * The holing of {@link holeText} for `values`, prepared once: their encoded
+ * forms are made and indexed by their first {@link MIN_HOLED_LENGTH} code
+ * units (every form is at least that long), so holing a text costs its
+ * length plus the forms that start where it has those units, not the number
+ * of forms. The page may remember up to {@link MAX_REMEMBERED} values (each
+ * prefix of what was typed into a sensitive field), and a caller that holes
+ * many texts (a report's frames, the recent-execution window) on the page's
+ * thread must not pay their forms for each text.
+ *
+ * The forms found in the text are then replaced longest first, as
+ * `holeText` always did: a shorter form inside a longer one's occurrence
+ * goes with it.
+ */
+export function holeMatcher(
+  values: readonly string[],
+): (text: string) => string {
+  const forms = [...new Set(values.flatMap(encodedForms))];
+  if (forms.length === 0) return (text) => text;
+  const byStart = new Map<string, string[]>();
   for (const f of forms) {
-    if (out.includes(f)) out = out.split(f).join(HOLE_TOKEN);
+    const key = f.slice(0, MIN_HOLED_LENGTH);
+    const bucket = byStart.get(key);
+    if (bucket === undefined) byStart.set(key, [f]);
+    else bucket.push(f);
   }
-  return out;
+  return (text: string): string => {
+    if (text.length < MIN_HOLED_LENGTH) return text;
+    const found = new Set<string>();
+    for (let i = 0; i + MIN_HOLED_LENGTH <= text.length; i++) {
+      const bucket = byStart.get(text.slice(i, i + MIN_HOLED_LENGTH));
+      if (bucket === undefined) continue;
+      for (const f of bucket) if (text.startsWith(f, i)) found.add(f);
+    }
+    if (found.size === 0) return text;
+    let out = text;
+    for (const f of [...found].sort((a, b) => b.length - a.length)) {
+      if (out.includes(f)) out = out.split(f).join(HOLE_TOKEN);
+    }
+    return out;
+  };
 }
 
 const utf8Encoder = new TextEncoder();

@@ -66,7 +66,10 @@ import { CONTROL_GLOBAL } from "../../packages/boundary-shim/src/browser/config.
 import { REPLAY_GLOBAL } from "../../packages/boundary-shim/src/browser/replay-api.js";
 import { PROTOCOL_GLOBAL } from "../../packages/boundary-conformance/src/protocol.js";
 import { HOLE_TOKEN } from "../../packages/boundary-format/src/index.js";
-import type { BrowserErrorReport } from "../../packages/runtime-browser/src/error-report.js";
+import {
+  type BrowserErrorReport,
+  installErrorReporter,
+} from "../../packages/runtime-browser/src/error-report.js";
 import {
   BOUNDARY_RECORDER_GLOBALS,
   RECENT_EXECUTION_SCHEMA,
@@ -188,6 +191,49 @@ describe("recent-execution ring: bounds and freeze", () => {
     expect(w.dropped).toBe(1);
     // `ago_ms`: how long before the freeze, oldest first.
     expect(w.events.map((e) => e.ago_ms)).toEqual([900, 200]);
+  });
+
+  it("the freeze itself drops what aged since the last event", () => {
+    const clock = manualClock();
+    const buf = createRecentExecutionBuffer(
+      ringBounds({ maxAgeMs: 1000 }),
+      clock.now,
+    );
+    buf.step(1); // t = 1000
+    clock.at += 600;
+    buf.step(2); // t = 1600
+    // Nothing runs for a while, then the error: no event was pushed since,
+    // so only the freeze can drop step 1 (1500 ms old) and keep step 2.
+    clock.at += 900;
+    const w = buf.take();
+    expect(stepsOf(w)).toEqual([2]);
+    expect(w.dropped).toBe(1);
+  });
+
+  it("an id that is not a number is recorded as -1: nothing of the page's is kept", () => {
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0);
+    let touched = 0;
+    const hostile = {
+      toJSON() {
+        touched++;
+        return "x".repeat(100_000);
+      },
+      valueOf() {
+        touched++;
+        return 7;
+      },
+    };
+    buf.step(hostile as unknown as number);
+    buf.enter(hostile as unknown as number, []);
+    buf.ret(hostile as unknown as number, 1);
+    buf.write(hostile as unknown as number, 1);
+    const w = buf.take();
+    const text = JSON.stringify(w);
+    expect(touched).toBe(0);
+    expect(w.events.map((e) => ("siteId" in e ? e.siteId : e.fnId))).toEqual([
+      -1, -1, -1, -1,
+    ]);
+    expect(text.length).toBeLessThan(1000);
   });
 
   it("keeps the window within maxBytes of JSON, dropping the oldest", () => {
@@ -464,6 +510,81 @@ describe("recent-execution ring: the window's scrubbing", () => {
     ]);
   });
 
+  it("holes what a page keeps of a typed value after stripping its punctuation", () => {
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+      values: true,
+    });
+    buf.write(1, "15551234567"); // the phone number, digits only
+    buf.write(2, 15551234567); // ... parsed
+    buf.write(3, "12311990"); // the birth date, digits only
+    buf.write(4, "4111.1111.1111.1111"); // the card, dashes made dots
+    buf.write(5, Number("6212345678901234567")); // a 19-digit card, rounded
+    buf.write(6, "6212345678901234567"); // ... and as typed, digits only
+    buf.write(7, "+1 (555)"); // a prefix with its punctuation
+    buf.write(8, "4111-1111"); // the card's first two groups
+    buf.write(9, "visitor@example.com"); // not derived: kept
+    buf.write(10, 2.5); // not derived: kept
+    buf.write(11, Number.MAX_VALUE); // a huge number not derived: kept
+    const scrubbed = scrubRecentExecution(buf.take(), [
+      "+1 (555) 123-4567",
+      "12/31/1990",
+      "4111-1111-1111-1111",
+      "6212 3456 7890 1234 567",
+    ]);
+    const values = scrubbed.events.map(
+      (e) => (e as { value: { value: unknown } }).value.value,
+    );
+    expect(values).toEqual([
+      ...Array.from({ length: 8 }, () => HOLE_TOKEN),
+      "visitor@example.com",
+      2.5,
+      Number.MAX_VALUE,
+    ]);
+  });
+
+  it("holes a sensitive value used as a value's name or an object's key", () => {
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+      values: true,
+    });
+    buf.value(`seen:${PASSWORD}`, 1);
+    buf.write(1, { [PASSWORD]: true, [`k-${PASSWORD}`]: 2, plain: 3 });
+    const scrubbed = scrubRecentExecution(buf.take(), [PASSWORD]);
+    expect(leaksPassword(JSON.stringify(scrubbed))).toBe(false);
+    expect(scrubbed.events[0]).toMatchObject({ name: `seen:${HOLE_TOKEN}` });
+    const names = (
+      scrubbed.events[1] as {
+        value: { value: { fields: { name: string }[] } };
+      }
+    ).value.value.fields.map((f) => f.name);
+    expect(names).toEqual([HOLE_TOKEN, `k-${HOLE_TOKEN}`, "plain"]);
+  });
+
+  it("scrubs a full window against a long typed text within a few hundred milliseconds", () => {
+    // The ring remembers each value a sensitive field held while typed: a
+    // visitor's paragraph in an undeclared textarea leaves hundreds of
+    // prefixes. The freeze runs in the error's listener on the page's
+    // thread, so its scrubbing must not grow with values times texts.
+    const typed = Array.from(
+      { length: 800 },
+      (_, i) => "lorem ipsum dolor sit amet "[i % 27],
+    ).join("");
+    const remembered: string[] = [];
+    for (let n = typed.length; n >= 4; n--) remembered.push(typed.slice(0, n));
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+      values: true,
+    });
+    for (let i = 0; i < 4000; i++) {
+      buf.write(i, i % 8 !== 0 ? `item-${i}` : { id: i, label: `row ${i}` });
+    }
+    const window = buf.take();
+    expect(window.events.length).toBeGreaterThan(1000);
+    const started = performance.now();
+    const scrubbed = scrubRecentExecution(window, remembered);
+    const ms = performance.now() - started;
+    expect(scrubbed.events.length).toBe(window.events.length);
+    expect(ms).toBeLessThan(500);
+  });
+
   it("keeps the scrubbed window within maxBytes, dropping the oldest", () => {
     const bounds = ringBounds({ maxBytes: 4096 });
     const buf = createRecentExecutionBuffer(bounds, () => 0, { values: true });
@@ -511,6 +632,30 @@ describe("recent-execution ring: the install gates", () => {
   const reporter = {
     attachRecentExecution: () => true,
   } as unknown as Parameters<typeof installRecentExecutionRing>[0]["reporter"];
+
+  it("an error reporter that is off accepts no ring", () => {
+    for (const options of [
+      {},
+      { enabled: true, endpoint: "/reports" },
+    ] as const) {
+      // Disabled; or enabled under Do Not Track.
+      const w = bareWindow(
+        "enabled" in options ? { navigator: { doNotTrack: "1" } } : {},
+      );
+      const off = installErrorReporter({ ...options, window: w });
+      expect(off.status().state).toBe("off");
+      let released = 0;
+      expect(
+        off.attachRecentExecution(
+          () => undefined,
+          () => released++,
+        ),
+      ).toBe(false);
+      // Nothing was attached, so nothing is released either.
+      off.stop();
+      expect(released).toBe(0);
+    }
+  });
 
   it("never replaces a __ct the page already has", () => {
     const existing = { step() {} };
@@ -663,6 +808,8 @@ interface PageConfig {
   maxAgeMs?: number;
   maxEvents?: number;
   warm?: number;
+  /** The reporter's `maxReports`. */
+  maxReports?: number;
 }
 
 /** The page: the bundle, the reporter and the ring first, the app last. */
@@ -693,7 +840,11 @@ function pageHtml(config: PageConfig): string {
   window.__reporter = CtRing.installErrorReporter({
     enabled: true,
     endpoint: "/reports",
-    consent: ${consent},
+    consent: ${consent},${
+      config.maxReports !== undefined
+        ? `\n    maxReports: ${Number(config.maxReports)},`
+        : ""
+    }
   });
   var ringOptions = ${ringJson};
   ringOptions.reporter = window.__reporter;
@@ -775,6 +926,7 @@ function startServer(bundle: string, app: InstrumentedApp): Promise<Server> {
       consent: (q.get("consent") as PageConfig["consent"]) ?? "yes",
       maxAgeMs: num("maxAgeMs"),
       maxEvents: num("maxEvents"),
+      maxReports: num("maxReports"),
       values: q.get("values") === "off" ? "off" : "on",
       late: q.get("late") === "on" ? "on" : undefined,
     };
@@ -1530,6 +1682,34 @@ describe("recent-execution ring (real Chromium, an instrumented page)", () => {
         typeKind: "String",
       });
       expect(leaksPassword(r.uploads[0].body)).toBe(false);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("a reporter at its cap releases the ring after the last report took its window", async () => {
+    const r = await runCase(browser, shipped, "reporter-cap", {
+      maxReports: 1,
+    });
+    try {
+      expect(r.uploads).toHaveLength(1);
+      // The report that reached the cap still carries its window.
+      const w = r.uploads[0].report.recent_execution;
+      expect(w, "the last report's window").toBeDefined();
+      expect(stepLines(app, w!).pop()).toBe(app.lineOf("// THROW"));
+      expect(r.reporter.captured).toBe(1);
+      // Then nothing can freeze the ring, so it no longer records.
+      expect(r.ring).toMatchObject({ state: "off", reason: "reporter-off" });
+      const recorded = await r.page.evaluate(() => {
+        const w = window as unknown as {
+          __ring: { status(): { recorded: number } };
+          __ct: { step(n: number): void };
+        };
+        const before = w.__ring.status().recorded;
+        w.__ct.step(0);
+        return { before, after: w.__ring.status().recorded };
+      });
+      expect(recorded.after).toBe(recorded.before);
     } finally {
       await r.close();
     }

@@ -393,10 +393,11 @@ touch:
    `CtBrowserRuntime`, so a method added there must be added here too; an
    argument it does not record (a step's locals) is accepted and dropped.
 
-The two browser implementations (1 as `runtime-browser`, and 3) must make their
-own timers and sockets through the platform functions as they were before a
-boundary shim patched them (`resolveOriginals` in `runtime-browser`), or the
-recorder's flush timer is recorded as a task of the page.
+The browser implementations (1 as `runtime-browser`, 3 and 4) must make their
+own timers, sockets and listeners through the platform functions as they were
+before a boundary shim patched them (`resolveOriginals` in `runtime-browser`,
+`resolveTransportOriginals` for the ring), or the recorder's flush timer is
+recorded as a task of the page.
 
 ## Manifest ids are minted in the MERGED numbering, never per file
 

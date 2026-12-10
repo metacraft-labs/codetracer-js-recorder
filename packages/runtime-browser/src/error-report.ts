@@ -69,7 +69,7 @@ import {
 } from "./scrub.js";
 import {
   currentSensitiveValues,
-  holeText,
+  holeMatcher,
   sensitiveState,
   type SensitiveState,
 } from "./sensitive.js";
@@ -290,9 +290,11 @@ export function scrubErrorReport(
   lists: ScrubLists,
   holes: readonly string[],
 ): BrowserErrorReport {
+  // One matcher for the report's texts: the page may remember many values.
+  const hole = holeMatcher(holes);
   const url = (u: string): string =>
-    u === "" ? u : cut(scrubUrl(holeText(u, holes), lists), MAX_URL);
-  const errorClass = holeText(raw.errorClass, holes);
+    u === "" ? u : cut(scrubUrl(hole(u), lists), MAX_URL);
+  const errorClass = hole(raw.errorClass);
   return {
     schema: ERROR_REPORT_SCHEMA,
     kind: raw.kind,
@@ -300,12 +302,12 @@ export function scrubErrorReport(
       CLASS_NAME.test(errorClass) && errorClass.length <= MAX_CLASS
         ? errorClass
         : "Error",
-    message: templateErrorMessage(holeText(raw.message, holes)),
+    message: templateErrorMessage(hole(raw.message)),
     frames: raw.frames.map((f) => ({
       url: url(f.url),
       line: f.line,
       col: f.col,
-      fn: cut(holeText(f.fn, holes), MAX_FN),
+      fn: cut(hole(f.fn), MAX_FN),
     })),
     page_url: url(raw.pageUrl),
     traceparent: raw.traceparent,
