@@ -102,4 +102,16 @@ describe("test_step_locals_budget", () => {
       expect(batch.values[0].locals).toEqual([truncatedList(32, 40)]);
     },
   );
+
+  it("keeps the default for a budget too large to be a number", () => {
+    // 400 digits parse to Infinity. The `record` command's runner resolves
+    // the same variable the same way (`resolveStepLocalsMaxSize` in
+    // packages/cli/src/record-cmd.ts) and cannot carry Infinity into the
+    // runner it generates, so the library must not read it as "no limit"
+    // either, or the two recording paths would capture different amounts.
+    process.env[ENV] = "9".repeat(400);
+    expect(Number.parseInt(process.env[ENV]!, 10)).toBe(Infinity);
+    const batch = recordSteps((rt) => rt.step(1, [range(40)]));
+    expect(batch.values[0].locals).toEqual([truncatedList(32, 40)]);
+  });
 });
