@@ -6,27 +6,52 @@
 // `just test`) and the Repro recipe in repro.nim (`repro build` builds its
 // `default` collection, `repro test` its `test` collection). Both must
 // produce the same shipping outputs and run the same tests. This check reads
-// both and fails when the recipe leaves out a step the Justfile runs:
+// both, builds and runs nothing, and compares them in both directions:
 //
 //   1. It expands `just build` and `just test` from
-//      `just --dump --dump-format json` (recipe dependencies and nested
-//      `just <recipe>` lines included) into the commands they run.
+//      `just --dump --dump-format json` (recipe dependencies, nested
+//      `just <recipe>` lines and continued lines included) into the commands
+//      they run, each with the environment variables its recipe line sets
+//      through an interpolation such as `{{playwright_env}}`. The Vitest
+//      suite also runs the binaries `just build-codetracer-test-bins` builds,
+//      a recipe the Justfile keeps out of `just test` (developers build them
+//      once, CI runs it first), so its commands count as part of `just test`
+//      (`TEST_PREREQUISITE_RECIPES`).
 //   2. It maps every command to the graph edge that must stand for it:
 //      `npm install` to an immutable `npm ci` edge, `scripts/build-native.sh`
 //      to a direct napi-rs CLI edge with the script's own arguments,
 //      `npm run build` to one TypeScript compiler edge per workspace in
 //      package.json (plus its bundle script), `npm test` to the root `test`
-//      script's steps, and the guard scripts to edges that run them as
-//      written. A command it has no mapping for fails the check, so a step
-//      added to the Justfile cannot go unnoticed.
+//      script's steps, a `cargo` command to a cargo edge with the same
+//      options, and the guard scripts to edges that run them as written. A
+//      command it has no mapping for fails the check, so a step added to the
+//      Justfile cannot go unnoticed.
 //   3. It renders `repro graph default --json` and `repro graph test --json`
-//      (this builds and runs nothing) and checks that every expected edge is
-//      in its collection, with the arguments, inputs, outputs and ordering
-//      the Justfile implies, and that no edge delegates to `just`, `npx`,
-//      `npm run` or the build wrapper script.
+//      and checks, for each command, that exactly one edge stands for it with
+//      the same program and arguments (nothing added or left out; cargo
+//      options compared as options, paths after resolving them), the inputs
+//      and outputs the command implies, each variable the Justfile sets for
+//      the command (see `envProblems`), and the order the Justfile implies:
+//      each workspace after the workspaces it depends on, every test after
+//      every shipping output, and the Vitest suite also after the test
+//      binaries and after every tool the graph builds in a sibling checkout
+//      (such as ct-print).
+//   4. In the other direction, every edge of a graph must stand for one of
+//      those commands or be one of the few edges the recipe adds on purpose
+//      (`ownEdgeReason` lists them and why), and no edge may hand the work
+//      back to `just`, `npx`, `npm run` or the build wrapper script.
+//
+// What it cannot see: it reads the graphs of the host it runs on, so a step
+// only another platform's graph has (a `when defined(windows)` branch of
+// repro.nim) is checked on that platform; it does not run the edges
+// (`repro build` and `repro test` show whether they work); and it knows the
+// tools the tests need only through the Justfile, so it requires the Vitest
+// suite to wait for a sibling's tool the graph builds but cannot require the
+// graph to build one the Justfile never mentions.
 //
 // Usage:
 //   node tests/verify-repro-graph-equivalence.mjs [--graph <collection>=<file>]...
+//   just verify-repro-graph
 //
 //   --graph default=<file>  read the `default` graph from <file> (written by
 //                           `repro graph default --json`) instead of running
@@ -37,9 +62,10 @@
 //   JUST   the just CLI (default: `just` on PATH)
 //
 // Exit codes:
-//   0  every step of `just build` and `just test` has its edge
-//   1  at least one edge is missing or wrong (each problem is listed)
-//   2  the check could not run (a tool is missing, a graph did not render)
+//   0  the graphs and the Justfile agree
+//   1  at least one edge is missing, wrong or unexplained (each is listed)
+//   2  the check could not run (a tool is missing, a graph did not render,
+//      the Justfile uses a construct this check does not read)
 //
 // This is deliberately not a Vitest test: `npm test` runs where no repro CLI
 // is installed, and what it checks is the recipe, not the packages.
@@ -47,19 +73,31 @@
 // Formats it reads:
 //   - `just --dump --dump-format json`: https://just.systems/man/en/
 //     (a recipe's `body` is a list of lines, each a list of fragments: a
-//     string is text, an array is an `{{interpolation}}`).
+//     string is text, an array holds an `{{interpolation}}` expression such
+//     as `["variable", "<name>"]`; `assignments` holds each variable's
+//     expression, an `if` as `["if", <condition>, <then>, <else>]`).
 //   - `repro graph --json` (schema `reprobuild.graph.build.v1`): `actions`,
-//     each with `id`, `deps`, `argv`, `cwd`, `inputs` and `outputs` (an
-//     input or output is relative to the action's `cwd` unless absolute).
+//     each with `id`, `deps`, `argv`, `cwd`, `env` (`NAME=value` strings),
+//     `envPassthrough` (the names it takes from the caller), `inputs` and
+//     `outputs` (relative to the action's `cwd` unless absolute).
+//   - Shell words: https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html
+//   - Cargo options: https://doc.rust-lang.org/cargo/commands/cargo-build.html
 
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const GRAPH_SCHEMA = "reprobuild.graph.build.v1";
 const COLLECTIONS = ["default", "test"];
+
+/**
+ * Recipes whose binaries the Vitest suite runs but which `just test` does
+ * not run itself (see the recipe's own comment in the Justfile). Their
+ * commands count as part of `just test`, and the suite must wait for them.
+ */
+const TEST_PREREQUISITE_RECIPES = ["build-codetracer-test-bins"];
 
 /** The check could not run: exit 2, not 1. */
 class SetupError extends Error {}
@@ -105,16 +143,97 @@ function runTool(tool, args) {
   return result.stdout;
 }
 
+/**
+ * Splits a shell command line into words, honouring single quotes, double
+ * quotes and backslashes, without expanding anything. Each word keeps its
+ * source text (`raw`, quotes included) and its value (`value`, quotes
+ * removed), so an assignment can be compared as written.
+ */
+function shellWords(text) {
+  const result = [];
+  let raw = "";
+  let value = "";
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (/\s/.test(c)) {
+      if (inWord) result.push({ raw, value });
+      raw = "";
+      value = "";
+      inWord = false;
+      continue;
+    }
+    inWord = true;
+    if (c === "'") {
+      const end = text.indexOf("'", i + 1);
+      if (end < 0) throw new SetupError(`unterminated quote in: ${text}`);
+      raw += text.slice(i, end + 1);
+      value += text.slice(i + 1, end);
+      i = end;
+    } else if (c === '"') {
+      let j = i + 1;
+      let inner = "";
+      for (; j < text.length && text[j] !== '"'; j++) {
+        // Inside double quotes a backslash escapes only these characters.
+        if (text[j] === "\\" && '"\\$`'.includes(text[j + 1] ?? "")) j++;
+        inner += text[j];
+      }
+      if (j >= text.length) {
+        throw new SetupError(`unterminated quote in: ${text}`);
+      }
+      raw += text.slice(i, j + 1);
+      value += inner;
+      i = j;
+    } else if (c === "\\" && i + 1 < text.length) {
+      raw += text.slice(i, i + 2);
+      value += text[i + 1];
+      i++;
+    } else {
+      raw += c;
+      value += c;
+    }
+  }
+  if (inWord) result.push({ raw, value });
+  return result;
+}
+
+function words(command) {
+  return shellWords(command).map((word) => word.value);
+}
+
+const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=/;
+
+/**
+ * The leading `NAME=value` words of a command, which set variables for the
+ * command alone, as a map from name to the word as written; and the rest.
+ */
+function splitAssignments(shellWordList) {
+  const assignments = new Map();
+  let i = 0;
+  for (; i < shellWordList.length; i++) {
+    const match = ASSIGNMENT.exec(shellWordList[i].raw);
+    if (!match) break;
+    assignments.set(match[1], shellWordList[i].raw);
+  }
+  return { assignments, rest: shellWordList.slice(i) };
+}
+
+/** The variables an assignment word (`NAME="${A:-${B}}"`) reads. */
+function variablesRead(assignment) {
+  const value = assignment.slice(assignment.indexOf("=") + 1);
+  return [
+    ...new Set(
+      [...value.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]),
+    ),
+  ];
+}
+
 /** Splits a script step such as `tsc && node scripts/bundle.mjs`. */
 function steps(script) {
   return script
     .split("&&")
     .map((step) => step.trim())
     .filter((step) => step.length > 0);
-}
-
-function words(command) {
-  return command.trim().split(/\s+/);
 }
 
 /**
@@ -164,7 +283,7 @@ function readNapiArgs() {
   if (!line) {
     throw new SetupError("scripts/build-native.sh: no `npx napi ...` line");
   }
-  return words(line.replaceAll('"', "").replaceAll("$crate_dir", crateDir));
+  return words(line.replaceAll("$crate_dir", crateDir));
 }
 
 /** The output files a workspace's bundle script names (`outfile: "..."`). */
@@ -179,45 +298,144 @@ function readBundleOutfiles(ws) {
   return outfiles;
 }
 
+// ---------------------------------------------------------------------------
+// Reading the Justfile
+// ---------------------------------------------------------------------------
+
 /**
- * The commands `just <recipe>` runs, in order: its dependencies first, then
- * its body, with a nested `just <recipe>` line expanded in place.
- * Interpolations (`{{playwright_env}}`) only set variables for a command,
- * on Windows; they are dropped.
+ * The variables a command line sets for its command: on this host (`here`,
+ * name to the assignment as written) and on any host (`names`).
  */
-function justCommands(dump, recipeName, chain = []) {
-  if (chain.includes(recipeName)) {
+function noEnv() {
+  return { names: new Set(), here: new Map() };
+}
+
+class Justfile {
+  constructor(dump, justCli) {
+    this.dump = dump;
+    this.justCli = justCli;
+    this.variables = new Map();
+  }
+
+  /**
+   * What `{{name}}` in a recipe line sets. Such a variable may only hold
+   * `NAME=value` words, which set variables for the line's command; one
+   * that holds anything else would change the command itself, which this
+   * check does not model, so it stops (exit 2) instead of misreading it.
+   */
+  variable(name, recipe) {
+    if (this.variables.has(name)) return this.variables.get(name);
+    const names = new Set();
+    for (const text of this.branches(["variable", name], recipe)) {
+      const { assignments, rest } = splitAssignments(shellWords(text));
+      if (rest.length > 0) {
+        throw new SetupError(
+          `recipe '${recipe}' interpolates {{${name}}}, which holds more than ` +
+            `variable assignments ('${text}'); teach this check what it does`,
+        );
+      }
+      for (const assigned of assignments.keys()) names.add(assigned);
+    }
+    const here = splitAssignments(
+      shellWords(runTool(this.justCli, ["--evaluate", name])),
+    ).assignments;
+    const env = { names, here };
+    this.variables.set(name, env);
+    return env;
+  }
+
+  /** Every value `expression` can take on some host (each `if` branch). */
+  branches(expression, recipe, seen = []) {
+    if (typeof expression === "string") return [expression];
+    const [kind, ...args] = Array.isArray(expression) ? expression : [];
+    if (kind === "if" && args.length === 3) {
+      return [
+        ...this.branches(args[1], recipe, seen),
+        ...this.branches(args[2], recipe, seen),
+      ];
+    }
+    if (kind === "variable" && typeof args[0] === "string") {
+      const assignment = this.dump.assignments?.[args[0]];
+      if (!assignment || seen.includes(args[0])) {
+        throw new SetupError(
+          `recipe '${recipe}' uses {{${args[0]}}}, which the Justfile does not define`,
+        );
+      }
+      return this.branches(assignment.value, recipe, [...seen, args[0]]);
+    }
     throw new SetupError(
-      `just recipes call each other in a cycle: ${chain.join(" -> ")}`,
+      `recipe '${recipe}' interpolates ${JSON.stringify(expression)}, which ` +
+        "this check cannot read; teach it what the expression does",
     );
   }
-  const recipe = dump.recipes?.[recipeName];
-  if (!recipe)
-    throw new SetupError(`the Justfile has no recipe '${recipeName}'`);
-  const via = [...chain, recipeName];
-  if (recipe.shebang) {
-    return [{ command: `<script recipe ${recipeName}>`, via }];
-  }
-  const commands = [];
-  for (const dependency of recipe.dependencies ?? []) {
-    commands.push(...justCommands(dump, dependency.recipe, via));
-  }
-  for (const line of recipe.body ?? []) {
-    const text = line
-      .map((fragment) => (typeof fragment === "string" ? fragment : ""))
-      .join("")
-      .trim()
-      .replace(/^[@-]+/, "")
-      .trim();
-    if (text.length === 0) continue;
-    const nested = /^just\s+([A-Za-z0-9_-]+)$/.exec(text);
-    if (nested) {
-      commands.push(...justCommands(dump, nested[1], via));
-    } else {
-      commands.push({ command: text, via });
+
+  /**
+   * The commands `just <recipe>` runs, in order: its dependencies first,
+   * then its body, a nested `just <recipe>` line expanded in place, a line
+   * ending in a backslash joined with the next. Each command carries the
+   * recipe chain that reached it (`via`) and the variables its line sets.
+   */
+  commands(recipeName, chain = []) {
+    if (chain.includes(recipeName)) {
+      throw new SetupError(
+        `just recipes call each other in a cycle: ${chain.join(" -> ")}`,
+      );
     }
+    const recipe = this.dump.recipes?.[recipeName];
+    if (!recipe)
+      throw new SetupError(`the Justfile has no recipe '${recipeName}'`);
+    const via = [...chain, recipeName];
+    if (recipe.shebang) {
+      return [{ command: `<script recipe ${recipeName}>`, via, env: noEnv() }];
+    }
+    const commands = [];
+    for (const dependency of recipe.dependencies ?? []) {
+      commands.push(...this.commands(dependency.recipe, via));
+    }
+    let pending = { text: "", env: noEnv() };
+    for (const line of recipe.body ?? []) {
+      for (const [i, fragment] of line.entries()) {
+        if (typeof fragment === "string") {
+          // A continued line's indentation is not part of the command.
+          pending.text += i === 0 ? fragment.trimStart() : fragment;
+          continue;
+        }
+        const [expression] = fragment;
+        if (!Array.isArray(expression) || expression[0] !== "variable") {
+          throw new SetupError(
+            `recipe '${recipeName}' interpolates ${JSON.stringify(fragment)}, ` +
+              "which this check cannot read; teach it what the expression does",
+          );
+        }
+        const env = this.variable(expression[1], recipeName);
+        for (const name of env.names) pending.env.names.add(name);
+        for (const [name, word] of env.here) pending.env.here.set(name, word);
+      }
+      if (/\\\s*$/.test(pending.text)) {
+        pending.text = `${pending.text.replace(/\s*\\\s*$/, "")} `;
+        continue;
+      }
+      const text = pending.text
+        .trim()
+        .replace(/^[@-]+/, "")
+        .trim();
+      const env = pending.env;
+      pending = { text: "", env: noEnv() };
+      if (text.length === 0) continue;
+      const nested = /^just\s+([A-Za-z0-9_-]+)$/.exec(text);
+      if (nested) {
+        commands.push(...this.commands(nested[1], via));
+      } else {
+        commands.push({ command: text, via, env });
+      }
+    }
+    if (pending.text.trim().length > 0) {
+      throw new SetupError(
+        `recipe '${recipeName}' ends in a continued line: ${pending.text}`,
+      );
+    }
+    return commands;
   }
-  return commands;
 }
 
 // ---------------------------------------------------------------------------
@@ -257,6 +475,11 @@ function loadGraph(collection, files) {
   return { collection, actions, byId: new Map(actions.map((a) => [a.id, a])) };
 }
 
+/** The program a path names: its base name without a Windows suffix. */
+function programName(file) {
+  return path.basename(file).replace(/\.(exe|cmd|bat)$/i, "");
+}
+
 /** One graph edge, with its paths made relative to the project root. */
 class Action {
   constructor(raw, base) {
@@ -267,10 +490,19 @@ class Action {
     this.base = base;
     this.inputs = new Set((raw.inputs ?? []).map((p) => this.rel(p)));
     this.outputs = new Set((raw.outputs ?? []).map((p) => this.rel(p)));
-    this.words = commandWords(this.argv);
-    this.viaShell =
-      this.words.length > 0 &&
-      this.words[0] !== path.basename(this.argv[0] ?? "");
+    const command = commandWords(this.argv);
+    this.words = command.words;
+    this.viaShell = command.viaShell;
+    /** Variables its shell command sets for the command it runs. */
+    this.assignments = command.assignments;
+    /** Variables the engine sets for it, from its `env`. */
+    this.envNames = new Set(
+      (Array.isArray(raw.env) ? raw.env : Object.keys(raw.env ?? {})).map(
+        (entry) => String(entry).split("=")[0],
+      ),
+    );
+    /** Variables it takes from the caller's environment. */
+    this.passthrough = new Set(raw.envPassthrough ?? []);
   }
 
   /** `p` (absolute, or relative to the action's cwd) relative to the root. */
@@ -296,6 +528,19 @@ class Action {
     return undefined;
   }
 
+  /** The command as a cargo invocation (see `parseCargo`). */
+  cargo() {
+    return parseCargo(this.words, (p) => this.rel(p), this.rel("Cargo.toml"));
+  }
+
+  /** A build whose every declared output lies outside the project root. */
+  buildsInSibling() {
+    return (
+      this.outputs.size > 0 &&
+      [...this.outputs].every((output) => output.startsWith("../"))
+    );
+  }
+
   toString() {
     return `${this.id} (${this.words.join(" ")})`;
   }
@@ -304,19 +549,33 @@ class Action {
 /**
  * The command an edge runs, as words: the program's base name, then its
  * arguments. An `sh -c "<command>"` edge (the stdlib `shell`) counts as the
- * command it runs, so a guard reads the same however it is invoked.
+ * command it runs, so a guard reads the same however it is invoked; the
+ * `NAME=value` words that command starts with are the variables it sets.
  */
 function commandWords(argv) {
-  if (argv.length === 0) return [];
-  const program = path.basename(argv[0]).replace(/\.(exe|cmd)$/i, "");
+  if (argv.length === 0) {
+    return { words: [], viaShell: false, assignments: new Map() };
+  }
+  const program = programName(argv[0]);
   if (
     (program === "sh" || program === "bash") &&
     argv[1] === "-c" &&
     typeof argv[2] === "string"
   ) {
-    return [...words(argv[2]), ...argv.slice(3)];
+    const { assignments, rest } = splitAssignments(shellWords(argv[2]));
+    const inner = rest.map((word) => word.value);
+    if (inner.length > 0) inner[0] = programName(inner[0]);
+    return {
+      words: [...inner, ...argv.slice(3)],
+      viaShell: true,
+      assignments,
+    };
   }
-  return [program, ...argv.slice(1)];
+  return {
+    words: [program, ...argv.slice(1)],
+    viaShell: false,
+    assignments: new Map(),
+  };
 }
 
 /** Every edge `action` depends on, directly or not. */
@@ -333,28 +592,204 @@ function prerequisites(graph, action) {
 }
 
 // ---------------------------------------------------------------------------
+// Cargo commands
+// ---------------------------------------------------------------------------
+
+/** The cargo options compared here that take a value. */
+const CARGO_VALUE_OPTIONS = new Set([
+  "--manifest-path",
+  "--target-dir",
+  "--bin",
+  "--package",
+  "-p",
+  "--features",
+  "-F",
+  "--target",
+  "--profile",
+  "--jobs",
+  "-j",
+  "--example",
+  "--test",
+  "--bench",
+  "--message-format",
+  "--color",
+  "--config",
+  "-Z",
+  "--lockfile-path",
+]);
+
+/** The value options that name a path, resolved before comparing. */
+const CARGO_PATH_OPTIONS = new Set(["--manifest-path", "--target-dir"]);
+
+/**
+ * A cargo command as its subcommand, flags, options (name to the list of
+ * values, in order) and other words, with the paths it names made relative
+ * to the project root, so that two spellings of the same command compare
+ * equal: `--manifest-path crates/x/Cargo.toml` run from the root and
+ * `--manifest-path Cargo.toml` run from `crates/x`. Without
+ * `--manifest-path` cargo reads the cwd's `Cargo.toml` (`defaultManifest`).
+ */
+function parseCargo(commandWordList, resolve, defaultManifest) {
+  const [, sub, ...rest] = commandWordList;
+  const flags = new Set();
+  const options = new Map();
+  const others = [];
+  for (let i = 0; i < rest.length; i++) {
+    const word = rest[i];
+    if (word === "--") {
+      others.push(...rest.slice(i));
+      break;
+    }
+    const eq = word.startsWith("--") ? word.indexOf("=") : -1;
+    const name = eq > 0 ? word.slice(0, eq) : word;
+    if (CARGO_VALUE_OPTIONS.has(name)) {
+      const value = eq > 0 ? word.slice(eq + 1) : rest[++i];
+      const values = options.get(name) ?? [];
+      values.push(
+        CARGO_PATH_OPTIONS.has(name) && value !== undefined
+          ? resolve(value)
+          : value,
+      );
+      options.set(name, values);
+    } else if (word.startsWith("-")) {
+      flags.add(word);
+    } else {
+      others.push(word);
+    }
+  }
+  const manifest = options.get("--manifest-path")?.[0] ?? defaultManifest;
+  return { sub, flags, options, others, manifest };
+}
+
+/**
+ * Where cargo builds a package when no `--target-dir` is given: the `target`
+ * directory of its workspace root, which is the package itself unless a
+ * `Cargo.toml` with a `[workspace]` table lies above it in this repository.
+ * https://doc.rust-lang.org/cargo/reference/workspaces.html#root-package
+ */
+function defaultTargetDir(manifest) {
+  let dir = path.posix.dirname(manifest);
+  for (
+    let up = path.posix.dirname(dir);
+    !up.startsWith("..") && up !== dir;
+    dir = up, up = path.posix.dirname(up)
+  ) {
+    const candidate = path.posix.join(up, "Cargo.toml");
+    if (
+      existsSync(path.join(ROOT, candidate)) &&
+      /^\s*\[workspace\]/m.test(readText(candidate))
+    ) {
+      return path.posix.join(up, "target");
+    }
+  }
+  return path.posix.join(path.posix.dirname(manifest), "target");
+}
+
+function sameValues(a = [], b = []) {
+  return a.length === b.length && a.every((value, i) => value === b[i]);
+}
+
+/**
+ * How cargo command `got` differs from `want`. An explicit `--target-dir`
+ * that names cargo's own default is no difference: the stdlib's cargo edges
+ * always pass one.
+ */
+function cargoDifferences(want, got) {
+  const problems = [];
+  const gotOptions = new Map(got.options);
+  if (
+    !want.options.has("--target-dir") &&
+    sameValues(gotOptions.get("--target-dir"), [
+      defaultTargetDir(want.manifest),
+    ])
+  ) {
+    gotOptions.delete("--target-dir");
+  }
+  const added = [...got.flags].filter((flag) => !want.flags.has(flag));
+  const dropped = [...want.flags].filter((flag) => !got.flags.has(flag));
+  if (added.length > 0) problems.push(`adds ${added.join(" ")}`);
+  if (dropped.length > 0) problems.push(`leaves out ${dropped.join(" ")}`);
+  for (const name of new Set([...want.options.keys(), ...gotOptions.keys()])) {
+    const wanted = want.options.get(name);
+    const given = gotOptions.get(name);
+    if (!sameValues(given, wanted)) {
+      problems.push(
+        given === undefined
+          ? `leaves out ${name} ${wanted.join(" ")}`
+          : wanted === undefined
+            ? `adds ${name} ${given.join(" ")}`
+            : `passes ${name} ${given.join(" ")}, not ${wanted.join(" ")}`,
+      );
+    }
+  }
+  if (!sameValues(got.others, want.others)) {
+    problems.push(
+      `passes '${got.others.join(" ")}' where the Justfile passes '${want.others.join(" ")}'`,
+    );
+  }
+  return problems;
+}
+
+// ---------------------------------------------------------------------------
 // What each Justfile step must be in the graph
 // ---------------------------------------------------------------------------
 
 /**
  * An expected edge: `find` picks it out of a graph, `check` lists what is
  * wrong with it, `producer` marks the edges that write shipping outputs
- * (every test gate must come after all of them).
+ * (every test gate must come after all of them), `testTool` the edges that
+ * build what the Vitest suite runs (it must come after them), `gate` the
+ * test edges that must follow every producer, `waitsForTestTools` the edge
+ * that must also follow every test tool, and `env` the variables the
+ * Justfile sets for its command (see `envProblems`).
  */
 function expectation(
   key,
   describe,
   find,
   check,
-  { producer = false, after = [] } = {},
+  { producer = false, testTool = false, after = [] } = {},
 ) {
-  return { key, describe, find, check, producer, after };
+  return {
+    key,
+    describe,
+    find,
+    check,
+    producer,
+    testTool,
+    after,
+    gate: false,
+    waitsForTestTools: false,
+    env: undefined,
+  };
 }
 
 function missingIn(set, wanted, what) {
   return wanted
     .filter((p) => !set.has(p))
     .map((p) => `does not declare ${what} ${p}`);
+}
+
+/** A path as the Justfile names it (from the root), in `Action.rel` form. */
+function rootRel(p) {
+  return path.posix.normalize(p).replace(/(.)\/$/, "$1");
+}
+
+/**
+ * Problems with an edge that should run exactly `want` (words, paths
+ * relative to the root as the Justfile writes them), from word `fromWord`.
+ */
+function extraWords(action, want, fromWord) {
+  const args = action.words.slice(fromWord);
+  const wanted = want.slice(fromWord);
+  return args.length === wanted.length &&
+    args.every(
+      (arg, i) =>
+        arg === wanted[i] ||
+        (wanted[i].includes("/") && action.rel(arg) === rootRel(wanted[i])),
+    )
+    ? []
+    : [`runs '${action.words.join(" ")}', not '${want.join(" ")}'`];
 }
 
 function installEdge(workspaces) {
@@ -373,6 +808,9 @@ function installEdge(workspaces) {
       ...(a.words.includes("--ignore-scripts")
         ? ["ignores the packages' lifecycle scripts"]
         : []),
+      ...(a.words.length === 2
+        ? []
+        : [`passes extra arguments: ${a.words.slice(2).join(" ")}`]),
       ...missingIn(
         a.inputs,
         ["package.json", "package-lock.json", ...manifests],
@@ -390,40 +828,22 @@ function napiEdge(install) {
     napiArgs[napiArgs.indexOf("--manifest-path") + 1] ??
       "crates/recorder_native/Cargo.toml",
   );
+  const want = ["node", "node_modules/@napi-rs/cli/dist/cli.js", ...napiArgs];
   return expectation(
     "napi-build",
     `the napi-rs binding build (\`napi ${napiArgs.join(" ")}\`, run directly)`,
     (a) =>
       a.words[0] === "node" &&
       a.names(1, "node_modules/@napi-rs/cli/dist/cli.js"),
-    (a) => {
-      const problems = [];
-      const args = a.words.slice(2);
-      const same =
-        args.length === napiArgs.length &&
-        args.every(
-          (arg, i) =>
-            arg === napiArgs[i] ||
-            (arg.includes("/") && a.rel(arg) === a.rel(napiArgs[i])),
-        );
-      if (!same)
-        problems.push(
-          `runs napi with '${args.join(" ")}', not '${napiArgs.join(" ")}'`,
-        );
-      problems.push(
-        ...missingIn(a.outputs, [`${crateDir}/index.node`], "the output"),
-        ...missingIn(
-          a.inputs,
-          [
-            `${crateDir}/Cargo.toml`,
-            `${crateDir}/Cargo.lock`,
-            `${crateDir}/src`,
-          ],
-          "the input",
-        ),
-      );
-      return problems;
-    },
+    (a) => [
+      ...extraWords(a, want, 2),
+      ...missingIn(a.outputs, [`${crateDir}/index.node`], "the output"),
+      ...missingIn(
+        a.inputs,
+        [`${crateDir}/Cargo.toml`, `${crateDir}/Cargo.lock`, `${crateDir}/src`],
+        "the input",
+      ),
+    ],
     { producer: true, after: [install] },
   );
 }
@@ -439,6 +859,11 @@ function tscEdge(ws, after) {
         a.rel(a.option("-p", "--project") ?? ""),
       ),
     (a) => [
+      // `tsc -p <dir>` and nothing else: any other option would compile the
+      // workspace differently from its own `tsc` in `npm run build`.
+      ...(a.words.length === 4 && ["-p", "--project"].includes(a.words[2])
+        ? []
+        : [`passes more than the project: ${a.words.slice(2).join(" ")}`]),
       ...missingIn(a.outputs, [`${ws.dir}/dist`], "the output"),
       ...missingIn(
         a.inputs,
@@ -510,37 +935,42 @@ function commandEdge(command, after) {
   return expectation(
     `run:${command}`,
     `\`${command}\``,
-    (a) =>
-      a.words.length === want.length &&
-      a.words.every(
-        (word, i) =>
-          word === want[i] ||
-          (want[i].includes("/") && a.rel(word) === want[i]),
-      ),
+    (a) => extraWords(a, want, 0).length === 0,
     () => [],
     { after },
   );
 }
 
-function cargoTestEdge(command) {
-  const manifest = path.posix.normalize(
-    /--manifest-path[ =](\S+)/.exec(command)?.[1] ?? "Cargo.toml",
+/**
+ * The cargo edge that stands for `command`: the same subcommand on the same
+ * manifest (and binaries), with the same flags and options; a `cargo test`
+ * is the edge that runs the tests, not a `--no-run` compile of them.
+ */
+function cargoEdge(command, { producer, testTool }) {
+  const want = parseCargo(
+    words(command),
+    (p) => path.posix.normalize(p),
+    "Cargo.toml",
   );
-  return expectation(
-    `cargo-test:${manifest}`,
-    `the native tests (\`${command}\`)`,
-    (a) =>
-      a.words[0] === "cargo" &&
-      a.words[1] === "test" &&
-      !a.words.includes("--no-run") &&
-      a.rel(a.option("--manifest-path") ?? "Cargo.toml") === manifest,
-    (a) =>
-      a.words.includes("--") ? [`filters the tests: ${a.words.join(" ")}`] : [],
+  const bins = (want.options.get("--bin") ?? []).join(",");
+  const matches = (got) =>
+    got.sub === want.sub &&
+    got.manifest === want.manifest &&
+    (got.options.get("--bin") ?? []).join(",") === bins &&
+    got.flags.has("--no-run") === want.flags.has("--no-run");
+  const edge = expectation(
+    `cargo:${want.sub}:${want.manifest}:${bins}:${want.flags.has("--no-run")}`,
+    `\`${command}\``,
+    (a) => a.words[0] === "cargo" && matches(a.cargo()),
+    (a) => cargoDifferences(want, a.cargo()),
+    { producer, testTool },
   );
+  edge.cargo = want;
+  return edge;
 }
 
 function vitestEdge(command) {
-  const want = words(command).slice(1);
+  const want = words(command);
   return expectation(
     "vitest",
     `the whole Vitest suite (\`${command}\`, run directly)`,
@@ -548,20 +978,62 @@ function vitestEdge(command) {
       a.words[0] === "node" && a.names(1, "node_modules/vitest/vitest.mjs"),
     (a) => {
       const args = a.words.slice(2);
-      return args.length === want.length &&
-        args.every((arg, i) => arg === want[i])
+      return args.length === want.length - 1 &&
+        args.every((arg, i) => arg === want[i + 1])
         ? []
         : [
-            `runs vitest with '${args.join(" ")}', not '${want.join(" ")}' (no filters, workers, retries or timeouts)`,
+            `runs vitest with '${args.join(" ")}', not '${want.slice(1).join(" ")}' (no filters, workers, retries or timeouts)`,
           ];
     },
   );
 }
 
 /**
+ * Whether an edge gets each variable the Justfile sets for its command.
+ * Where the Justfile sets it on this host, the edge must set it too: in its
+ * engine environment, or with the same assignment in its shell command,
+ * passing through every variable that assignment reads. Where the Justfile
+ * sets it only on other hosts, it comes from the caller's environment here
+ * (the dev shell's), so the edge must pass it through.
+ */
+function envProblems(action, env) {
+  const problems = [];
+  for (const name of [...(env?.names ?? [])].sort()) {
+    const justWord = env.here.get(name);
+    const given =
+      action.envNames.has(name) ||
+      action.passthrough.has(name) ||
+      action.assignments.has(name);
+    if (justWord === undefined) {
+      if (!given)
+        problems.push(
+          `does not pass ${name} through from the caller, where \`just\` takes it from on this host`,
+        );
+      continue;
+    }
+    if (action.envNames.has(name)) continue;
+    const word = action.assignments.get(name);
+    if (word === undefined) {
+      problems.push(`does not set ${name}, which \`just\` sets: ${justWord}`);
+      continue;
+    }
+    if (word !== justWord)
+      problems.push(`sets ${word}, where \`just\` sets ${justWord}`);
+    for (const read of variablesRead(justWord)) {
+      if (!action.passthrough.has(read) && !action.envNames.has(read))
+        problems.push(
+          `sets ${name} from ${read}, which it does not pass through from the caller`,
+        );
+    }
+  }
+  return problems;
+}
+
+/**
  * Maps the commands `just <recipe>` runs to the edges that must stand for
  * them. Edges are shared by key, so a step reached twice (a guard run by
- * both `npm test` and `just verify-*`) is expected once.
+ * both `npm test` and `just verify-*`) is expected once, and then needs only
+ * the variables every run of it sets.
  */
 class Inventory {
   constructor(repo) {
@@ -570,62 +1042,89 @@ class Inventory {
     this.unmapped = [];
   }
 
-  add(edge) {
-    if (!this.edges.has(edge.key)) this.edges.set(edge.key, edge);
-    return this.edges.get(edge.key);
+  add(edge, env) {
+    if (!this.edges.has(edge.key)) {
+      edge.env = { names: new Set(env.names), here: new Map(env.here) };
+      this.edges.set(edge.key, edge);
+      return edge;
+    }
+    const known = this.edges.get(edge.key);
+    for (const name of known.env.names) {
+      if (!env.names.has(name)) {
+        known.env.names.delete(name);
+        known.env.here.delete(name);
+      }
+    }
+    return known;
   }
 
-  install() {
-    return this.add(installEdge(this.repo.workspaces));
+  install(env) {
+    return this.add(installEdge(this.repo.workspaces), env);
   }
 
   producers() {
     return [...this.edges.values()].filter((edge) => edge.producer);
   }
 
+  testTools() {
+    return [...this.edges.values()].filter((edge) => edge.testTool);
+  }
+
   /** Expected edges for one command; `earlier` is what ran before it. */
-  map({ command, via }, earlier) {
+  map({ command, via, env }, earlier) {
     const { rootPackage, byName } = this.repo;
     if (command === "npm install" || command === "npm ci")
-      return [this.install()];
+      return [this.install(env)];
     if (command === "bash scripts/build-native.sh")
-      return [this.add(napiEdge(this.install()))];
+      return [this.add(napiEdge(this.install(noEnv())), env)];
     if (command === "npm run build") {
       return workspaceBuildEdges(
         this.repo.workspaces,
-        this.install(),
+        this.install(noEnv()),
         this.unmapped,
-      ).map((edge) => this.add(edge));
+      ).map((edge) => this.add(edge, env));
     }
     if (command === "npm test") {
       return steps(rootPackage.scripts?.test ?? "").flatMap((step) =>
-        this.map({ command: step, via: [...via, "npm test"] }, earlier),
+        this.map({ command: step, via: [...via, "npm test"], env }, earlier),
       );
     }
     const npmRun = /^npm run ([\w:-]+)$/.exec(command);
     if (npmRun && rootPackage.scripts?.[npmRun[1]]) {
       return steps(rootPackage.scripts[npmRun[1]]).flatMap((step) =>
-        this.map({ command: step, via: [...via, command] }, earlier),
+        this.map({ command: step, via: [...via, command], env }, earlier),
       );
     }
     if (/^vitest run\b/.test(command)) {
-      const edge = this.add(vitestEdge(command));
+      const edge = this.add(vitestEdge(command), env);
       edge.gate = true;
+      edge.waitsForTestTools = true;
       return [edge];
     }
-    if (/^cargo test\b/.test(command))
-      return [this.add(cargoTestEdge(command))];
+    if (/^cargo (build|test)\b/.test(command)) {
+      return [
+        this.add(
+          cargoEdge(command, {
+            producer: via[0] === "build",
+            testTool: TEST_PREREQUISITE_RECIPES.includes(via[0]),
+          }),
+          env,
+        ),
+      ];
+    }
     const rebuild = /^npm rebuild (?:--ignore-scripts )?(@?[\w./-]+)$/.exec(
       command,
     );
     if (rebuild && byName.has(rebuild[1])) {
       const ws = byName.get(rebuild[1]);
-      const compile = [...this.edges.values()].find(
-        (edge) => edge.key === `tsc:${ws.dir}`,
-      );
+      const compile = this.edges.get(`tsc:${ws.dir}`);
       return [
         this.add(
-          commandEdge(command, [this.install(), ...(compile ? [compile] : [])]),
+          commandEdge(command, [
+            this.install(noEnv()),
+            ...(compile ? [compile] : []),
+          ]),
+          env,
         ),
       ];
     }
@@ -635,8 +1134,9 @@ class Inventory {
           command,
           earlier.filter((e) => e !== undefined),
         ),
+        env,
       );
-      edge.gate = via[0] === "test";
+      edge.gate = edge.gate || via[0] === "test";
       return [edge];
     }
     this.unmapped.push(`\`${command}\` (from just ${via.join(" -> ")})`);
@@ -644,9 +1144,9 @@ class Inventory {
   }
 
   /** The expected edges of `just <recipe>`, in run order. */
-  expand(dump, recipe) {
+  expand(justfile, recipe) {
     const ordered = [];
-    for (const step of justCommands(dump, recipe)) {
+    for (const step of justfile.commands(recipe)) {
       for (const edge of this.map(
         step,
         recipe === "build" ? [...ordered] : [],
@@ -673,25 +1173,90 @@ function checkEdge(graph, edge, inventory, located) {
   }
   const [action] = matches;
   located.set(edge.key, action);
-  const problems = edge
-    .check(action)
-    .map((p) => `${edge.describe} [${action.id}] ${p}`);
+  const problems = [...edge.check(action), ...envProblems(action, edge.env)];
   const before = prerequisites(graph, action);
-  const mustFollow = edge.gate ? inventory.producers() : edge.after;
+  const mustFollow = edge.gate
+    ? [
+        ...inventory.producers(),
+        ...(edge.waitsForTestTools ? inventory.testTools() : []),
+      ]
+    : edge.after;
   for (const earlier of mustFollow) {
     const earlierAction = graph.actions.find((a) => earlier.find(a));
     if (!earlierAction) {
       problems.push(
-        `${edge.describe} [${action.id}] does not run after ${earlier.describe}: ` +
-          `it is not in the ${graph.collection} graph`,
+        `does not run after ${earlier.describe}: it is not in the ${graph.collection} graph`,
       );
     } else if (earlierAction !== action && !before.has(earlierAction.id)) {
       problems.push(
-        `${edge.describe} [${action.id}] does not run after ${earlier.describe} [${earlierAction.id}]`,
+        `does not run after ${earlier.describe} [${earlierAction.id}]`,
       );
     }
   }
-  return problems;
+  if (edge.waitsForTestTools) {
+    for (const tool of graph.actions.filter((a) => a.buildsInSibling())) {
+      if (!before.has(tool.id))
+        problems.push(
+          `does not run after ${tool.id}, which builds ${[...tool.outputs].join(", ")} for the tests`,
+        );
+    }
+  }
+  return problems.map((p) => `${edge.describe} [${action.id}] ${p}`);
+}
+
+/**
+ * Why the recipe may have `action` although no Justfile command stands for
+ * it, or undefined. These are the only such edges:
+ *
+ *   - in `test`, an edge `just build` implies (the tests need what it
+ *     builds; `repro test` builds it as `just test` does);
+ *   - the `cargo test --no-run` compile of an expected `cargo test` edge,
+ *     before it (the recipe compiles and runs the tests as two edges);
+ *   - in `default`, a `cargo build --release` of the crate napi builds: the
+ *     recipe's own cdylib edge, which it kept beside the napi binding;
+ *   - in `test`, a build whose outputs all lie in a sibling checkout (a tool
+ *     the tests run, such as ct-print), for which the Vitest edge must wait
+ *     (`checkEdge` reports it if it does not).
+ */
+function ownEdgeReason(graph, action, context) {
+  if (graph.collection === "test") {
+    const built = context.buildEdges.find((edge) => edge.find(action));
+    if (built) return `\`just build\` implies it (${built.describe})`;
+    if (action.buildsInSibling())
+      return `it builds ${[...action.outputs].join(", ")} in a sibling checkout for the tests`;
+  }
+  if (action.words[0] === "cargo") {
+    const got = action.cargo();
+    if (got.sub === "test" && got.flags.has("--no-run")) {
+      for (const [key, run] of context.located) {
+        const edge = context.expected.find((e) => e.key === key);
+        if (!edge?.cargo || edge.cargo.sub !== "test") continue;
+        const compile = {
+          ...edge.cargo,
+          flags: new Set([...edge.cargo.flags, "--no-run"]),
+        };
+        if (
+          cargoDifferences(compile, got).length === 0 &&
+          prerequisites(graph, run).has(action.id)
+        )
+          return `it compiles the tests ${run.id} runs`;
+      }
+    }
+    const cdylib = {
+      sub: "build",
+      flags: new Set(["--release"]),
+      options: new Map([["--manifest-path", [context.napiManifest]]]),
+      others: [],
+      manifest: context.napiManifest,
+    };
+    if (
+      graph.collection === "default" &&
+      got.sub === "build" &&
+      cargoDifferences(cdylib, got).length === 0
+    )
+      return "it is the recipe's own cdylib build (`cargo build --release`) of the crate napi builds";
+  }
+  return undefined;
 }
 
 /** Edges that hand the build back to the Justfile, npx or npm scripts. */
@@ -713,7 +1278,7 @@ function delegations(graph) {
     const [program, sub] = a.words;
     const reasons = [];
     // A shell command line can call them anywhere (`cd x && just build`).
-    const programs = a.viaShell ? a.words : [program];
+    const programs = a.viaShell ? a.words.map(programName) : [program];
     if (programs.includes("just")) reasons.push("runs just");
     if (programs.includes("npx")) reasons.push("runs npx");
     if (program === "npm" && npmScripts.has(sub))
@@ -752,15 +1317,26 @@ function main() {
   const files = parseArgs(process.argv.slice(2));
   const rootPackage = readJson("package.json");
   const { workspaces, byName } = readWorkspaces(rootPackage);
-  const dump = JSON.parse(
-    runTool(process.env.JUST || "just", ["--dump", "--dump-format", "json"]),
+  const justCli = process.env.JUST || "just";
+  const justfile = new Justfile(
+    JSON.parse(runTool(justCli, ["--dump", "--dump-format", "json"])),
+    justCli,
   );
 
   const inventory = new Inventory({ rootPackage, workspaces, byName });
   const expected = {
-    default: inventory.expand(dump, "build"),
-    test: inventory.expand(dump, "test"),
+    default: inventory.expand(justfile, "build"),
+    test: [
+      ...TEST_PREREQUISITE_RECIPES.flatMap((recipe) =>
+        inventory.expand(justfile, recipe),
+      ),
+      ...inventory.expand(justfile, "test"),
+    ],
   };
+  const napiArgs = readNapiArgs();
+  const napiManifest = path.posix.normalize(
+    napiArgs[napiArgs.indexOf("--manifest-path") + 1] ?? "Cargo.toml",
+  );
 
   const problems = [...new Set(inventory.unmapped)].map(
     (step) =>
@@ -769,7 +1345,6 @@ function main() {
   for (const collection of COLLECTIONS) {
     const graph = loadGraph(collection, files);
     const located = new Map();
-    const found = [];
     const lines = [];
     let ok = 0;
     for (const edge of expected[collection]) {
@@ -785,6 +1360,26 @@ function main() {
       lines.push(
         `  ${status} ${edge.describe}${action ? ` [${action.id}]` : ""}`,
       );
+    }
+    const accounted = new Set([...located.values()].map((a) => a.id));
+    const context = {
+      located,
+      expected: expected[collection],
+      buildEdges: expected.default,
+      napiManifest,
+    };
+    for (const action of graph.actions) {
+      if (accounted.has(action.id)) continue;
+      const reason = ownEdgeReason(graph, action, context);
+      if (reason) {
+        lines.push(`  own     ${action.id}: ${reason}`);
+      } else {
+        lines.push(`  EXTRA   ${action}`);
+        problems.push(
+          `${collection}: ${action} stands for no step of \`just ${collection === "default" ? "build" : "test"}\`; ` +
+            "remove it, or teach this check why the recipe needs it",
+        );
+      }
     }
     problems.push(...delegations(graph));
     console.log(
@@ -802,7 +1397,7 @@ function main() {
     return 1;
   }
   console.log(
-    "\nverify-repro-graph-equivalence: repro build/test cover just build/test",
+    "\nverify-repro-graph-equivalence: repro build/test match just build/test",
   );
   return 0;
 }

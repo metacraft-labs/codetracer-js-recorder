@@ -28,6 +28,15 @@ To run the benchmark, if available:
 npm run bench
 ```
 
+`repro.nim` is the Repro recipe of the same build: `repro build` builds its
+`default` collection and must leave what `just build` leaves, and `repro test`
+runs its `test` collection and must run what `just test` runs (plus the
+codetracer test binaries and ct-print the Vitest suite needs, which it builds
+itself). A step added to the Justfile, a workspace added to `package.json` or
+an edge changed in `repro.nim` must keep the two in step;
+`just verify-repro-graph` (`tests/verify-repro-graph-equivalence.mjs`) checks
+it against this host's `repro graph` and names each difference.
+
 # Codebase structure
 
 This is a monorepo managed with npm workspaces:
