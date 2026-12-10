@@ -49,6 +49,12 @@
  * It never throws into its caller: every failure of its own turns it off,
  * silently, and the recorder is told through `onDisabled`.
  *
+ * It is deliberately not a thenable: no member of it, private or not, is
+ * named `then`, so a recorder can build it in async code, return it from an
+ * async function and `await` it. With a callable `then`, every promise
+ * resolved with the transport would call that method as a thenable's
+ * (https://tc39.es/ecma262/#sec-promise-resolve-functions).
+ *
  * It must not change the page it records. Every platform function it calls
  * (the timers, `fetch`, `sendBeacon`, `addEventListener`, `Math.random`
  * for sampling, `performance.now` for the deadline, `Promise.prototype.then`)
@@ -1489,12 +1495,9 @@ export class HttpBatchTransport {
 
   /**
    * `p.then(ok, err)` through the original `Promise.prototype.then`, which
-   * a page may have replaced. Not named `then`: TypeScript's `private`
-   * does not hide a method at run time, and an object with a callable
-   * `then` is a thenable, which an async function returning the transport,
-   * `await` and `Promise.resolve` call as one
-   * (https://tc39.es/ecma262/#sec-promise-resolve-functions); a framework
-   * could then not build the transport in async code.
+   * a page may have replaced. Not named `then`: the transport is not a
+   * thenable (see the module notes), and TypeScript's `private` does not
+   * hide a method at run time.
    */
   private promiseThen<T>(
     p: Promise<T>,

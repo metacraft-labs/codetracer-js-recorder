@@ -107,8 +107,12 @@ This is a monorepo managed with npm workspaces:
   shim uses it when installed with `boundary-shim --ingest <url>` and imports
   it by its subpath (`@codetracer/runtime-browser/dist/batch-transport.js`)
   so the shim bundle carries no `__ct` runtime; cooperating frameworks can
-  use it the same way. Every platform function it calls is a captured
-  original, or its timers and requests would be recorded as the page's.
+  use it the same way, in async code too: it is deliberately not a thenable
+  (no member of it, private or not, is named `then`), so an async function
+  can return it and a caller can `await` it (pinned by
+  `tests/browser/batch-transport.test.ts`). Every platform function it
+  calls is a captured original, or its timers and requests would be
+  recorded as the page's.
   Without `--ingest` the shim keeps its log in the page (`log()`), which is
   what the replay and shim tests read. Pinned by
   `tests/boundary/transport.test.ts` against a local stub ingest
