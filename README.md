@@ -97,8 +97,11 @@ fallback for a CLI flag (the flag wins when both are given):
 
 CLI flags always take precedence over environment variables.  When
 `CODETRACER_JS_RECORDER_DISABLED` is truthy at the CLI layer, the
-recorder exits cleanly without spawning the target Node process and
-without writing any trace artefacts.
+recorder writes no trace artefacts but still runs the target,
+uninstrumented, with plain `node`, and exits with the target's exit
+status, as it does when recording: 128+N when signal N kills the
+target.  A CI pipeline that opts out of recording therefore still sees
+the target fail.
 
 ## Repository layout
 

@@ -19,9 +19,12 @@
  *
  * Environment variables (each a fallback for the flag it names; the flag wins):
  *   CODETRACER_JS_RECORDER_OUT_DIR    Fallback for --out-dir.
- *   CODETRACER_JS_RECORDER_DISABLED   When set to "1" / "true", skip recording
- *                                     entirely and exit 0 without running the
- *                                     target program.
+ *   CODETRACER_JS_RECORDER_DISABLED   When set to "1" / "true", write no trace
+ *                                     but still run the target program,
+ *                                     uninstrumented, with plain `node`, and
+ *                                     exit with its exit status as when
+ *                                     recording (128+N when signal N kills
+ *                                     it).
  */
 
 import * as fs from "node:fs";
