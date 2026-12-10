@@ -169,6 +169,7 @@ dependencies = [
  "codetracer_ctfs",
  "codetracer_trace_reader",
  "codetracer_trace_types",
+ "codetracer_trace_writer",
  "codetracer_trace_writer_nim",
  "napi",
  "napi-build",

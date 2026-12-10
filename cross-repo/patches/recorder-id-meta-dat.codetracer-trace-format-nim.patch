@@ -1,0 +1,324 @@
+From 69bc901b12ecdd4ef1da95bd2dae9b850b3a986f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 15:39:37 +0000
+Subject: [PATCH] fix(ffi): record the recorder id ct_write_meta_dat is given
+
+ct_write_meta_dat took a recorder id and dropped it. Since the
+multi-stream writer, which writes meta.dat itself, became the only
+writer, the call checked the handle and returned 0 without reading the
+id, and the writer kept no recorder id to write. So every container's
+meta.dat named no recorder, whatever the recorder passed.
+
+meta.dat's recorder_id names the recorder that produced the trace, and
+the Rust wrapper documents write_meta_dat as writing it. The writer now
+keeps a recorder id, set by setRecorderId (refused once meta.dat is
+written, like every other meta.dat field), and commitMeta writes it.
+ct_write_meta_dat sets it, and refuses a recorder_id that is not UTF-8
+by name, as trace_writer_set_workdir refuses a workdir.
+
+meta.dat is written at the trace's first record and never rewritten,
+so a recorder names itself after begin_events and before its first
+record. A call after the first record still returns 0 and changes
+nothing, as before: recorders that call ct_write_meta_dat at close
+propagate its error before closing, so refusing that call would stop
+them writing their traces. They record their id once they move the
+call before their first record. The header and the doc comment say so.
+
+Pinned by tests/test_ffi_recorder_id.nim, added to `nimble test`: the
+id named before the first record is the recorder_id meta.dat carries,
+in a trace with records and in one without; its control, a writer that
+never calls it, names no recorder; a call after the first record leaves
+meta.dat as it was; a recorder_id that is not UTF-8 is refused by name;
+and a call before begin_events is refused. With ct_write_meta_dat as it
+was, the test fails at its first assertion: "a trace with records names
+the recorder '', not codetracer-probe-recorder".
+---
+ codetracer_trace_format.nimble                |   6 +
+ include/codetracer_trace_writer.h             |  11 ++
+ .../multi_stream_writer.nim                   |  15 ++
+ src/codetracer_trace_writer_ffi.nim           |  36 ++++-
+ tests/test_ffi_recorder_id.nim                | 138 ++++++++++++++++++
+ 5 files changed, 198 insertions(+), 8 deletions(-)
+ create mode 100644 tests/test_ffi_recorder_id.nim
+
+diff --git a/codetracer_trace_format.nimble b/codetracer_trace_format.nimble
+index 7b392dd..e6ce2aa 100644
+--- a/codetracer_trace_format.nimble
++++ b/codetracer_trace_format.nimble
+@@ -521,6 +521,12 @@ task test, "Run all tests":
+   # tell a working setter from a no-op. Same FFI-`include` compile requirements
+   # as the tests above.
+   exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_ffi_recording_id.nim"
++  # The C ABI's recorder id: what `ct_write_meta_dat` is given before the
++  # first record is what meta.dat's `recorder_id` says. Carries its own
++  # control — a writer that does not call it names no recorder — without
++  # which the positive assertion cannot tell a working call from a no-op.
++  # Same FFI-`include` compile requirements as the tests above.
++  exec "nim c -r -d:release --mm:arc --nimMainPrefix:codetracerTraceWriter -p:src tests/test_ffi_recorder_id.nim"
+   # The C ABI builds for a target with no filesystem, and `ctHasFilesystem`
+   # removes EXACTLY the two entry points that name a file. Re-runs the compiler
+   # over src/ with `--os:any --cpu:wasm32 --compileOnly` and reads the emitted
+diff --git a/include/codetracer_trace_writer.h b/include/codetracer_trace_writer.h
+index 9a1823a..ae17ce7 100644
+--- a/include/codetracer_trace_writer.h
++++ b/include/codetracer_trace_writer.h
+@@ -1012,6 +1012,17 @@ void trace_writer_register_return_exception(trace_writer_t handle,
+  * meta.dat — write via trace writer handle
+  * -------------------------------------------------------------------------- */
+ 
++/* Name the recorder that produced the trace: the recorder_id_len UTF-8 bytes
++ * at recorder_id become meta.dat's recorder_id (NULL/0 for empty). A
++ * recorder_id that is not UTF-8 is refused.
++ *
++ * meta.dat is written at the trace's first record (at close for a trace with
++ * none) and never rewritten, so call this after trace_writer_begin_events /
++ * begin_in_memory and before the first record. A call after the first record
++ * cannot reach meta.dat: it returns 0 and changes nothing.
++ *
++ * Returns 0 on success, non-zero on refusal (see trace_writer_last_error).
++ */
+ int ct_write_meta_dat(trace_writer_t handle,
+                       const uint8_t* recorder_id, size_t recorder_id_len);
+ 
+diff --git a/src/codetracer_trace_writer/multi_stream_writer.nim b/src/codetracer_trace_writer/multi_stream_writer.nim
+index 5530dcc..af1ef3f 100644
+--- a/src/codetracer_trace_writer/multi_stream_writer.nim
++++ b/src/codetracer_trace_writer/multi_stream_writer.nim
+@@ -347,6 +347,12 @@ type
+     replayLaunchFields*: Option[ReplayLaunchFields]
+     layoutSnapshotFields*: Option[LayoutSnapshotFields]
+ 
++    recorderId: string
++      ## ``meta.dat``'s ``recorder_id``: the name of the recorder that
++      ## produced the trace (``internal-files.md`` §"Metadata (meta.dat)").
++      ## Empty unless the recorder sets it with ``setRecorderId``, before the
++      ## first record, as every other ``meta.dat`` field is set.
++
+     # P6.3 / P6.4 — column-aware step mode.  When set:
+     #  * `writeColumnStep` is permitted (emits tag 0x07, sekDeltaColumn);
+     #  * `meta.dat` flags include `FlagHasColumnAwareSteps` (bit 4) so
+@@ -639,6 +645,7 @@ proc commitMeta(w: var MultiStreamTraceWriter): Result[void, string] =
+   var metaFile = metaFileRes.get()
+   let metaRes = w.container.writeMetaDat(
+     metaFile, w.metadata,
++    recorderId = w.recorderId,
+     mcrFields = w.mcrFields,
+     replayLaunchFields = w.replayLaunchFields,
+     layoutSnapshotFields = w.layoutSnapshotFields,
+@@ -676,6 +683,14 @@ proc setArgs*(w: var MultiStreamTraceWriter,
+   w.metadata.args = @args
+   ok()
+ 
++proc setRecorderId*(w: var MultiStreamTraceWriter,
++    recorderId: string): Result[void, string] =
++  ## Set ``meta.dat``'s ``recorder_id``, the name of the recorder that
++  ## produced the trace. Refused once ``meta.dat`` is written.
++  ? w.refuseAfterCommit("setRecorderId")
++  w.recorderId = recorderId
++  ok()
++
+ proc declareSourceReload*(w: var MultiStreamTraceWriter): Result[void, string] =
+   ## Declare that this trace MAY carry ``SourceReload`` records
+   ## (``flags_ext`` bit 0, ``internal-files.md`` §"Extended flags"). A
+diff --git a/src/codetracer_trace_writer_ffi.nim b/src/codetracer_trace_writer_ffi.nim
+index 0cdf153..14845dd 100644
+--- a/src/codetracer_trace_writer_ffi.nim
++++ b/src/codetracer_trace_writer_ffi.nim
+@@ -4133,20 +4133,40 @@ proc ct_write_meta_dat(
+     recorder_id: ptr uint8,
+     recorder_id_len: csize_t
+ ): cint {.exportc, cdecl, dynlib, ffiGuard.} =
+-  ## Write meta.dat to the trace's CTFS container using the metadata
+-  ## and paths already registered via trace_writer_set_workdir,
+-  ## trace_writer_start, and trace_writer_register_path.
+-  ## recorder_id is optional (pass NULL/0 for empty).
+-  ## Returns 0 on success.
++  ## Name the recorder that produced the trace: the `recorder_id_len` UTF-8
++  ## bytes at `recorder_id` become meta.dat's `recorder_id` (pass NULL/0 for
++  ## empty). A recorder_id that is not UTF-8 is refused.
++  ##
++  ## The multi-stream writer writes meta.dat, with the metadata set by
++  ## trace_writer_set_workdir, trace_writer_set_args and this call, at the
++  ## trace's first record (at close for a trace with none) and never rewrites
++  ## it, so call this after begin_events and before the first record. A call
++  ## after the first record cannot reach meta.dat: it returns 0 and changes
++  ## nothing, as it did before this call recorded the id, so a recorder that
++  ## still names itself at close keeps writing its trace.
++  ## Returns 0 on success; on refusal returns 1 and names the reason in
++  ## ``trace_writer_last_error``.
+   if handle.isNil:
+     setError("NULL handle")
+     return 1.cint
+-
+-  # The multi-stream writer writes meta.dat at the first record (or close).
+   if not handle.msWriterReady:
+     setError("writer not ready (call begin_events first)")
+     return 1.cint
+-  return 0.cint
++  if handle.msWriter.isMetaCommitted:
++    return 0.cint
++  var recId = ""
++  if not recorder_id.isNil and recorder_id_len > 0.csize_t:
++    recId = newString(int(recorder_id_len))
++    copyMem(addr recId[0], recorder_id, int(recorder_id_len))
++  let refusal = metaTextRefusal(recId, "recorder_id")
++  if refusal.len > 0:
++    setError("ct_write_meta_dat: " & refusal)
++    return 1.cint
++  let r = handle.msWriter.setRecorderId(recId)
++  if r.isErr:
++    setError("ct_write_meta_dat: " & r.error)
++    return 1.cint
++  0.cint
+ 
+ # ---------------------------------------------------------------------------
+ # meta.dat — standalone buffer write
+diff --git a/tests/test_ffi_recorder_id.nim b/tests/test_ffi_recorder_id.nim
+new file mode 100644
+index 0000000..322298d
+--- /dev/null
++++ b/tests/test_ffi_recorder_id.nim
+@@ -0,0 +1,138 @@
++## The C ABI's recorder id: the recorder a caller names with
++## `ct_write_meta_dat` is the recorder the container's `meta.dat` names.
++##
++## `ct_write_meta_dat` took a recorder id and dropped it. Once the
++## multi-stream writer, which writes `meta.dat` itself, was the only writer,
++## the call checked the handle and returned 0, so every container's
++## `recorder_id` was empty whatever the recorder passed, and the recorder was
++## told it had succeeded.
++##
++## What is asserted here, and why each one can fail:
++##
++##   1. The id a caller names after `begin` and before the first record is the
++##      `recorder_id` `meta.dat` carries, read back through this repository's
++##      own reader: in a trace with records, whose `meta.dat` the writer
++##      commits at the first record, and in one without, whose `meta.dat` it
++##      writes at close.
++##   2. **Its CONTROL:** a writer that does not call it carries an empty
++##      `recorder_id`, so assertion 1 measured the call and not a default.
++##   3. A call after the first record does not reach `meta.dat`, which is
++##      written then and never rewritten: the container names the recorder
++##      named before the first record, not the one the late call carried.
++##   4. A `recorder_id` that is not UTF-8 is refused by name, and the container
++##      carries none of it.
++##   5. A call before `begin` is refused, as it always was.
++
++# Include the FFI module so the C entry points can be driven directly.
++# Mirrors tests/test_ffi_recording_id.nim.
++include codetracer_trace_writer_ffi
++
++# Drop the `raises: []` push from the FFI module so the test body can use
++# higher-level helpers.
++{.pop.}
++
++import std/strutils
++
++const
++  Program = "recorder_id_probe"
++  AppPath = "/srv/probe.js"
++  Recorder = "codetracer-probe-recorder"
++
++proc drive(h: TraceWriterHandle) =
++  ## The trace's records: the entry step and three more.
++  trace_writer_start(h, cstring(AppPath), 1'i64)
++  for ln in 1'i64 .. 3'i64:
++    trace_writer_register_step(h, cstring(AppPath), ln)
++
++proc nameRecorder(h: TraceWriterHandle, id: string): cint =
++  ## `ct_write_meta_dat` as a C caller makes it: a pointer and a length.
++  let p = if id.len == 0: nil else: cast[ptr uint8](unsafeAddr id[0])
++  ct_write_meta_dat(h, p, csize_t(id.len))
++
++proc containerOf(h: TraceWriterHandle): string =
++  let n = int(trace_writer_container_len(h))
++  if n == 0:
++    return ""
++  result = newString(n)
++  copyMem(addr result[0], trace_writer_container_ptr(h), n)
++
++proc recorderIdOf(container: string, note: string): string =
++  ## The recorder id `meta.dat` carries, read back through this repository's
++  ## own reader, from the container's bytes.
++  var data = newSeq[byte](container.len)
++  if container.len > 0:
++    copyMem(addr data[0], unsafeAddr container[0], container.len)
++  let r = openNewTraceFromBytes(data)
++  doAssert r.isOk, "openNewTraceFromBytes(" & note & ") failed: " & r.error
++  r.get().meta.recorderId
++
++proc build(note: string, body: proc(h: TraceWriterHandle)): string =
++  ## One in-memory container: `body` runs between `begin` and `close`.
++  let h = trace_writer_new(cstring(Program), ffiBinary)
++  doAssert h != nil, "trace_writer_new failed: " & $trace_writer_last_error()
++  doAssert trace_writer_begin_in_memory(h) == 0,
++    "begin_in_memory failed: " & $trace_writer_last_error()
++  body(h)
++  doAssert trace_writer_close(h) == 0,
++    "the " & note & " writer failed to close: " & $trace_writer_last_error()
++  result = containerOf(h)
++  doAssert result.len > 0, "the " & note & " arm produced no container"
++  trace_writer_free(h)
++
++proc named(h: TraceWriterHandle) =
++  doAssert nameRecorder(h, Recorder) == 0,
++    "ct_write_meta_dat(" & Recorder & ") was refused: " & $trace_writer_last_error()
++
++# 1. The recorder named before the first record is the recorder meta.dat names,
++#    with records and without.
++let withRecords = recorderIdOf(build("with-records", proc(h: TraceWriterHandle) =
++  named(h)
++  drive(h)), "with-records")
++doAssert withRecords == Recorder,
++  "a trace with records names the recorder '" & withRecords & "', not " & Recorder
++let withoutRecords = recorderIdOf(build("without-records", named), "without-records")
++doAssert withoutRecords == Recorder,
++  "a trace without records names the recorder '" & withoutRecords & "', not " &
++  Recorder
++
++# 2. THE CONTROL: without the call, meta.dat names no recorder.
++let unnamed = recorderIdOf(build("unnamed", drive), "unnamed")
++doAssert unnamed == "",
++  "a writer that never called ct_write_meta_dat names the recorder '" & unnamed &
++  "', so assertion 1 cannot tell a working call from a default"
++
++# 3. A call after the first record does not reach meta.dat: the container keeps
++#    the recorder named before it.
++let late = recorderIdOf(build("late", proc(h: TraceWriterHandle) =
++  named(h)
++  drive(h)
++  discard nameRecorder(h, "codetracer-late-recorder")), "late")
++doAssert late == Recorder,
++  "after a call past the first record the container names the recorder '" &
++  late & "', not " & Recorder
++
++# 4. A recorder id that is not UTF-8 is refused by name.
++var notUtf8Refusal = ""
++let notUtf8 = recorderIdOf(build("not-UTF-8", proc(h: TraceWriterHandle) =
++  doAssert nameRecorder(h, "codetracer-\xff-recorder") == 1,
++    "ct_write_meta_dat ACCEPTED a recorder id that is not UTF-8"
++  notUtf8Refusal = $trace_writer_last_error()
++  drive(h)), "not-UTF-8")
++doAssert "recorder_id is not UTF-8" in notUtf8Refusal,
++  "the not-UTF-8 refusal said '" & notUtf8Refusal &
++  "', which does not name the reason"
++doAssert notUtf8 == "",
++  "after the not-UTF-8 refusal the container names the recorder '" & notUtf8 & "'"
++
++# 5. Before `begin` the writer is not ready, and the call says so.
++block:
++  let h = trace_writer_new(cstring(Program), ffiBinary)
++  doAssert h != nil, "trace_writer_new failed: " & $trace_writer_last_error()
++  doAssert nameRecorder(h, Recorder) == 1,
++    "ct_write_meta_dat ACCEPTED a recorder id before begin"
++  doAssert "not ready" in $trace_writer_last_error(),
++    "the before-begin refusal said '" & $trace_writer_last_error() &
++    "', which does not name the reason"
++  trace_writer_free(h)
++
++echo "test_ffi_recorder_id: OK"
+
+base-commit: 530c37c591786ab395c823537599312fb37cd6dc
+-- 
+2.43.0
+

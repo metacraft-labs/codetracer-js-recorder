@@ -3,6 +3,8 @@
 //! the sources copied beside the container, and the formatted source views.
 
 use super::*;
+use codetracer_trace_writer::meta_dat::decode_meta_dat;
+use codetracer_trace_writer_nim::MetaDatReader;
 
 /// One file and one step at byte offset 4 of its first line.
 fn one_step() -> Value {
@@ -36,6 +38,32 @@ fn the_container_names_the_program_and_working_directory_and_advertises_columns(
         trace.positions().last(),
         Some(&position("/src/main.js", 1, 5))
     );
+}
+
+/// The container names the recorder that wrote it: `meta.dat`'s
+/// `recorder_id`, the field that names a recording's producer, is
+/// `codetracer-js-recorder`.  So it is in a recording with events, whose
+/// `meta.dat` the writer commits at the first record and never rewrites, and
+/// in one without, whose `meta.dat` it writes at close.
+///
+/// `meta.dat` is read through the canonical CTFS reader (`read_ctfs_member`)
+/// and decoded by the trace format's Rust decoder, then by the Nim reader
+/// `ct print` uses.  In that order: for an empty field the Nim reader returns
+/// a null pointer, on which `MetaDatReader::recorder_id` aborts.
+#[test]
+fn the_container_names_the_recorder_that_wrote_it() {
+    let with_events = Recording::start("recorder-id", one_step());
+    with_events.append(Batch::new().step(0, &[]));
+    let without_events = Recording::start("recorder-id-empty", one_step());
+
+    for trace in [with_events.finish(), without_events.finish()] {
+        let container = trace.container.to_string_lossy().into_owned();
+        let meta = read_ctfs_member(container, "meta.dat".to_string()).expect("meta.dat reads");
+        let decoded = decode_meta_dat(&meta).expect("meta.dat decodes");
+        assert_eq!(decoded.recorder_id, "codetracer-js-recorder");
+        let nim = MetaDatReader::parse(&meta).expect("the Nim reader decodes meta.dat");
+        assert_eq!(nim.recorder_id(), "codetracer-js-recorder");
+    }
 }
 
 /// A recording made without column awareness (`columnAware: false`) records

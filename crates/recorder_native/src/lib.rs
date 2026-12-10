@@ -1973,6 +1973,13 @@ fn write_binary_trace(
     // metadata + paths streams into the container on close.
     writer.begin_writing_trace_events(&trace_dir.join("trace.ct"))?;
 
+    // Name this recorder in `meta.dat`'s `recorder_id`.  The writer writes
+    // `meta.dat` at the trace's first record (at close for a trace with
+    // none) and never rewrites it, so the id is given here, before any
+    // record, as the column capabilities below are: given after the first
+    // record, it could no longer reach the file.
+    writer.write_meta_dat("codetracer-js-recorder")?;
+
     // P2.6: opt the canonical CTFS writer into column-aware step
     // encoding *before* the first `register_step` / `start` call.
     // `enable_column_aware_steps` is sticky for the lifetime of the
@@ -2446,9 +2453,6 @@ fn write_binary_trace(
 
     // Finish writing streams and close the writer to produce the final output.
     writer.finish_writing_trace_events()?;
-
-    // Write binary meta.dat
-    writer.write_meta_dat("codetracer-js-recorder")?;
 
     writer.close()?;
 
