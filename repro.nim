@@ -31,8 +31,19 @@
 ## repository that owns them and the engine supplies the declared C
 ## compiler and ``zstd-dev`` to the compile on every host. CI's ``just test
 ## (cross-check)`` step runs after ``repro test`` and reads that binary.
+##
+## **Same outputs and tests as the Justfile.** ``repro build`` must leave
+## what ``just build`` leaves and ``repro test`` must run what ``just test``
+## runs. So besides the cargo edges, ``default`` holds the npm install, the
+## napi-rs binding (``crates/recorder_native/index.node``), one TypeScript
+## compile per npm workspace (and each workspace's browser bundle) and the
+## CLI's bin link, and ``test`` holds the whole Vitest suite and the
+## convention guards. Each is a direct edge with its own inputs and outputs,
+## never ``npm run``, ``npx`` or a ``just`` recipe.
+## ``tests/verify-repro-graph-equivalence.mjs`` reads the Justfile and
+## ``repro graph`` and fails when an edge is missing or differs.
 
-import std/os
+import std/[os, tables]
 import repro_project_dsl
 import repro_dsl_stdlib/foreign_env
 
@@ -52,6 +63,45 @@ const traceFormatNimRoot = "../codetracer-trace-format-nim"
 # ``repro.lock`` through the ``pinned:`` block below, so the compile reads
 # fixed revisions of them.
 const ctPrintNimDependencyRoots = ["../nim-stew", "../nim-results"]
+
+type JsWorkspace = object
+  ## One npm workspace (``packages/<name>``) and what its ``build`` script
+  ## does: ``tsc``, then ``node scripts/bundle.mjs`` when ``bundles`` names
+  ## the files that script writes (its ``outfile`` values, relative to the
+  ## workspace).
+  name: string
+  deps: seq[string]  ## the workspaces its package.json depends on
+  bundles: seq[string]
+
+# The workspaces of the root package.json, in its order: ``npm run build
+# --workspaces`` builds them one after another in this order, each after
+# the workspaces it depends on. A workspace is listed after its
+# dependencies, so the edges below can be built in one pass.
+# ``tests/verify-repro-graph-equivalence.mjs`` checks this table against
+# the package.json files and the bundle scripts.
+const jsWorkspaces = [
+  JsWorkspace(name: "instrumenter"),
+  JsWorkspace(name: "instrumenter-core", deps: @["instrumenter"]),
+  JsWorkspace(name: "runtime"),
+  JsWorkspace(name: "boundary-format"),
+  JsWorkspace(name: "runtime-browser", deps: @["boundary-format"]),
+  JsWorkspace(name: "boundary-shim",
+    deps: @["boundary-format", "instrumenter", "runtime-browser"],
+    bundles: @["dist/boundary-shim.iife.js",
+               "dist/boundary-shim-replay.iife.js"]),
+  JsWorkspace(name: "cli", deps: @["boundary-shim", "instrumenter", "runtime"]),
+  JsWorkspace(name: "boundary-replay",
+    deps: @["boundary-format", "boundary-shim", "cli", "instrumenter"],
+    bundles: @["dist/replay-runtime.iife.js"]),
+  JsWorkspace(name: "boundary-conformance",
+    deps: @["boundary-format", "boundary-shim", "boundary-replay"],
+    bundles: @["dist/probe.iife.js"]),
+  JsWorkspace(name: "express"),
+  JsWorkspace(name: "vite-plugin", deps: @["boundary-shim", "instrumenter-core"]),
+  JsWorkspace(name: "webpack-plugin", deps: @["instrumenter-core"]),
+  JsWorkspace(name: "esbuild-plugin", deps: @["instrumenter-core"]),
+  JsWorkspace(name: "rollup-plugin", deps: @["instrumenter-core"]),
+]
 
 package codetracer_js_recorder:
   defaultToolProvisioning (when defined(windows): tarball else: path)
@@ -205,7 +255,6 @@ package codetracer_js_recorder:
         "crates/recorder_native/src"
       ],
       extraOutputs = @[addonBinary])
-    discard collect("default", @[addonBuild])
 
     # ---- Rust-side cargo tests ---------------------------------------
 
@@ -278,4 +327,139 @@ package codetracer_js_recorder:
     let ctPrintBuild = buildCtPrint(traceFormatNimRoot,
       nimDependencyDirs = ctPrintNimDependencyDirs)
 
-    discard collect("test", @[cargoTestsRun.action, ctPrintBuild])
+    # ---- npm dependencies ----------------------------------------------
+    #
+    # ``npm ci`` installs exactly what the committed package-lock.json
+    # pins and refuses a lock that disagrees with a package.json, so a
+    # build never rewrites the lock (``npm install`` may). It runs the
+    # packages' lifecycle scripts: ``@swc/core`` and ``esbuild`` check or
+    # fetch their native binaries in them. It owns ``node_modules``: it
+    # deletes the directory first and every later edge reads it. The
+    # stdlib's ``npm`` package has no typed CLI, so this is a shell edge,
+    # like the stdlib's own ``node_package`` install step.
+    # https://docs.npmjs.com/cli/commands/npm-ci
+    var npmManifests = @["package.json", "package-lock.json"]
+    for ws in jsWorkspaces:
+      npmManifests.add("packages/" & ws.name & "/package.json")
+    let npmCi = shell(
+      command = "npm ci",
+      actionId = "codetracer-js-recorder.npm-ci",
+      extraInputs = npmManifests,
+      extraOutputs = @["node_modules"])
+
+    # ---- napi-rs binding ------------------------------------------------
+    #
+    # What ``scripts/build-native.sh`` runs through ``npx``, run directly:
+    # the installed napi-rs CLI through the declared ``node``. It builds the
+    # crate with cargo and copies the cdylib to ``index.node``, the file
+    # the runtime ``require``s. The ``default`` cargo edge above builds the
+    # bare cdylib; this edge is the binding ``just build`` ships. cargo
+    # runs the crate's build scripts, so the edge carries cargo's tools and
+    # the build-script tools the cargo edges carry.
+    # https://napi.rs/docs/cli/build
+    const cCompiler = when defined(macosx): "clang" else: "gcc"
+    let napiBuild = node(
+      args = @["node_modules/@napi-rs/cli/dist/cli.js", "build", "--release",
+               "--manifest-path", cargoManifest,
+               "--output-dir", "crates/recorder_native/"],
+      actionId = "codetracer-js-recorder.napi-build",
+      after = @[npmCi],
+      extraInputs = @["package.json", cargoManifest, cargoLockfile,
+                      "crates/recorder_native/build.rs",
+                      "crates/recorder_native/src"],
+      extraOutputs = @["crates/recorder_native/index.node"])
+    appendRegisteredActionToolIdentityRefs(napiBuild.id,
+      ["cargo", "rustc", cCompiler])
+    appendRegisteredActionToolIdentityRefs(napiBuild.id, nimFfiTools)
+
+    # ---- TypeScript workspaces --------------------------------------------
+    #
+    # ``npm run build --workspaces`` as one edge per step of each
+    # workspace's ``build`` script: the installed TypeScript compiler on
+    # the workspace's tsconfig, which writes its ``dist``, then the bundle
+    # script where there is one. Each step runs after the whole build of
+    # every workspace it depends on, the order npm builds them in.
+    # https://www.typescriptlang.org/docs/handbook/compiler-options.html
+    var workspaceBuilds = initTable[string, seq[BuildActionDef]]()
+    var shippingProducers = @[npmCi, napiBuild]
+    for ws in jsWorkspaces:
+      let dir = "packages/" & ws.name
+      var after = @[npmCi]
+      for dep in ws.deps:
+        after.add(workspaceBuilds[dep])
+      let compile = node(
+        args = @["node_modules/typescript/bin/tsc", "-p", dir],
+        actionId = "codetracer-js-recorder.tsc." & ws.name,
+        after = after,
+        extraInputs = @[dir & "/src", dir & "/tsconfig.json",
+                        dir & "/package.json"],
+        extraOutputs = @[dir & "/dist"])
+      var edges = @[compile]
+      if ws.bundles.len > 0:
+        var outfiles: seq[string] = @[]
+        for outfile in ws.bundles:
+          outfiles.add(dir & "/" & outfile)
+        edges.add(node(
+          args = @[dir & "/scripts/bundle.mjs"],
+          actionId = "codetracer-js-recorder.bundle." & ws.name,
+          after = after & @[compile],
+          extraInputs = @[dir & "/scripts/bundle.mjs", dir & "/src"],
+          extraOutputs = outfiles))
+      # An edge that names no tool gets the caller's whole PATH; naming
+      # ``node`` gives it the declared Node and nothing else, as on the
+      # edges that name their tools.
+      for edge in edges:
+        appendRegisteredActionToolIdentityRefs(edge.id, ["node"])
+      workspaceBuilds[ws.name] = edges
+      shippingProducers.add(edges)
+
+    # ---- The CLI on node_modules/.bin -------------------------------------
+    #
+    # ``npm ci`` runs before the CLI is compiled, finds no
+    # ``packages/cli/dist/index.js`` and links no bin for it, so ``just
+    # build`` links it again once it is built and then checks the link
+    # (``tests/verify-cli-bin-linked.sh`` says why it matters).
+    let cliBinLink = shell(
+      command = "npm rebuild --ignore-scripts @codetracer/cli",
+      actionId = "codetracer-js-recorder.cli-bin-link",
+      after = @[npmCi] & workspaceBuilds["cli"],
+      extraInputs = @["packages/cli/package.json"],
+      extraOutputs = @["node_modules/.bin/codetracer-js-recorder"])
+    let cliBinCheck = shell(
+      command = "bash tests/verify-cli-bin-linked.sh",
+      actionId = "codetracer-js-recorder.verify-cli-bin-linked",
+      after = shippingProducers & @[cliBinLink],
+      extraInputs = @["tests/verify-cli-bin-linked.sh"])
+
+    discard collect("default",
+      @[addonBuild] & shippingProducers & @[cliBinLink, cliBinCheck])
+
+    # ---- Vitest and the convention guards ---------------------------------
+    #
+    # ``npm test``: the whole Vitest suite, run directly with no filter,
+    # worker, retry or timeout change, then the guards its ``test:verify-*``
+    # scripts run (``just test`` runs them again as ``just verify-*``). Each
+    # runs after every shipping output it tests: the tests load
+    # ``index.node`` and the workspaces' ``dist``, and decode recordings
+    # with ct-print.
+    # https://vitest.dev/guide/cli
+    let vitestRun = node(
+      args = @["node_modules/vitest/vitest.mjs", "run"],
+      actionId = "codetracer-js-recorder.vitest",
+      after = shippingProducers & @[cliBinLink, ctPrintBuild],
+      extraInputs = @["vitest.config.ts", "tests", "test-programs"])
+    appendRegisteredActionToolIdentityRefs(vitestRun.id,
+      ["npm", "sh", "bash", "git"])
+
+    var testGates = @[cargoTestsRun.action, ctPrintBuild, vitestRun]
+    for guard in [
+        ("verify-cli-convention", "tests/verify-cli-convention-no-silent-skip.sh", ""),
+        ("verify-request-spans", "tests/verify-request-spans-no-silent-skip.sh", ""),
+        ("verify-jsbound-vectors", "scripts/vendor-jsbound-vectors.sh", " --check")]:
+      testGates.add(shell(
+        command = "bash " & guard[1] & guard[2],
+        actionId = "codetracer-js-recorder." & guard[0],
+        after = shippingProducers,
+        extraInputs = @[guard[1]]))
+
+    discard collect("test", testGates)
