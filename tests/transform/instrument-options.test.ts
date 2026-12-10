@@ -40,7 +40,10 @@ function stepSites(sites: SiteEntry[]): SiteEntry[] {
   return sites.filter((s) => s.kind === "step");
 }
 
-/** 1-based line and 0-based column where `needle` first occurs. */
+/**
+ * 1-based line and 0-based column where `needle` first occurs. The
+ * column counts UTF-8 bytes, the unit the sites report.
+ */
 function positionOf(
   source: string,
   needle: string,
@@ -51,7 +54,7 @@ function positionOf(
   const before = source.slice(0, offset);
   return {
     line: before.split("\n").length,
-    col: offset - (before.lastIndexOf("\n") + 1),
+    col: Buffer.byteLength(before.slice(before.lastIndexOf("\n") + 1)),
   };
 }
 
@@ -128,6 +131,9 @@ describe("site positions after what precedes the first statement", () => {
     // Longer in UTF-8 bytes than in UTF-16 code units: the statements'
     // positions are found from where the first one starts in bytes.
     ["a comment with multi-byte characters", "// © Müller, 日本語, 😀\n"],
+    // SWC leaves a byte order mark out of its spans, while the line
+    // starts count its 3 bytes; the first statement is at byte column 3.
+    ["a byte order mark", "\uFEFF"],
   ];
 
   for (const [what, preamble] of PREAMBLES) {
