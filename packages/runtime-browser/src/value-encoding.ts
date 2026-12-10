@@ -170,3 +170,36 @@ function encodeObject(
     seen.delete(obj);
   }
 }
+
+/**
+ * The `typeKind` {@link encodeValue} gives `value`, without encoding it:
+ * what a recorder that keeps no values (the recent-execution ring's
+ * default) records of one. Never throws.
+ */
+export function typeKindOf(value: unknown): string {
+  try {
+    if (value === undefined || value === null) return "None";
+    switch (typeof value) {
+      case "boolean":
+        return "Bool";
+      case "number":
+        if (!Number.isFinite(value)) return "Raw";
+        return Number.isInteger(value) ? "Int" : "Float";
+      case "string":
+        return "String";
+      case "bigint":
+        return "BigInt";
+      case "function":
+        return "FunctionKind";
+      case "object":
+        if (value instanceof Date || value instanceof RegExp) return "Raw";
+        if (value instanceof Error) return "Error";
+        if (Array.isArray(value)) return "Seq";
+        return "Struct";
+      default:
+        return "Raw";
+    }
+  } catch {
+    return "Raw";
+  }
+}

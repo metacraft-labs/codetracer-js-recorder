@@ -24,10 +24,20 @@
  *   start and the error's report carries no window. Its falsifier, built in:
  *   with the ring's boundary-recorder test removed, the same page ships a
  *   window, so the control discriminates.
- * - The other gates: the ring disabled, consent refused, Do Not Track; and
- *   the bounds in a real page: the age bound drops the steps of a page's
- *   load that ran longer ago than it, and the count bound keeps exactly the
- *   newest events.
+ * - Values derived from what was typed (a strength meter reading the field
+ *   on each keystroke, the password lowercased) are holed too, and a value
+ *   the page read before clearing the field is holed through what the ring
+ *   remembered from input (its falsifier: the listener removed).
+ * - A boundary recorder declared after the ring started (a cooperating
+ *   framework's bundle), or a privacy signal turned on after load, stops the
+ *   ring at the freeze: no window ships (their falsifier: the freeze-time
+ *   check removed).
+ * - Without `values: true` the window carries each value's type only.
+ * - The other gates: the ring disabled, consent refused, Do Not Track and
+ *   Global Privacy Control at install, the reporter stopping; and the bounds
+ *   in a real page: the age bound drops the steps of a page's load that ran
+ *   longer ago than it, and the count bound keeps exactly the newest
+ *   events.
  *
  * Mocks: none of the browser, the instrumenter or the page's code. One
  * stand-in: the test's server receives the uploads at `POST /reports`,
@@ -52,18 +62,27 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { instrument } from "../../packages/instrumenter/src/index.js";
 import type { ManifestSlice } from "../../packages/instrumenter/src/index.js";
 import { injectBoundaryShim } from "../../packages/boundary-shim/src/index.js";
+import { CONTROL_GLOBAL } from "../../packages/boundary-shim/src/browser/config.js";
+import { REPLAY_GLOBAL } from "../../packages/boundary-shim/src/browser/replay-api.js";
+import { PROTOCOL_GLOBAL } from "../../packages/boundary-conformance/src/protocol.js";
 import { HOLE_TOKEN } from "../../packages/boundary-format/src/index.js";
 import type { BrowserErrorReport } from "../../packages/runtime-browser/src/error-report.js";
 import {
+  BOUNDARY_RECORDER_GLOBALS,
   RECENT_EXECUTION_SCHEMA,
   RING_LIMITS,
   type RecentExecutionWindow,
   type WindowEvent,
   createRecentExecutionBuffer,
   encodeRingValue,
+  installRecentExecutionRing,
   ringBounds,
   scrubRecentExecution,
 } from "../../packages/runtime-browser/src/recent-execution.js";
+import {
+  encodeValue,
+  typeKindOf,
+} from "../../packages/runtime-browser/src/value-encoding.js";
 import {
   type Browser,
   type Page,
@@ -174,7 +193,9 @@ describe("recent-execution ring: bounds and freeze", () => {
   it("keeps the window within maxBytes of JSON, dropping the oldest", () => {
     const clock = manualClock();
     const bounds = ringBounds({ maxBytes: 4096 });
-    const buf = createRecentExecutionBuffer(bounds, clock.now);
+    const buf = createRecentExecutionBuffer(bounds, clock.now, {
+      values: true,
+    });
     const big = "x".repeat(200);
     for (let i = 0; i < 200; i++) buf.write(i, `${i}:${big}`);
     expect(buf.bytes).toBeLessThanOrEqual(4096);
@@ -195,6 +216,7 @@ describe("recent-execution ring: bounds and freeze", () => {
     const buf = createRecentExecutionBuffer(
       ringBounds({ maxBytes: 4096 }),
       clock.now,
+      { values: true },
     );
     buf.step(1);
     // Twenty-four strings of 256 code units, three UTF-8 bytes each.
@@ -223,7 +245,9 @@ describe("recent-execution ring: bounds and freeze", () => {
 
   it("records calls, returns, assignments and values, in order", () => {
     const clock = manualClock();
-    const buf = createRecentExecutionBuffer(ringBounds({}), clock.now);
+    const buf = createRecentExecutionBuffer(ringBounds({}), clock.now, {
+      values: true,
+    });
     buf.enter(4, ["a", 1]);
     buf.write(5, { k: true });
     buf.value("v", 2.5);
@@ -246,6 +270,63 @@ describe("recent-execution ring: bounds and freeze", () => {
       fnId: 4,
       returnValue: { value: null, typeKind: "None" },
     });
+    expect(w.values).toBe(true);
+  });
+
+  it("without values, records each value's type only", () => {
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0);
+    buf.enter(4, [PASSWORD, 1, { a: 1 }]);
+    buf.write(5, PASSWORD);
+    buf.value("v", [1]);
+    buf.ret(4, null);
+    const w = buf.take();
+    expect(w.values).toBe(false);
+    expect(JSON.stringify(w)).not.toContain(PASSWORD);
+    expect(w.events).toEqual([
+      {
+        ago_ms: 0,
+        kind: "Call",
+        fnId: 4,
+        args: [
+          { typeKind: "String" },
+          { typeKind: "Int" },
+          { typeKind: "Struct" },
+        ],
+      },
+      {
+        ago_ms: 0,
+        kind: "Assignment",
+        siteId: 5,
+        value: { typeKind: "String" },
+      },
+      { ago_ms: 0, kind: "Value", name: "v", value: { typeKind: "Seq" } },
+      { ago_ms: 0, kind: "Return", fnId: 4, returnValue: { typeKind: "None" } },
+    ]);
+  });
+
+  it("a value's type is the one the full encoding gives it", () => {
+    const samples: unknown[] = [
+      undefined,
+      null,
+      true,
+      0,
+      1.5,
+      Number.NaN,
+      -Infinity,
+      "s",
+      10n,
+      Symbol("x"),
+      () => 1,
+      new Date(0),
+      /r/,
+      new Error("e"),
+      [1],
+      { a: 1 },
+      new Map(),
+    ];
+    for (const v of samples) {
+      expect(typeKindOf(v), String(typeof v)).toBe(encodeValue(v).typeKind);
+    }
   });
 });
 
@@ -290,7 +371,9 @@ describe("recent-execution ring: value encoding limits", () => {
 
 describe("recent-execution ring: the window's scrubbing", () => {
   const window = (): RecentExecutionWindow => {
-    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0);
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+      values: true,
+    });
     buf.step(1);
     buf.write(2, PASSWORD);
     buf.write(3, `Bearer ${TOKEN}`);
@@ -349,6 +432,60 @@ describe("recent-execution ring: the window's scrubbing", () => {
     });
   });
 
+  it("holes values derived from a sensitive value: prefixes, characters, case, separators, numbers", () => {
+    const buf = createRecentExecutionBuffer(ringBounds({}), () => 0, {
+      values: true,
+    });
+    buf.write(1, "Tr"); // a prefix read while typing
+    buf.write(2, "u"); // one character of it
+    buf.write(3, PASSWORD.toLowerCase());
+    buf.write(4, "4111111111111111"); // the card, its spaces stripped
+    buf.write(5, 123); // the PIN, parsed
+    buf.write(6, "visitor"); // not derived: kept
+    buf.write(7, 42); // not derived: kept
+    buf.write(8, ""); // nothing to hole
+    const scrubbed = scrubRecentExecution(buf.take(), [
+      PASSWORD,
+      "4111 1111 1111 1111",
+      "0123",
+    ]);
+    const values = scrubbed.events.map(
+      (e) => (e as { value: { value: unknown } }).value.value,
+    );
+    expect(values).toEqual([
+      HOLE_TOKEN,
+      HOLE_TOKEN,
+      HOLE_TOKEN,
+      HOLE_TOKEN,
+      HOLE_TOKEN,
+      "visitor",
+      42,
+      "",
+    ]);
+  });
+
+  it("keeps the scrubbed window within maxBytes, dropping the oldest", () => {
+    const bounds = ringBounds({ maxBytes: 4096 });
+    const buf = createRecentExecutionBuffer(bounds, () => 0, { values: true });
+    // Numbers that are a sensitive value: each grows into the hole token.
+    for (let i = 0; i < 400; i++) buf.write(i, 98765);
+    const raw = buf.take();
+    const rawBytes = Buffer.byteLength(JSON.stringify(raw.events), "utf8");
+    expect(rawBytes).toBeLessThanOrEqual(4096);
+    const scrubbed = scrubRecentExecution(raw, ["98765"]);
+    const bytes = Buffer.byteLength(JSON.stringify(scrubbed.events), "utf8");
+    expect(bytes).toBeLessThanOrEqual(4096);
+    // Holing grew it, so the oldest left and were counted.
+    expect(scrubbed.events.length).toBeLessThan(raw.events.length);
+    expect(scrubbed.dropped).toBe(
+      raw.dropped + raw.events.length - scrubbed.events.length,
+    );
+    expect(scrubbed.events[scrubbed.events.length - 1]).toMatchObject({
+      siteId: 399,
+      value: { value: HOLE_TOKEN },
+    });
+  });
+
   it("does not change the window it is given", () => {
     const w = window();
     const before = JSON.stringify(w);
@@ -356,6 +493,67 @@ describe("recent-execution ring: the window's scrubbing", () => {
     expect(JSON.stringify(w)).toBe(before);
   });
 });
+
+describe("recent-execution ring: the boundary recorders it refuses to run beside", () => {
+  it("names the globals the shim, its replay and a cooperating framework publish", () => {
+    // One name each, imported from where each recorder defines it, so a
+    // rename there cannot silently reopen the gate.
+    expect([...BOUNDARY_RECORDER_GLOBALS].sort()).toEqual(
+      [CONTROL_GLOBAL, PROTOCOL_GLOBAL, REPLAY_GLOBAL].sort(),
+    );
+  });
+});
+
+describe("recent-execution ring: the install gates", () => {
+  /** A window with only what the gates before the reporter read. */
+  const bareWindow = (extra: Record<string, unknown> = {}) =>
+    ({ navigator: {}, ...extra }) as unknown as Window & typeof globalThis;
+  const reporter = {
+    attachRecentExecution: () => true,
+  } as unknown as Parameters<typeof installRecentExecutionRing>[0]["reporter"];
+
+  it("never replaces a __ct the page already has", () => {
+    const existing = { step() {} };
+    const w = bareWindow({ __ct: existing });
+    const ring = installRecentExecutionRing({
+      enabled: true,
+      reporter,
+      window: w,
+    });
+    expect(ring.status()).toMatchObject({ state: "off", reason: "ct-present" });
+    expect((w as unknown as { __ct: unknown }).__ct).toBe(existing);
+  });
+
+  it("an off ring installs an inert __ct, so instrumented code runs", () => {
+    for (const [options, reason] of [
+      [{}, "disabled"],
+      [{ enabled: true }, "no-reporter"],
+      [{ enabled: true, reporter }, "boundary-recorder"],
+    ] as const) {
+      const w = bareWindow(
+        reason === "boundary-recorder" ? { __ctReplay: {} } : {},
+      );
+      const ring = installRecentExecutionRing({ ...options, window: w });
+      expect(ring.status()).toMatchObject({ state: "off", reason });
+      const ct = (w as unknown as { __ct: CtLike }).__ct;
+      ct.step(1);
+      ct.enter(1, [PASSWORD]);
+      ct.write(2, PASSWORD);
+      expect(ct.ret(1, 5)).toBe(5);
+      expect(ct.bufferedCount).toBe(0);
+      expect(ring.status().recorded).toBe(0);
+    }
+  });
+});
+
+/** The `__ct` methods the gates' tests call. */
+interface CtLike {
+  step(siteId: number): void;
+  enter(fnId: number, args: unknown[]): void;
+  write(siteId: number, value: unknown): void;
+  ret(fnId: number, value: unknown): unknown;
+  readonly bufferedCount: number;
+}
 
 // ── End to end ──────────────────────────────────────────────────────────
 
@@ -453,6 +651,14 @@ interface Upload {
 /** How a case's page is configured (the server's query). */
 interface PageConfig {
   ring?: "on" | "off";
+  /** The ring's `values` (on unless `off`). */
+  values?: "on" | "off";
+  /** Declare a cooperating framework's protocol after the ring started. */
+  late?: "on";
+  /** The page's code reads the field on each keystroke. */
+  meter?: "on";
+  /** The page's code clears the field before it throws. */
+  clear?: "on";
   consent?: "yes" | "no" | "none";
   maxAgeMs?: number;
   maxEvents?: number;
@@ -467,7 +673,10 @@ function pageHtml(config: PageConfig): string {
       : config.consent === "none"
         ? "undefined"
         : "function (r) { window.__shown.push(r); return true; }";
-  const ring: Record<string, unknown> = { enabled: config.ring !== "off" };
+  const ring: Record<string, unknown> = {
+    enabled: config.ring !== "off",
+    values: config.values !== "off",
+  };
   if (config.maxAgeMs !== undefined) ring.maxAgeMs = config.maxAgeMs;
   if (config.maxEvents !== undefined) ring.maxEvents = config.maxEvents;
   // The configuration is the test's own, but it still goes into a script as
@@ -494,6 +703,13 @@ function pageHtml(config: PageConfig): string {
 <body>
 <input id="pw" type="password">
 <button id="boom">boom</button>
+${
+  config.late === "on"
+    ? // A cooperating framework's bundle, loaded after the ring, declares
+      // the protocol as JS-boundary recording's level 1 has it.
+      `<script>globalThis.__ctBoundaryProtocol = { protocol: 1, framework: "late/0.0.0", capabilities: ["input"] };</script>`
+    : ""
+}
 <script src="/app.js"></script>
 </body>
 </html>
@@ -559,6 +775,8 @@ function startServer(bundle: string, app: InstrumentedApp): Promise<Server> {
       consent: (q.get("consent") as PageConfig["consent"]) ?? "yes",
       maxAgeMs: num("maxAgeMs"),
       maxEvents: num("maxEvents"),
+      values: q.get("values") === "off" ? "off" : "on",
+      late: q.get("late") === "on" ? "on" : undefined,
     };
     switch (url.pathname) {
       case "/page":
@@ -648,6 +866,8 @@ async function runCase(
     initScript?: string;
     pauseMs?: number;
     expectUpload?: boolean;
+    /** Run in the page after it loaded, before the password is typed. */
+    beforeType?: string;
   } = {},
 ): Promise<CaseResult> {
   const context = await browser.newContext();
@@ -666,6 +886,9 @@ async function runCase(
   }, TOKEN);
   if (options.pauseMs !== undefined) {
     await new Promise((r) => setTimeout(r, options.pauseMs));
+  }
+  if (options.beforeType !== undefined) {
+    await page.evaluate(options.beforeType);
   }
   await page.type("#pw", PASSWORD);
   await page.click("#boom");
@@ -807,7 +1030,8 @@ describe("recent-execution ring (real Chromium, an instrumented page)", () => {
       expect(r.reporter.accepted).toBe(1);
       const u = r.uploads[0];
       expect(u.contentType).toBe("application/json");
-      // The report's own fields are M75a's, unchanged by the window.
+      // The report's own fields are the error reporter's, unchanged by the
+      // window.
       expect(u.report.kind).toBe("error");
       expect(u.report.message).toBe("Uncaught Error: login failed");
 
@@ -823,6 +1047,7 @@ describe("recent-execution ring (real Chromium, an instrumented page)", () => {
       const lines = stepLines(app, w!);
       const path = [
         app.lineOf("// READ-PASSWORD"),
+        app.lineOf("// LOWER"),
         app.lineOf("// HEADER"),
         app.lineOf("// ATTEMPT"),
         app.lineOf("// CHECK"),
@@ -859,6 +1084,11 @@ describe("recent-execution ring (real Chromium, an instrumented page)", () => {
         value: HOLE_TOKEN,
         typeKind: "String",
       });
+      expect(assignmentOf(app, w!, "lower")?.value).toEqual({
+        value: HOLE_TOKEN,
+        typeKind: "String",
+      });
+      expect(w!.values).toBe(true);
       expect(assignmentOf(app, w!, "candidate")?.value).toEqual({
         value: HOLE_TOKEN,
         typeKind: "String",
@@ -903,8 +1133,9 @@ describe("recent-execution ring (real Chromium, an instrumented page)", () => {
   it("falsifier: with the window's scrubber removed the password is uploaded", async () => {
     await withMutated(
       {
-        find: "return redactCredentials(holeText(text, holes));",
-        replace: "return text;",
+        find: "function scrubText(text: string, holes: Holes): string {",
+        replace:
+          "function scrubText(text: string, holes: Holes): string { return text;",
       },
       async (scrubberOff) => {
         const r = await runCase(browser, scrubberOff, "scrubber-off", {});
@@ -1105,6 +1336,224 @@ describe("recent-execution ring (real Chromium, an instrumented page)", () => {
       expect(w.dropped).toBeGreaterThan(500);
       expect(stepLines(app, w).pop()).toBe(app.lineOf("// THROW"));
       expect(leaksPassword(r.uploads[0].body)).toBe(false);
+    } finally {
+      await r.close();
+    }
+  });
+
+  /** The values the window recorded for `target`'s write site. */
+  function valuesOf(w: RecentExecutionWindow, target: string): unknown[] {
+    return w.events
+      .filter(
+        (e): e is WindowEvent & { kind: "Assignment" } =>
+          e.kind === "Assignment" &&
+          (app.manifest.sites[e.siteId] as { target?: string }).target ===
+            target,
+      )
+      .map((e) => e.value.value);
+  }
+
+  it("values derived from what was typed are holed: a meter reading each keystroke, the password lowercased", async () => {
+    const r = await runCase(browser, shipped, "meter", { meter: "on" });
+    try {
+      expect(r.uploads).toHaveLength(1);
+      const w = r.uploads[0].report.recent_execution!;
+      // Vacuity guard: the meter ran on every keystroke, in the window.
+      const typed = valuesOf(w, "typed");
+      expect(typed).toHaveLength(PASSWORD.length);
+      expect(typed.every((v) => v === HOLE_TOKEN)).toBe(true);
+      expect(valuesOf(w, "lower")).toEqual([HOLE_TOKEN]);
+      const body = r.uploads[0].body;
+      expect(leaksPassword(body)).toBe(false);
+      expect(body).not.toContain(PASSWORD.toLowerCase());
+      for (let k = 2; k < PASSWORD.length; k++) {
+        expect(body, `prefix of ${k}`).not.toContain(
+          JSON.stringify(PASSWORD.slice(0, k)),
+        );
+      }
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("a value read from a field the page has since cleared is holed (what the ring remembered from input)", async () => {
+    const r = await runCase(browser, shipped, "clear", { clear: "on" });
+    try {
+      // Vacuity guard: the field is empty when the error is reported.
+      expect(await r.page.inputValue("#pw")).toBe("");
+      expect(r.uploads).toHaveLength(1);
+      const w = r.uploads[0].report.recent_execution!;
+      expect(stepLines(app, w)).toContain(app.lineOf("// CLEAR"));
+      expect(leaksPassword(r.uploads[0].body)).toBe(false);
+      expect(valuesOf(w, "password")).toEqual([HOLE_TOKEN]);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("falsifier: without the input listener the cleared field's value is uploaded", async () => {
+    await withMutated(
+      { find: "sensitive.seen.add(field);", replace: "return;" },
+      async (s) => {
+        const r = await runCase(browser, s, "clear-unremembered", {
+          clear: "on",
+        });
+        try {
+          expect(r.uploads).toHaveLength(1);
+          expect(leaksPassword(r.uploads[0].body)).toBe(true);
+        } finally {
+          await r.close();
+        }
+      },
+    );
+  });
+
+  /** The ring's freeze-time check removed: the falsifier of the next two cases. */
+  const FREEZE_CHECK_OFF: Mutation = {
+    find: "const later = refusalAtFreeze(w);",
+    replace: "const later = undefined as string | undefined;",
+  };
+
+  it("a boundary recorder declared after the ring started stops it at the freeze: no window ships", async () => {
+    const r = await runCase(browser, shipped, "late", { late: "on" });
+    try {
+      // Vacuity guard: the ring started (the declaration came after it) and
+      // recorded the page's steps.
+      expect(
+        await r.page.evaluate(
+          () =>
+            (globalThis as Record<string, unknown>).__ctBoundaryProtocol !==
+            undefined,
+        ),
+      ).toBe(true);
+      expect(r.ring.recorded).toBeGreaterThan(0);
+      expect(r.ring).toMatchObject({
+        state: "off",
+        reason: "boundary-recorder",
+        frozen: 0,
+      });
+      expect(r.uploads).toHaveLength(1);
+      expect(r.uploads[0].report.recent_execution).toBeUndefined();
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("falsifier: without the freeze-time check the window ships beside the late recorder", async () => {
+    await withMutated(FREEZE_CHECK_OFF, async (s) => {
+      const r = await runCase(browser, s, "late-unchecked", { late: "on" });
+      try {
+        expect(r.uploads).toHaveLength(1);
+        expect(r.uploads[0].report.recent_execution).toBeDefined();
+      } finally {
+        await r.close();
+      }
+    });
+  });
+
+  /** Global Privacy Control as the page's `window.__gpc` says. */
+  const GPC_SWITCH =
+    "window.__gpc = window.__gpc || false;" +
+    "Object.defineProperty(Navigator.prototype, 'globalPrivacyControl', " +
+    "{ get: () => window.__gpc === true, configurable: true });";
+
+  it("Global Privacy Control turned on after load stops the ring at the freeze", async () => {
+    const r = await runCase(
+      browser,
+      shipped,
+      "gpc-later",
+      {},
+      {
+        initScript: GPC_SWITCH,
+        beforeType: "window.__gpc = true",
+        expectUpload: false,
+      },
+    );
+    try {
+      expect(r.ring.recorded).toBeGreaterThan(0);
+      expect(r.ring).toMatchObject({ state: "off", reason: "gpc", frozen: 0 });
+      expect(r.uploads).toHaveLength(0);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("falsifier: without the freeze-time check the ring freezes under a later signal", async () => {
+    await withMutated(FREEZE_CHECK_OFF, async (s) => {
+      const r = await runCase(
+        browser,
+        s,
+        "gpc-later-unchecked",
+        {},
+        {
+          initScript: GPC_SWITCH,
+          beforeType: "window.__gpc = true",
+          expectUpload: false,
+        },
+      );
+      try {
+        expect(r.ring).toMatchObject({ state: "on", frozen: 1 });
+      } finally {
+        await r.close();
+      }
+    });
+  });
+
+  it("control: under Global Privacy Control at load the ring does not start", async () => {
+    const r = await runCase(
+      browser,
+      shipped,
+      "gpc",
+      {},
+      {
+        initScript: GPC_SWITCH.replace("window.__gpc || false", "true"),
+        expectUpload: false,
+      },
+    );
+    try {
+      expect(r.ring).toMatchObject({ state: "off", reason: "gpc" });
+      expect(r.ring.recorded).toBe(0);
+      expect(r.uploads).toHaveLength(0);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("without values the window carries each value's type only", async () => {
+    const r = await runCase(browser, shipped, "shapes", { values: "off" });
+    try {
+      expect(r.uploads).toHaveLength(1);
+      const w = r.uploads[0].report.recent_execution!;
+      expect(w.values).toBe(false);
+      expect(stepLines(app, w).pop()).toBe(app.lineOf("// THROW"));
+      expect(assignmentOf(app, w, "password")?.value).toEqual({
+        typeKind: "String",
+      });
+      expect(leaksPassword(r.uploads[0].body)).toBe(false);
+    } finally {
+      await r.close();
+    }
+  });
+
+  it("a reporter that stops releases the ring: it stops recording", async () => {
+    const r = await runCase(browser, shipped, "reporter-stop", {});
+    try {
+      expect(r.ring.state).toBe("on");
+      const after = await r.page.evaluate(() => {
+        const w = window as unknown as {
+          __reporter: { stop(): void };
+          __ring: {
+            status(): { state: string; reason: string; recorded: number };
+          };
+          __ct: { step(n: number): void };
+        };
+        w.__reporter.stop();
+        const before = w.__ring.status().recorded;
+        w.__ct.step(0);
+        return { ...w.__ring.status(), before };
+      });
+      expect(after).toMatchObject({ state: "off", reason: "reporter-off" });
+      expect(after.recorded).toBe(after.before);
     } finally {
       await r.close();
     }

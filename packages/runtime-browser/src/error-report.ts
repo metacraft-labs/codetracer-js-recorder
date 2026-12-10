@@ -191,10 +191,15 @@ export interface ErrorReporter {
    * Attach the recent-execution ring this reporter's trigger freezes:
    * `take` is called once for each report built (never for a repeated
    * error or one past the cap) and returns the window to scrub and send
-   * with it, or `undefined`. `false`, and nothing attached, when the
-   * reporter is off or a ring is attached already.
+   * with it, or `undefined`. `release`, if given, is called once when the
+   * reporter can no longer freeze the ring (it stopped, turned off, or
+   * reached its cap), so the ring stops recording. `false`, and nothing
+   * attached, when the reporter is off or a ring is attached already.
    */
-  attachRecentExecution(take: () => RecentExecutionWindow | undefined): boolean;
+  attachRecentExecution(
+    take: () => RecentExecutionWindow | undefined,
+    release?: () => void,
+  ): boolean;
 }
 
 /** An identifier, as an error class must be (a page's subclass name included). */
@@ -413,9 +418,22 @@ export function installErrorReporter(
   let takeRecentExecution:
     | (() => RecentExecutionWindow | undefined)
     | undefined;
+  let releaseRecentExecution: (() => void) | undefined;
+  /** Detach the ring, telling it nothing will freeze it any more. */
+  const releaseRing = (): void => {
+    const release = releaseRecentExecution;
+    takeRecentExecution = undefined;
+    releaseRecentExecution = undefined;
+    try {
+      release?.();
+    } catch {
+      // The ring's own failure is the ring's.
+    }
+  };
   const off = (reason: string): void => {
     status.state = "off";
     status.reason ??= reason;
+    releaseRing();
   };
   const reporter: ErrorReporter = {
     consent(callback: ReportConsentCallback): void {
@@ -429,12 +447,15 @@ export function installErrorReporter(
     },
     attachRecentExecution(
       take: () => RecentExecutionWindow | undefined,
+      release?: () => void,
     ): boolean {
       if (status.state !== "on" || takeRecentExecution !== undefined) {
         return false;
       }
       if (typeof take !== "function") return false;
       takeRecentExecution = take;
+      releaseRecentExecution =
+        typeof release === "function" ? release : undefined;
       return true;
     },
   };
@@ -604,6 +625,9 @@ export function installErrorReporter(
         if (recent !== undefined) {
           report.recent_execution = scrubRecentExecution(recent, holes);
         }
+        // The last report this page may capture: nothing will freeze the
+        // ring again.
+        if (status.captured >= maxReports) releaseRing();
       }
       ask(report);
     };

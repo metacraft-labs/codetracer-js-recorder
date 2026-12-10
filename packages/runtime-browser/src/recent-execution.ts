@@ -17,19 +17,27 @@
  * framework or a replay), and drops its window if one appears later: the
  * two never ship together.
  *
- * Off unless the site turns it on, and inert unless every gate is open (in
- * this order): `enabled: true`; neither Do Not Track nor Global Privacy
- * Control (`privacySignal`, the boundary transport's predicate); no boundary
- * recorder; no `__ct` runtime already installed; an error reporter that is
- * on to freeze it. When a gate is shut the page still gets a `__ct` (an
- * inert one, unless the page already has one), so its instrumented code
- * runs unchanged.
+ * Off unless the site turns it on, and records nothing unless every gate is
+ * open (in this order): `enabled: true`; neither Do Not Track nor Global
+ * Privacy Control (`privacySignal`, the boundary transport's predicate); no
+ * boundary recorder; no `__ct` runtime already installed; an error reporter
+ * that is on to freeze it (the reporter releases the ring when it stops,
+ * turns off or reaches its cap, and the ring then stops too). When a gate is
+ * shut the page still gets a `__ct` (an inert one, unless the page already
+ * has one), so its instrumented code runs unchanged. Consent is per report,
+ * as the reporter's: the ring records into the page's memory once its gates
+ * are open, and nothing it holds leaves the page except inside a report the
+ * page's consent callback was shown and said yes to.
  *
  * The bounds ({@link RING_LIMITS}): the newest `maxEvents` events, of at
  * most `maxBytes` UTF-8 bytes as uploaded, none older than `maxAgeMs` at the
- * freeze; each recorded value encoded with tight limits (strings cut at 256
- * code units, two levels deep, 8 entries a level, 8 arguments a call), so
- * one event cannot hold the page's memory.
+ * freeze. By default it records each value's type only; with `values: true`
+ * it records the values, encoded with tight limits (strings cut at 256 code
+ * units, two levels deep, 8 entries a level, 8 arguments a call), so one
+ * event cannot hold the page's memory. Recorded values are the page's own
+ * program values: the scrubber holes what it recognises as derived from
+ * what a visitor typed, not everything that is (a hash of it, a value
+ * combined with other text), which is why they are opt-in.
  *
  * What it records: `Step` (a site id), `Call` (a function id and its
  * arguments), `Return` (its value), `Assignment` (a write site's value) and
@@ -61,7 +69,11 @@ import {
   rememberSensitive,
   sensitiveState,
 } from "./sensitive.js";
-import { type EncodedValue, encodeValue } from "./value-encoding.js";
+import {
+  type EncodedValue,
+  encodeValue,
+  typeKindOf,
+} from "./value-encoding.js";
 
 import { HOLE_TOKEN } from "@codetracer/boundary-format";
 
@@ -126,13 +138,19 @@ export function ringBounds(options: Partial<RingBounds>): RingBounds {
   };
 }
 
+/**
+ * A recorded value: with `values`, the encoded value; without, its
+ * `typeKind` alone.
+ */
+export type RingValue = EncodedValue | { typeKind: string; value?: never };
+
 /** One recorded event (the ids are the instrumented build's manifest's). */
 export type RingEvent =
   | { kind: "Step"; siteId: number }
-  | { kind: "Call"; fnId: number; args: EncodedValue[] }
-  | { kind: "Return"; fnId: number; returnValue: EncodedValue }
-  | { kind: "Assignment"; siteId: number; value: EncodedValue }
-  | { kind: "Value"; name: string; value: EncodedValue };
+  | { kind: "Call"; fnId: number; args: RingValue[] }
+  | { kind: "Return"; fnId: number; returnValue: RingValue }
+  | { kind: "Assignment"; siteId: number; value: RingValue }
+  | { kind: "Value"; name: string; value: RingValue };
 
 /** An event of a window: how long before the freeze it ran, in milliseconds (to 0.1). */
 export type WindowEvent = RingEvent & { ago_ms: number };
@@ -144,6 +162,8 @@ export interface RecentExecutionWindow {
   max_events: number;
   max_age_ms: number;
   max_bytes: number;
+  /** Whether values were recorded (else each value is its `typeKind` only). */
+  values: boolean;
   /**
    * Events recorded since the last freeze (or the start) that a bound
    * pushed out before this one.
@@ -241,6 +261,16 @@ function tenths(ms: number): number {
   return Math.round(ms * 10) / 10;
 }
 
+/** What a buffer records of each value. */
+export interface RingRecording {
+  /**
+   * Record values (encoded with {@link RING_LIMITS}), not only their types.
+   * Off by default: a value the page's code derives from what a visitor
+   * typed is holed only as far as {@link scrubRecentExecution} recognises it.
+   */
+  values?: boolean;
+}
+
 /**
  * A buffer with `bounds`, whose events are timed by `now` (milliseconds,
  * monotonic: the page's original `performance.now`).
@@ -248,7 +278,11 @@ function tenths(ms: number): number {
 export function createRecentExecutionBuffer(
   bounds: RingBounds,
   now: () => number,
+  recording: RingRecording = {},
 ): RecentExecutionBuffer {
+  const values = recording.values === true;
+  const encode = (v: unknown): RingValue =>
+    values ? encodeRingValue(v) : { typeKind: typeKindOf(v) };
   const capacity = bounds.maxEvents;
   // A circular array: `head` is the oldest event, `size` events follow it.
   let slots: (Slot | undefined)[] = new Array<Slot | undefined>(capacity);
@@ -299,21 +333,21 @@ export function createRecentExecutionBuffer(
     },
     enter(fnId: number, argsLike: ArrayLike<unknown>): void {
       const n = Math.min(argsLike.length, RING_LIMITS.maxArgs);
-      const args: EncodedValue[] = [];
-      for (let i = 0; i < n; i++) args.push(encodeRingValue(argsLike[i]));
+      const args: RingValue[] = [];
+      for (let i = 0; i < n; i++) args.push(encode(argsLike[i]));
       push({ kind: "Call", fnId, args });
     },
     ret(fnId: number, value?: unknown): void {
-      push({ kind: "Return", fnId, returnValue: encodeRingValue(value) });
+      push({ kind: "Return", fnId, returnValue: encode(value) });
     },
     write(siteId: number, value?: unknown): void {
-      push({ kind: "Assignment", siteId, value: encodeRingValue(value) });
+      push({ kind: "Assignment", siteId, value: encode(value) });
     },
     value(name: string, value: unknown): void {
       push({
         kind: "Value",
         name: String(name).slice(0, RING_LIMITS.maxString),
-        value: encodeRingValue(value),
+        value: encode(value),
       });
     },
     take(): RecentExecutionWindow {
@@ -329,6 +363,7 @@ export function createRecentExecutionBuffer(
         max_events: bounds.maxEvents,
         max_age_ms: bounds.maxAgeMs,
         max_bytes: bounds.maxBytes,
+        values,
         dropped,
         events,
       };
@@ -351,14 +386,42 @@ export function createRecentExecutionBuffer(
 const SECRET_VALUE: EncodedValue = { value: "<secret>", typeKind: "Raw" };
 
 /**
- * A recorded text scrubbed: every sensitive value of `holes` (and its
- * encoded forms) holed, then its credentials redacted.
+ * Text folded for the derived-value test: lower case, without whitespace
+ * and the separators a page strips from what was typed (a card's spaces
+ * and dashes, a phone number's dots).
  */
-function scrubText(text: string, holes: readonly string[]): string {
-  return redactCredentials(holeText(text, holes));
+function fold(text: string): string {
+  return text.toLowerCase().replace(/[\s._-]+/g, "");
 }
 
-function scrubValue(v: EncodedValue, holes: readonly string[]): EncodedValue {
+/** The sensitive values to hole, and the same values folded. */
+interface Holes {
+  values: readonly string[];
+  folded: readonly string[];
+}
+
+function holesOf(values: readonly string[]): Holes {
+  return { values, folded: values.map(fold).filter((f) => f !== "") };
+}
+
+/**
+ * A recorded text scrubbed. A text derived from a sensitive value, as far
+ * as it can be recognised (all of it, folded, is part of one: a prefix read
+ * while the visitor typed, one character of it, the value lowercased or
+ * stripped of its separators, a PIN parsed and printed), is the hole token
+ * as a whole. Otherwise every sensitive value (and its encoded forms) in it
+ * is holed, then its credentials are redacted.
+ */
+function scrubText(text: string, holes: Holes): string {
+  const folded = fold(text);
+  if (folded !== "" && holes.folded.some((h) => h.includes(folded))) {
+    return HOLE_TOKEN;
+  }
+  return redactCredentials(holeText(text, holes.values));
+}
+
+function scrubValue(v: RingValue, holes: Holes): RingValue {
+  if (!("value" in v)) return v; // a type alone
   const inner = v.value;
   if (typeof inner === "string") {
     return { value: scrubText(inner, holes), typeKind: v.typeKind };
@@ -366,9 +429,9 @@ function scrubValue(v: EncodedValue, holes: readonly string[]): EncodedValue {
   if (typeof inner === "number") {
     // A sensitive value the page turned into a number (a PIN, a card).
     const text = String(inner);
-    return text.length >= MIN_HOLED_LENGTH && holes.includes(text)
-      ? { value: HOLE_TOKEN, typeKind: "Raw" }
-      : v;
+    return scrubText(text, holes) === text
+      ? v
+      : { value: HOLE_TOKEN, typeKind: "Raw" };
   }
   if (Array.isArray(inner)) {
     return {
@@ -394,7 +457,7 @@ function scrubValue(v: EncodedValue, holes: readonly string[]): EncodedValue {
   return v;
 }
 
-function scrubEvent(e: WindowEvent, holes: readonly string[]): WindowEvent {
+function scrubEvent(e: WindowEvent, holes: Holes): WindowEvent {
   switch (e.kind) {
     case "Step":
       return { ...e };
@@ -408,29 +471,51 @@ function scrubEvent(e: WindowEvent, holes: readonly string[]): WindowEvent {
       return {
         ...e,
         name: scrubText(e.name, holes),
-        value: isSecretName(e.name) ? SECRET_VALUE : scrubValue(e.value, holes),
+        value:
+          isSecretName(e.name) && "value" in e.value
+            ? SECRET_VALUE
+            : scrubValue(e.value, holes),
       };
   }
 }
 
 /**
  * `window` as it goes with a report: in every recorded text (a string, an
- * object's key, a value's name) every sensitive value of `holes` (and its
- * encoded forms) replaced by the hole token, as the report's own text is
- * (`holeText`); then the credentials in it redacted (`redactCredentials`:
- * the value after a secret-named key or `Bearer`, a JWT, a vendor key or a
- * long mixed token); the value under a secret-named key or name replaced by
- * `<secret>` whatever it is; and a number whose text is a sensitive value
- * holed. Everything else (ids, timings, other values) as recorded. A new
- * window; `window` is not changed.
+ * object's key, a value's name), a text derived from a sensitive value of
+ * `holes` (all of it, folded, part of one) becomes the hole token, and in
+ * the rest every sensitive value (and its encoded forms) is holed, as the
+ * report's own text is (`holeText`), then the credentials are redacted
+ * (`redactCredentials`: the value after a secret-named key or `Bearer`, a
+ * JWT, a vendor key or a long mixed token); the value under a secret-named
+ * key or name becomes `<secret>` whatever it is; a number whose text is
+ * derived from a sensitive value is holed. Everything else (ids, timings,
+ * other values, the types of a window without values) as recorded. Holing
+ * can make a window longer, so the oldest events are then dropped (and
+ * counted in `dropped`) until it is within `max_bytes` again. A new window;
+ * `window` is not changed.
  */
 export function scrubRecentExecution(
   window: RecentExecutionWindow,
   holes: readonly string[],
 ): RecentExecutionWindow {
+  const h = holesOf(holes);
+  const events = window.events.map((e) => scrubEvent(e, h));
+  // Back within the bound: the array's brackets, each event and a comma.
+  let bytes = ARRAY_BYTES;
+  const sizes = events.map((e) => {
+    const b = utf8Length(JSON.stringify(e)) + SEPARATOR_BYTES;
+    bytes += b;
+    return b;
+  });
+  let first = 0;
+  while (first < events.length && bytes > window.max_bytes) {
+    bytes -= sizes[first];
+    first++;
+  }
   return {
     ...window,
-    events: window.events.map((e) => scrubEvent(e, holes)),
+    dropped: window.dropped + first,
+    events: first === 0 ? events : events.slice(first),
   };
 }
 
@@ -468,10 +553,22 @@ export function boundaryRecorderActive(w: object): string | undefined {
   return activeBoundaryRecorderOf(g);
 }
 
+/**
+ * Why a ring that started must not freeze now: a privacy signal, or a
+ * boundary recorder in the page; `undefined` when it may.
+ */
+function refusalAtFreeze(w: Window & typeof globalThis): string | undefined {
+  return (
+    privacySignal(w.navigator as PrivacySignals | undefined) ??
+    (boundaryRecorderActive(w) === undefined ? undefined : "boundary-recorder")
+  );
+}
+
 // ── Installing the ring ─────────────────────────────────────────────────
 
 /** How a site configures the ring. */
-export interface RecentExecutionOptions extends Partial<RingBounds> {
+export interface RecentExecutionOptions
+  extends Partial<RingBounds>, RingRecording {
   /** Must be `true` for the ring to do anything (it is off by default). */
   enabled?: boolean;
   /** The installed error reporter whose trigger freezes the ring. */
@@ -606,7 +703,9 @@ export function installRecentExecutionRing(
           ? () => pnow.call(perf)
           : () => Date.now();
       const sensitive = sensitiveState(w);
-      buffer = createRecentExecutionBuffer(ringBounds(options), now);
+      buffer = createRecentExecutionBuffer(ringBounds(options), now, {
+        values: options.values === true,
+      });
 
       // Remember what is typed into sensitive fields, so a value the page
       // read and the field no longer holds is still holed at the freeze.
@@ -634,12 +733,9 @@ export function installRecentExecutionRing(
       const take = (): RecentExecutionWindow | undefined => {
         if (buffer === undefined) return undefined;
         // Read again: a signal turned on, or a boundary recorder that
-        // appeared, since the ring started stops it, and its window stays.
-        const later =
-          privacySignal(w.navigator as PrivacySignals | undefined) ??
-          (boundaryRecorderActive(w) === undefined
-            ? undefined
-            : "boundary-recorder");
+        // appeared (a cooperating framework's bundle loads after the ring),
+        // since the ring started stops it, and its window stays.
+        const later = refusalAtFreeze(w);
         if (later !== undefined) {
           off(later);
           return undefined;
@@ -647,8 +743,12 @@ export function installRecentExecutionRing(
         status.frozen++;
         return buffer.take();
       };
-      if (options.reporter.attachRecentExecution(take)) status.state = "on";
-      else off("reporter-off");
+      // Released when the reporter can no longer freeze it (stopped, off,
+      // or at its cap): nothing the ring holds could leave the page.
+      const release = (): void => off("reporter-off");
+      if (options.reporter.attachRecentExecution(take, release)) {
+        status.state = "on";
+      } else off("reporter-off");
     }
   } catch {
     off("failed");

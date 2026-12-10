@@ -207,18 +207,23 @@ This is a monorepo managed with npm workspaces:
   `installRecentExecutionRing`), for a site that ships its build
   instrumented and does not record at the boundary: the page's `__ct` in
   place of the streaming runtime, keeping only the newest events in memory,
-  bounded by count, age and UTF-8 size (`RING_LIMITS`, `ringBounds`; values
-  encoded with tight limits, `encodeRingValue`, by the runtime's own
-  encoder, `value-encoding.ts`). The error reporter freezes it: each report
-  it builds takes the window (`attachRecentExecution`), scrubs it with the
-  report's holes (`scrubRecentExecution`: holes, then `redactCredentials`
-  and `isSecretName` from `scrub.ts`) and shows it to the consent callback
-  with the report. Inert unless enabled, with no privacy signal, no `__ct`
-  already, an error reporter that is on, and **no boundary recorder**
-  (`boundaryRecorderActive`: `__ctBoundaryShim`, `__ctBoundaryProtocol`,
-  `__ctReplay`, read again at each freeze): the ring and a boundary recorder
-  never ship together. An off ring still installs an inert `__ct`, so the
-  instrumented page runs. Pinned by `tests/browser/recent-execution.test.ts`
+  bounded by count, age and UTF-8 size (`RING_LIMITS`, `ringBounds`). It
+  records each value's type only (`typeKindOf`) unless the site passes
+  `values: true`; then values are encoded with tight limits
+  (`encodeRingValue`, the runtime's own encoder, `value-encoding.ts`). The
+  error reporter freezes it: each report it builds takes the window
+  (`attachRecentExecution`), scrubs it with the report's holes
+  (`scrubRecentExecution`: a text derived from a sensitive value, folded,
+  is holed whole; otherwise holes, then `redactCredentials` and
+  `isSecretName` from `scrub.ts`; trimmed back to `maxBytes`) and shows it
+  to the consent callback with the report; the reporter releases the ring
+  when it stops, turns off or reaches its cap. Records nothing unless
+  enabled, with no privacy signal, no `__ct` already, an error reporter that
+  is on, and **no boundary recorder** (`boundaryRecorderActive`:
+  `__ctBoundaryShim`, `__ctBoundaryProtocol`, `__ctReplay`, the names the
+  recorders export, pinned by a test; read again at each freeze): the ring
+  and a boundary recorder never ship together. An off ring still installs
+  an inert `__ct`, so the instrumented page runs. Pinned by `tests/browser/recent-execution.test.ts`
   (real Chromium against a page the shipped instrumenter instrumented; the
   scrubber-removed and boundary-test-removed falsifiers are built in and
   must keep failing).
@@ -364,10 +369,10 @@ This is a monorepo managed with npm workspaces:
   trace files in binary (CBOR+zstd) and JSON formats.
 * `tests/` — End-to-end integration tests.
 
-## There are THREE implementations of the `__ct` runtime
+## There are FOUR implementations of the `__ct` runtime
 
 Changing the runtime surface (adding a method, or an argument to one) means
-changing all three, or the change silently does nothing on the path you did not
+changing all four, or the change silently does nothing on the path you did not
 touch:
 
 1. `packages/runtime/src/runtime.ts` — the real library, used when a program
@@ -382,6 +387,11 @@ touch:
    browser transport, which speaks a different (message-based) wire protocol to
    the recording daemon. New instrumenter arguments are accepted and ignored
    here unless that protocol is extended too.
+4. `packages/runtime-browser/src/recent-execution.ts` `ringRuntime` — the
+   recent-execution ring's `__ct`, which keeps the newest events in memory
+   for the error reporter instead of sending them. It is typed as
+   `CtBrowserRuntime`, so a method added there must be added here too; an
+   argument it does not record (a step's locals) is accepted and dropped.
 
 The two browser implementations (1 as `runtime-browser`, and 3) must make their
 own timers and sockets through the platform functions as they were before a
