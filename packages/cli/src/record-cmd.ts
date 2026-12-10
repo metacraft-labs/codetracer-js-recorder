@@ -19,9 +19,12 @@
  *
  * Environment variables (each a fallback for the flag it names; the flag wins):
  *   CODETRACER_JS_RECORDER_OUT_DIR    Fallback for --out-dir.
- *   CODETRACER_JS_RECORDER_DISABLED   When set to "1" / "true", skip recording
- *                                     entirely and exit 0 without running the
- *                                     target program.
+ *   CODETRACER_JS_RECORDER_DISABLED   When set to "1" / "true", write no trace
+ *                                     but still run the target program,
+ *                                     uninstrumented, with plain `node`, and
+ *                                     exit with its exit status as when
+ *                                     recording (128+N when signal N kills
+ *                                     it).
  */
 
 import * as fs from "node:fs";
@@ -770,6 +773,19 @@ function recordingDisabledByEnv(): boolean {
 }
 
 /**
+ * The exit status `record` reports for a program that `signal` killed,
+ * recorded or not.  A signal leaves the program no exit status to mirror
+ * (`execFileSync`'s error has `status: null`), so this is the shell's
+ * 128+N convention for a signal this platform numbers (SIGKILL, 9, gives
+ * 137), and a plain failure, 1, for one it does not.  Never 0: a caller
+ * that checks only the exit status must not see a crashed program succeed.
+ */
+function signalExitStatus(signal: string): number {
+  const signum = (os.constants.signals as Record<string, number>)[signal];
+  return typeof signum === "number" ? 128 + signum : 1;
+}
+
+/**
  * Entry point for the `record` command.
  */
 export function recordCommand(args: string[]): void {
@@ -806,7 +822,16 @@ export function recordCommand(args: string[]): void {
       });
       process.exit(0);
     } catch (err: unknown) {
-      const exitErr = err as { status?: number };
+      const exitErr = err as { status?: number | null; signal?: string | null };
+      // Killed by a signal: report it as the recording path below does.
+      // Node reports a signal it has no name for (Linux real-time signals,
+      // 34-64) as `signal: ""`, which is falsy but still a signal death:
+      // compare with null, or such a program would make `record` exit 0.
+      // `signal` is null only when the program was not killed by a signal:
+      // https://nodejs.org/api/child_process.html#child_processspawnsynccommand-args-options
+      if (exitErr.signal != null) {
+        process.exit(signalExitStatus(exitErr.signal));
+      }
       process.exit(exitErr.status ?? 0);
     }
   }
@@ -1114,10 +1139,7 @@ export function recordCommand(args: string[]): void {
         console.error(
           `Warning: recorded program was killed by signal ${exitErr.signal}`,
         );
-        const signum = (os.constants.signals as Record<string, number>)[
-          exitErr.signal
-        ];
-        process.exitCode = signum === undefined ? 1 : 128 + signum;
+        process.exitCode = signalExitStatus(exitErr.signal);
       } else {
         // `execFileSync` threw without a status or a signal — the child
         // could not be spawned at all (missing interpreter, bad cwd).

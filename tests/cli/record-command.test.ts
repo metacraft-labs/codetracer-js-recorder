@@ -1,0 +1,486 @@
+/**
+ * `codetracer-js-recorder record <file|dir> [options] [-- app-args...]`
+ * (`packages/cli/src/record-cmd.ts`), run as a user runs it: the
+ * arguments it hands the program, the output directory it picks, the
+ * switches it honours, the files of a directory it instruments, how it
+ * refuses what it cannot record, the exit status it reports, the
+ * environment variables that disable recording or size the per-step
+ * snapshot, and the staging directory it cleans up.
+ *
+ * What landed in a recording is read back with `ct-print --full`, the
+ * canonical decoder of the `.ct` container.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  record,
+  runCli,
+  traceDirOf,
+  type CliOptions,
+  type Recording,
+} from "../helpers/cli.js";
+import {
+  ctPrintFull,
+  findCtFile,
+  requireCtPrint,
+  type CtFullBundle,
+} from "../helpers/ct-print.js";
+import { listTree, writeTree } from "../helpers/tree.js";
+import { runnerEncoding, type RunnerValue } from "./recorded-values.js";
+
+let tmp: string;
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ct-cli-record-"));
+});
+afterEach(() => {
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+/** Prints the program's arguments as one line of JSON. */
+const PRINT_ARGS =
+  'process.stdout.write(JSON.stringify(process.argv.slice(2)) + "\\n");\n';
+
+/** Windows, which has no signals (see `selfKillStatus`). */
+const WINDOWS = process.platform === "win32";
+
+/**
+ * The status `record` exits with when the program it runs sends itself
+ * `signal` with `process.kill(process.pid, signal)`. On POSIX the signal
+ * kills the program, and `record` reports a signal death as 128+N, the
+ * shell's convention. Windows has no signals: libuv ends the program with
+ * `TerminateProcess(handle, 1)` and reports a signal to the parent only
+ * when the parent sent it, so the program simply exits 1, and `record`
+ * mirrors that (`uv__kill` and `uv_process_kill` in
+ * https://github.com/libuv/libuv/blob/v1.x/src/win/process.c).
+ */
+function selfKillStatus(signal: "SIGKILL" | "SIGTERM"): number {
+  return WINDOWS ? 1 : 128 + os.constants.signals[signal];
+}
+
+/** A recording that must have succeeded, decoded. */
+function decoded(recording: Recording): CtFullBundle {
+  requireCtPrint();
+  return ctPrintFull(findCtFile(traceDirOf(recording)));
+}
+
+/** The base names of the files a recording has steps in. */
+function recordedFiles(bundle: CtFullBundle): string[] {
+  return [...new Set(bundle.paths.map((p) => path.basename(p)))].sort();
+}
+
+/** Record `args` with the test directory as the working directory. */
+function recordIn(
+  args: string[],
+  options: CliOptions = {},
+): Promise<Recording> {
+  return record(args, { cwd: tmp, ...options });
+}
+
+describe("record_app_args", () => {
+  it("hands the arguments after -- to the program and records them", async () => {
+    writeTree(tmp, { "args.js": PRINT_ARGS });
+    const r = await recordIn(["args.js", "-o", "out", "--", "--two", "three"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('["--two","three"]\n');
+    const { metadata } = decoded(r);
+    expect(metadata.args).toEqual(["--two", "three"]);
+    expect(path.basename(metadata.program)).toBe("args.js");
+  });
+});
+
+describe("record_usage", () => {
+  it("--help prints the usage and exits 0", async () => {
+    const r = await runCli(["record", "--help"]);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(/^Usage: codetracer-js-recorder record <file> /);
+  });
+
+  it("refuses an unknown flag with status 2, recording nothing", async () => {
+    writeTree(tmp, { "app.js": "let a = 1;\n" });
+    const r = await recordIn(["app.js", "--verbose", "-o", "out"]);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain(
+      "Error: unexpected argument '--verbose' (use --help for usage).",
+    );
+    expect(listTree(tmp)).toEqual(["app.js"]);
+  });
+
+  it("refuses an entry that does not exist, recording nothing", async () => {
+    const r = await recordIn(["missing.js", "-o", "out"]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(
+      `Error: entry file '${path.join(tmp, "missing.js")}' does not exist.`,
+    );
+    expect(listTree(tmp)).toEqual([]);
+  });
+});
+
+describe("record_out_dir", () => {
+  it.each([
+    ["no flag and no variable", {}],
+    [
+      "an empty CODETRACER_JS_RECORDER_OUT_DIR",
+      { CODETRACER_JS_RECORDER_OUT_DIR: "" },
+    ],
+  ])("writes under ./ct-traces/ with %s", async (_, env) => {
+    writeTree(tmp, { "app.js": "let a = 1;\n" });
+    const r = await recordIn(["app.js"], { env });
+    expect(path.dirname(traceDirOf(r))).toBe(path.join(tmp, "ct-traces"));
+  });
+});
+
+describe("record_switches", () => {
+  it("--column-aware records column-aware steps, as the default does", async () => {
+    writeTree(tmp, { "app.js": "let a = 1; let b = a + 1;\n" });
+    for (const flags of [[], ["--column-aware"]]) {
+      const out = `out${flags.join("")}`;
+      const r = await recordIn(["app.js", "-o", out, ...flags]);
+      const bundle = decoded(r);
+      expect(
+        bundle.metadata.flags?.has_column_aware_steps,
+        flags.join(" "),
+      ).toBe(true);
+    }
+  });
+
+  /**
+   * A one-line bundle long enough for the minified-source heuristic
+   * (500 characters a line), with statements prettier can break apart.
+   */
+  function minifiedLibrary(): string {
+    const fns: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      fns.push(
+        `function f${i}(a${i},b${i}){var l${i}=a${i}+b${i};return l${i}*2;}`,
+      );
+    }
+    return `${fns.join("")}module.exports={call:f11};`;
+  }
+  const DRIVER =
+    'var lib = require("./lib.min.js");\nconsole.log(lib.call(2, 3));\n';
+
+  it("--autoformat pre-formats a minified source", async () => {
+    writeTree(tmp, {
+      "app/index.js": DRIVER,
+      "app/lib.min.js": minifiedLibrary(),
+    });
+    const r = await recordIn(["app", "-o", "out", "--autoformat"]);
+    expect(r.stderr).toContain(
+      "autoformat: pre-formatted minified source 'lib.min.js'",
+    );
+    expect(r.stdout).toContain("10\n");
+    expect(decoded(r).counts.source_views).toBe(1);
+  });
+
+  it("leaves a minified source with its own source map as it is", async () => {
+    writeTree(tmp, {
+      "app/index.js": DRIVER,
+      "app/lib.min.js": minifiedLibrary(),
+      "app/lib.min.js.map": JSON.stringify({
+        version: 3,
+        sources: ["lib.js"],
+        names: [],
+        mappings: "",
+      }),
+    });
+    const r = await recordIn(["app", "-o", "out"]);
+    expect(r.stderr).not.toContain("autoformat");
+    expect(r.stdout).toContain("10\n");
+    expect(decoded(r).counts.source_views).toBe(0);
+  });
+});
+
+describe("record_directory", () => {
+  const PROJECT = {
+    "app/index.js":
+      'const lib = require("./lib.js");\nconsole.log(lib.twice(21));\n',
+    "app/lib.js": "exports.twice = function (n) {\n  return n * 2;\n};\n",
+  };
+
+  it("records every file of a directory entered through its index.js", async () => {
+    writeTree(tmp, PROJECT);
+    const r = await recordIn(["app", "-o", "out"]);
+    expect(r.stdout).toContain("42\n");
+    expect(recordedFiles(decoded(r))).toEqual(["index.js", "lib.js"]);
+  });
+
+  it("instruments only the files --include matches", async () => {
+    writeTree(tmp, PROJECT);
+    const r = await recordIn(["app", "-o", "out", "--include", "index.js"]);
+    expect(r.stdout).toContain("42\n");
+    expect(recordedFiles(decoded(r))).toEqual(["index.js"]);
+  });
+
+  it("runs the files --exclude matches without instrumenting them", async () => {
+    writeTree(tmp, PROJECT);
+    const r = await recordIn(["app", "-o", "out", "--exclude", "lib.js"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("42\n");
+    expect(recordedFiles(decoded(r))).toEqual(["index.js"]);
+  });
+
+  it("enters a directory through its index.ts", async () => {
+    writeTree(tmp, {
+      "app/index.ts": "const answer: number = 6 * 7;\nconsole.log(answer);\n",
+    });
+    const r = await recordIn(["app", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("42\n");
+    expect(recordedFiles(decoded(r))).toEqual(["index.ts"]);
+  });
+
+  it("refuses a directory without an index.js or index.ts", async () => {
+    writeTree(tmp, { "app/main.js": "let a = 1;\n" });
+    const r = await recordIn(["app", "-o", "out"]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(
+      "Error: no index.js or index.ts found in the directory.",
+    );
+    expect(listTree(tmp)).toEqual(["app/main.js"]);
+  });
+});
+
+describe("record_failures", () => {
+  it("refuses a program none of whose files can be instrumented", async () => {
+    writeTree(tmp, { "broken.js": "function (\n" });
+    const r = await recordIn(["broken.js", "-o", "out"]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(
+      `Warning: failed to instrument '${path.join(tmp, "broken.js")}'`,
+    );
+    expect(r.stderr).toContain(
+      "Error: no files were successfully instrumented.",
+    );
+    expect(r.stdout).not.toContain("Trace written to:");
+    expect(listTree(tmp)).toEqual(["broken.js"]);
+  });
+
+  it("exits with the status the program exited with", async () => {
+    writeTree(tmp, { "app.js": "let a = 1;\nprocess.exit(3);\n" });
+    const r = await recordIn(["app.js", "-o", "out"]);
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain("Warning: recorded program exited with code 3");
+    expect(r.traceDir).toBeDefined();
+  });
+
+  it("exits 128+N for a program killed by signal N, with no trace", async () => {
+    writeTree(tmp, {
+      "app.js": 'let a = 1;\nprocess.kill(process.pid, "SIGKILL");\n',
+    });
+    const r = await recordIn(["app.js", "-o", "out"]);
+    expect(r.status).toBe(selfKillStatus("SIGKILL"));
+    expect(r.stderr).toContain(
+      WINDOWS
+        ? "Warning: recorded program exited with code 1"
+        : "Warning: recorded program was killed by signal SIGKILL",
+    );
+    expect(r.stderr).toContain(
+      "Warning: trace directory marker not found. The recording may have failed.",
+    );
+    expect(r.stdout).not.toContain("Trace written to:");
+  });
+});
+
+describe("record_disabled", () => {
+  it.each(["1", "true", "TRUE", "True"])(
+    "CODETRACER_JS_RECORDER_DISABLED=%s runs the program unrecorded",
+    async (value) => {
+      writeTree(tmp, { "args.js": PRINT_ARGS });
+      const r = await recordIn(["args.js", "-o", "out", "--", "a", "--b"], {
+        env: { CODETRACER_JS_RECORDER_DISABLED: value },
+      });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toContain(
+        "recording disabled by CODETRACER_JS_RECORDER_DISABLED",
+      );
+      expect(r.stdout).toBe('["a","--b"]\n');
+      expect(listTree(tmp)).toEqual(["args.js"]);
+    },
+  );
+
+  it("exits with the status the unrecorded program exited with", async () => {
+    writeTree(tmp, { "app.js": "process.exit(3);\n" });
+    const r = await recordIn(["app.js"], {
+      env: { CODETRACER_JS_RECORDER_DISABLED: "1" },
+    });
+    expect(r.status).toBe(3);
+  });
+
+  // A signal leaves the program no exit status to mirror. Unrecorded, it is
+  // reported as the recording path reports it (record_failures): 128+N, so
+  // a pipeline that opted out of recording still sees the program crash.
+  // Two signals, so that on POSIX only N itself gives both statuses.
+  it.each(["SIGKILL", "SIGTERM"] as const)(
+    "exits 128+N for an unrecorded program killed by %s",
+    async (signal) => {
+      writeTree(tmp, { "app.js": `process.kill(process.pid, "${signal}");\n` });
+      const r = await recordIn(["app.js"], {
+        env: { CODETRACER_JS_RECORDER_DISABLED: "1" },
+      });
+      expect(r.status, r.stderr).toBe(selfKillStatus(signal));
+      expect(listTree(tmp)).toEqual(["app.js"]);
+    },
+  );
+
+  // Node has no name for a Linux real-time signal (34-64) and reports it
+  // as `signal: ""`. It is still a signal death, so `record` exits with
+  // the plain failure 1, never 0. Linux only: elsewhere `process.kill`
+  // refuses signal 40, and the program would exit 1 for that reason
+  // without reaching the signal path.
+  it.runIf(process.platform === "linux")(
+    "exits 1 for an unrecorded program killed by a signal Node cannot name",
+    async () => {
+      writeTree(tmp, { "app.js": "process.kill(process.pid, 40);\n" });
+      const r = await recordIn(["app.js"], {
+        env: { CODETRACER_JS_RECORDER_DISABLED: "1" },
+      });
+      expect(r.status, r.stderr).toBe(1);
+      expect(listTree(tmp)).toEqual(["app.js"]);
+    },
+  );
+
+  it("refuses an entry that does not exist", async () => {
+    const r = await recordIn(["missing.js"], {
+      env: { CODETRACER_JS_RECORDER_DISABLED: "1" },
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(
+      `Error: entry file '${path.join(tmp, "missing.js")}' does not exist.`,
+    );
+  });
+});
+
+describe("record_staging", () => {
+  it("removes its staging directory and leaves the project's node_modules intact", async () => {
+    writeTree(tmp, {
+      "project/app.js": 'console.log(require("greeting"));\n',
+      "project/node_modules/greeting/index.js": 'module.exports = "hello";\n',
+      "staging/.keep": "",
+    });
+    const staging = path.join(tmp, "staging");
+    const r = await recordIn(["project/app.js", "-o", "out"], {
+      env: { TMPDIR: staging, TMP: staging, TEMP: staging },
+    });
+    expect(r.status, r.stderr).toBe(0);
+    // The program found its dependency through the project's node_modules.
+    expect(r.stdout).toContain("hello\n");
+    expect(fs.readdirSync(staging)).toEqual([".keep"]);
+    expect(listTree(path.join(tmp, "project"))).toEqual([
+      "app.js",
+      "node_modules/greeting/index.js",
+    ]);
+  });
+});
+
+describe("record_step_locals_budget", () => {
+  // A step snapshot holds every live binding, each collection cut to the
+  // step budget (the write event of an assignment keeps the whole value).
+  // A Set shows the cut in a recording: see `recorded-values.ts`.
+  const PROGRAM = [
+    "function fill() {",
+    "  const seen = new Set();",
+    "  for (let i = 0; i < 40; i++) seen.add(i);",
+    "  return seen.size;",
+    "}",
+    "fill();",
+    "",
+  ].join("\n");
+
+  /** The elements of `seen` the snapshot of `return seen.size;` shows. */
+  async function shownOnReturn(
+    env: Record<string, string>,
+  ): Promise<unknown[]> {
+    writeTree(tmp, { "fill.js": PROGRAM });
+    const bundle = decoded(await recordIn(["fill.js", "-o", "out"], { env }));
+    for (const e of bundle.events) {
+      if (e.kind !== "step" || e.line !== 4) continue;
+      const seen = e.vars.find((v) => v.varname === "seen");
+      if (seen === undefined) continue;
+      return (runnerEncoding(seen.value) as RunnerValue[]).map((v) => v.value);
+    }
+    throw new Error("no step on line 4 shows seen");
+  }
+
+  it.each([
+    ["32 elements by default", {}, 32],
+    [
+      "CODETRACER_JS_STEP_LOCALS_MAX_SIZE=2",
+      { CODETRACER_JS_STEP_LOCALS_MAX_SIZE: "2" },
+      2,
+    ],
+    [
+      "CODETRACER_JS_STEP_LOCALS_MAX_SIZE=0",
+      { CODETRACER_JS_STEP_LOCALS_MAX_SIZE: "0" },
+      0,
+    ],
+  ])("a step snapshot shows %s", async (_, env, budget) => {
+    expect(await shownOnReturn(env)).toEqual([
+      ...Array.from({ length: budget }, (__, i) => i),
+      `[... ${40 - budget} more]`,
+    ]);
+  });
+});
+
+describe("record_event_buffer", () => {
+  it("keeps every event of a run longer than one event buffer", async () => {
+    // The runner buffers 4096 events before handing them to the native
+    // addon; this run records more than twice that many.
+    writeTree(tmp, {
+      "loop.js": [
+        "let total = 0;",
+        "for (let i = 0; i < 3000; i++) {",
+        "  total += i;",
+        "}",
+        "console.log(total);",
+        "",
+      ].join("\n"),
+    });
+    const r = await recordIn(["loop.js", "-o", "out"]);
+    const bundle = decoded(r);
+    const loopSteps = bundle.events.filter(
+      (e) => e.kind === "step" && e.line === 3,
+    );
+    expect(loopSteps).toHaveLength(3000);
+    const io = bundle.events.flatMap((e) => (e.kind === "io" ? [e.text] : []));
+    expect(io).toEqual([String((2999 * 3000) / 2)]);
+  });
+});
+
+describe("record_async_contexts", () => {
+  it("switches threads where an async function resumes", async () => {
+    // The runner records each async context as a thread of the trace
+    // (`async_hooks.executionAsyncId()`): a continuation after `await`
+    // runs in a new context, so the trace starts that thread and switches
+    // to it before the continuation's first step.
+    writeTree(tmp, {
+      "resume.js": [
+        "async function work() {",
+        "  await null;",
+        "  let after = 1;",
+        "  return after;",
+        "}",
+        "work();",
+        "",
+      ].join("\n"),
+    });
+    const bundle = decoded(await recordIn(["resume.js", "-o", "out"]));
+    let current: number | undefined;
+    let first: number | undefined;
+    let resumedOn: number | undefined;
+    for (const e of bundle.events) {
+      if (e.kind === "thread_start" && first === undefined) {
+        first = current = e.thread_id;
+      } else if (e.kind === "thread_switch") {
+        current = e.thread_id;
+      } else if (e.kind === "step" && e.line === 3) {
+        resumedOn = current;
+      }
+    }
+    expect(first).toBeDefined();
+    expect(resumedOn).toBeDefined();
+    expect(resumedOn).not.toBe(first);
+  });
+});
