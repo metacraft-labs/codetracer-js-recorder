@@ -1,9 +1,10 @@
 /**
  * `codetracer-js-recorder read-spans <trace-dir|container.ct> [--all]`
  * (`packages/cli/src/read-spans-cmd.ts`): which views it prints, which
- * paths it accepts (the container itself, or a directory holding exactly
- * one container, such as the `trace-<n>` directory `record` prints), and
- * how it refuses the rest.
+ * paths it accepts (the container itself, a directory holding exactly one
+ * container, such as the `trace-<n>` directory `record` prints, or the
+ * output directory `record` wrote, holding exactly one recording), and how
+ * it refuses the rest.
  *
  * The spans come from a real recording of a program that opens and closes
  * two web-request spans through the runner's `__ct.webRequestStart` /
@@ -34,6 +35,8 @@ globalThis.__ct.webRequestStop(second, 2);
 `;
 
 let tmp: string;
+/** The `--out-dir` the recording was written to. */
+let outDir: string;
 /** The `trace-<n>` directory `record` printed. */
 let traceDir: string;
 /** The one container `record` wrote into it. */
@@ -43,8 +46,8 @@ beforeAll(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ct-cli-read-spans-"));
   const program = path.join(tmp, "spans.js");
   fs.writeFileSync(program, PROGRAM);
-  const out = path.join(tmp, "out");
-  traceDir = traceDirOf(await record([program, "--out-dir", out]));
+  outDir = path.join(tmp, "out");
+  traceDir = traceDirOf(await record([program, "--out-dir", outDir]));
   const containers = fs
     .readdirSync(traceDir)
     .filter((name) => name.endsWith(".ct"));
@@ -129,11 +132,90 @@ describe("read_spans_paths", () => {
     expect(summary(await readSpans([dir]))).toEqual(SETTLED);
   });
 
+  it("reads the output directory record wrote, through its one recording", async () => {
+    // `record` writes `<out-dir>/trace-<n>/<program>.ct`: the container is
+    // named after the program, here `spans.ct`.
+    expect(summary(await readSpans([outDir]))).toEqual(SETTLED);
+  });
+
+  it("counts only the output directory's trace directories that hold a container", async () => {
+    // `record` creates `trace-<n>` when a recording starts, so one that never
+    // finished can leave it without a container. A file, a dangling link and
+    // a link to itself are no recordings either, and must not keep the one
+    // recording from being read. (A junction is the directory link Windows
+    // makes without privileges; elsewhere it is a plain symlink.)
+    const dir = freshDir("one-recording");
+    placeContainers(dir, ["trace-1/spans.ct"]);
+    fs.mkdirSync(path.join(dir, "trace-2"));
+    fs.writeFileSync(path.join(dir, "trace-3.log"), "");
+    const dangling = path.join(dir, "trace-4");
+    fs.symlinkSync(path.join(dir, "missing"), dangling, "junction");
+    const looping = path.join(dir, "trace-5");
+    fs.symlinkSync(looping, looping, "junction");
+    // Only a `trace-*` directory is a recording, and only a regular `.ct`
+    // file in it is a container.
+    placeContainers(dir, ["other/spans.ct"]);
+    fs.mkdirSync(path.join(dir, "trace-6", "x.ct"), { recursive: true });
+    expect(summary(await readSpans([dir]))).toEqual(SETTLED);
+  });
+
+  it("reads a recording beside a container link that cannot be followed", async () => {
+    // A `.ct` link left behind by a deleted recording is no container: it
+    // hides neither the trace directory's own container nor, through it, the
+    // output directory's one recording. (A junction is used for the same
+    // reason as above; a dangling one fails to stat as a dangling symlink
+    // does.)
+    const dir = freshDir("stale-link");
+    placeContainers(dir, ["trace-1/spans.ct"]);
+    fs.symlinkSync(
+      path.join(dir, "missing"),
+      path.join(dir, "trace-1", "stale.ct"),
+      "junction",
+    );
+    expect(summary(await readSpans([path.join(dir, "trace-1")]))).toEqual(
+      SETTLED,
+    );
+    expect(summary(await readSpans([dir]))).toEqual(SETTLED);
+  });
+
+  it("prefers a trace directory's trace.ct to its other containers", async () => {
+    // A program named `trace` records into `trace.ct`, which wins over any
+    // other container beside it; `other.ct` here is not a container at all,
+    // so reading it would fail, and counting it would refuse the directory.
+    const dir = freshDir("trace-ct");
+    placeContainers(dir, ["trace-1/trace.ct"]);
+    fs.writeFileSync(path.join(dir, "trace-1", "other.ct"), "not a container");
+    expect(summary(await readSpans([path.join(dir, "trace-1")]))).toEqual(
+      SETTLED,
+    );
+    expect(summary(await readSpans([dir]))).toEqual(SETTLED);
+  });
+
+  it("reads a directory's own container before looking for recordings in it", async () => {
+    const dir = freshDir("own-container");
+    placeContainers(dir, ["own.ct"]);
+    fs.mkdirSync(path.join(dir, "trace-1"));
+    fs.writeFileSync(path.join(dir, "trace-1", "broken.ct"), "not a container");
+    expect(summary(await readSpans([dir]))).toEqual(SETTLED);
+  });
+
   it.each([
     [
       "two containers",
       ["a.ct", "b.ct"],
       /holds 2 containers; name the one to read/,
+    ],
+    [
+      "two recordings",
+      ["trace-1/spans.ct", "trace-2/spans.ct"],
+      /holds 2 recordings; name the one to read/,
+    ],
+    // What recording two programs into one output directory leaves: every
+    // `record` run writes `trace-1`.
+    [
+      "two containers in its trace directory",
+      ["trace-1/a.ct", "trace-1/b.ct"],
+      /trace-1 holds 2 containers; name the one to read/,
     ],
     ["no container", [], /no \.ct container found under /],
   ])("refuses a directory holding %s", async (name, containers, message) => {
