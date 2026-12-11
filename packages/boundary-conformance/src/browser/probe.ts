@@ -101,15 +101,22 @@ const HOLE = "\uFDD0ct:hole\uFDD1";
 
 /**
  * Whether `el` is a sensitive field, by §11.3.1 read afresh: a credential
- * field always; then the page's own declaration (`ct.public` /
- * `ct.sensitive`, which the recorders keep in the page's shared
- * sensitive-input state, read here as data); then `data-ct-sensitive`, then
- * `data-ct-public`; then any free-text field. Written from the
- * specification, sharing no code with the recorders' classifier.
+ * field always, and an `input` whose `type` attribute asks for a type the
+ * browser does not render and leaves open whether it is one
+ * ({@link typeLeavesSecretOpen}); then the page's own declaration
+ * (`ct.public` / `ct.sensitive`, which the recorders keep in the page's
+ * shared sensitive-input state, read here as data); then
+ * `data-ct-sensitive`, then `data-ct-public`; then any free-text field.
+ * Written from the specification, sharing no code with the recorders'
+ * classifier.
  */
 function isSensitiveField(el: Element): boolean {
   const name = el.localName;
-  const type = (el.getAttribute("type") ?? "text").trim().toLowerCase();
+  // The type the browser renders the field as, by its own `type` property
+  // (HTML applies its rule there: the attribute matched ASCII
+  // case-insensitively against the keywords, never trimmed, anything else
+  // the Text state), never the attribute's text.
+  const type = name === "input" ? renderedType(el) : "text";
   const tokens = (el.getAttribute("autocomplete") ?? "")
     .trim()
     .toLowerCase()
@@ -128,6 +135,7 @@ function isSensitiveField(el: Element): boolean {
       return true;
     }
   }
+  if (name === "input" && typeLeavesSecretOpen(el, type)) return true;
   const state = (
     globalThis as unknown as Record<
       symbol,
@@ -145,6 +153,45 @@ function isSensitiveField(el: Element): boolean {
     el.isContentEditable &&
     !(el.parentElement?.isContentEditable ?? false)
   );
+}
+
+/**
+ * The type the browser renders `el`, an element named `input`, as: its
+ * `type` property, or the Text state when it has none (an element of
+ * another namespace).
+ */
+function renderedType(el: Element): string {
+  const t = (el as Partial<HTMLInputElement>).type;
+  return typeof t === "string" ? t : "text";
+}
+
+/**
+ * The words that make a name a secret's: those of the secret-named keys of
+ * CodeTracer's error templates, in any case.
+ */
+const SECRET_WORD =
+  /password|passwd|pwd|passphrase|secret|token|api[_-]?key|access[_-]?key|auth|credential|private[_-]?key|session[_-]?id|cookie|signature/i;
+
+/**
+ * Whether the `type` attribute of `el`, an `input` the browser renders as
+ * `rendered`, asks for another type and so leaves open whether the field
+ * holds a credential: when it is written other than as a keyword (white
+ * space, a control character, punctuation or anything outside ASCII in
+ * it), or when it, the `autocomplete`, the `name` or the `id` holds a word
+ * that names a secret. An absent or empty attribute asks for nothing.
+ */
+function typeLeavesSecretOpen(el: Element, rendered: string): boolean {
+  const written = el.getAttribute("type");
+  if (written === null || written === "") return false;
+  const folded = written.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  if (folded === rendered) return false;
+  if (/[^A-Za-z0-9-]/.test(written)) return true;
+  return [
+    written,
+    el.getAttribute("autocomplete"),
+    el.getAttribute("name"),
+    el.getAttribute("id"),
+  ].some((v) => v !== null && SECRET_WORD.test(v));
 }
 
 /** The `input` types whose value is not free text (HTML's other states). */

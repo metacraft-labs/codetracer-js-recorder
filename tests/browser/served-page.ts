@@ -17,11 +17,13 @@ import * as esbuild from "esbuild";
 
 /**
  * `entry` and what it imports, as one classic script that assigns the
- * entry's exports to `globalThis[globalName]`.
+ * entry's exports to `globalThis[globalName]`. `plugins` change what is
+ * bundled (a falsifier's mutation of a module).
  */
 export async function bundleAsGlobal(
   entry: string,
   globalName: string,
+  plugins: esbuild.Plugin[] = [],
 ): Promise<string> {
   const out = await esbuild.build({
     entryPoints: [entry],
@@ -32,6 +34,7 @@ export async function bundleAsGlobal(
     target: "es2020",
     write: false,
     logLevel: "warning",
+    plugins,
   });
   return out.outputFiles[0].text;
 }

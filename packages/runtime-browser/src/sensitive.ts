@@ -19,6 +19,7 @@
  */
 
 import { HOLE_TOKEN } from "@codetracer/boundary-format";
+import { secretNamed } from "./scrub.js";
 
 /** `Scrubbed.class` (§5.2): what kind of value a placeholder must look like. */
 export const SensitiveClass = {
@@ -94,6 +95,11 @@ export interface SensitiveState {
     textContent: (this: Node) => string | null;
     getAttribute: (this: Element, name: string) => string | null;
     hasAttribute: (this: Element, name: string) => boolean;
+    /**
+     * An `input`'s `type` as the browser renders it ({@link inputType}).
+     * Optional: a state made by a bundle that predates it lacks it.
+     */
+    inputType?: ((this: HTMLInputElement) => string) | undefined;
     isContentEditable: ((this: HTMLElement) => boolean) | undefined;
     parentElement: (this: Node) => Element | null;
     rootNode: ((this: Node) => Node) | undefined;
@@ -161,6 +167,7 @@ export function sensitiveState(w: Window & typeof globalThis): SensitiveState {
       textContent: getter(w.Node.prototype, "textContent"),
       getAttribute: w.Element.prototype.getAttribute,
       hasAttribute: w.Element.prototype.hasAttribute,
+      inputType: optionalGetter(w.HTMLInputElement.prototype, "type"),
       isContentEditable,
       parentElement: getter(w.Node.prototype, "parentElement"),
       rootNode: (w.Node.prototype as { getRootNode?: (this: Node) => Node })
@@ -213,15 +220,103 @@ function localName(el: Element): string {
 }
 
 /**
- * An `input`'s type as the platform reads its `type` attribute: lowercase,
- * and `text` when absent or not a known type (HTML, "the type attribute":
- * the missing and invalid value default is the Text state). Only the free
- * text types and the ones that are not text matter here, so an unknown one
- * counts as text.
+ * An `input`'s type as the browser renders it, never the attribute's text
+ * read another way: the platform's own `type` getter, captured before any
+ * page code, answers the state the element is in (HTML, "the type
+ * attribute": the attribute's value matched ASCII case-insensitively
+ * against the keywords, never trimmed, and the Text state for an absent,
+ * unknown or invalid value;
+ * https://html.spec.whatwg.org/multipage/input.html#attr-input-type), and
+ * also knows the states this browser lacks, which it renders as text.
+ * Where the getter is missing (a state made by a bundle that predates it)
+ * or refuses the element (one named `input` outside the HTML namespace),
+ * HTML's rule is applied to the attribute ({@link inputTypeOf}).
  */
 function inputType(s: SensitiveState, el: Element): string {
-  const t = s.getters.getAttribute.call(el, "type");
-  return t === null ? "text" : t.trim().toLowerCase();
+  const get = s.getters.inputType;
+  if (get !== undefined) {
+    try {
+      const t: unknown = get.call(el as HTMLInputElement);
+      if (typeof t === "string") return t;
+    } catch {
+      // Not an HTML `input`: HTML's rule on the attribute, below.
+    }
+  }
+  return inputTypeOf(s.getters.getAttribute.call(el, "type"));
+}
+
+/**
+ * The state HTML gives an `input` whose `type` attribute is `value` (`null`
+ * when absent): the keyword `value` matches ASCII case-insensitively, as
+ * written (no white space is trimmed, and no character outside ASCII is
+ * folded: `"chec\u212Abox"`, with a Kelvin sign, is no keyword, though
+ * JavaScript's `toLowerCase` makes it `checkbox`), otherwise `text`
+ * ({@link inputType}).
+ */
+export function inputTypeOf(value: string | null): string {
+  if (value === null) return "text";
+  const t = asciiLowercase(value);
+  return KNOWN_INPUT_TYPES.has(t) ? t : "text";
+}
+
+/**
+ * `s` with only the letters A to Z lowercased (Infra, "ASCII lowercase",
+ * https://infra.spec.whatwg.org/#ascii-lowercase), HTML's case folding for
+ * keywords.
+ */
+function asciiLowercase(s: string): string {
+  return s.replace(/[A-Z]/g, (c) =>
+    String.fromCharCode(c.charCodeAt(0) | 0x20),
+  );
+}
+
+/**
+ * A `type` attribute written as a keyword is written with these only:
+ * every keyword HTML defines is made of them.
+ */
+const KEYWORD_SHAPED = /^[A-Za-z0-9-]+$/;
+
+/**
+ * Whether `el` is an `input` whose `type` attribute asks for a type the
+ * browser does not render as written, and that may be a credential field,
+ * so that it is sensitive whatever the page declares (failing closed).
+ * The browser renders such a field in another state (the Text state for
+ * an unknown value, or for a type it lacks: {@link inputType}), so what
+ * the page meant can only be guessed. It is the case when:
+ *
+ * - the attribute is not shaped as a keyword ({@link KEYWORD_SHAPED}): it
+ *   has white space, a control character, punctuation or a character
+ *   outside ASCII, as `" password"`, `"pass\u0000word"` or `"passw\u03BFrd"`
+ *   (with a Greek omicron) have, and what was meant cannot be told;
+ * - or it is shaped as one, but it, the `autocomplete` attribute, the
+ *   `name` or the `id` holds a word that names a secret
+ *   ({@link secretNamed}), as `type="secret"` or `type="pin"
+ *   name="account_password"` do.
+ *
+ * An absent or empty attribute asks for no type: the Text state is what
+ * the page meant.
+ */
+export function ambiguousInputType(s: SensitiveState, el: Element): boolean {
+  if (localName(el) !== "input") return false;
+  const attr = (name: string) => s.getters.getAttribute.call(el, name);
+  const written = attr("type");
+  if (written === null || written === "") return false;
+  if (asciiLowercase(written) === inputType(s, el)) return false;
+  if (!KEYWORD_SHAPED.test(written)) return true;
+  return [written, attr("autocomplete"), attr("name"), attr("id")].some(
+    (v) => v !== null && secretNamed(v),
+  );
+}
+
+/**
+ * Whether no declaration of the page makes `el` public: a credential field
+ * ({@link credentialClass}), or an `input` whose type the browser does not
+ * render as written and that may be one ({@link ambiguousInputType}).
+ * `ct.public(el)` throws on such a field and `data-ct-public` is ignored
+ * on it.
+ */
+export function alwaysSensitive(s: SensitiveState, el: Element): boolean {
+  return credentialClass(s, el) !== undefined || ambiguousInputType(s, el);
 }
 
 function autocompleteTokens(s: SensitiveState, el: Element): string[] {
@@ -231,10 +326,14 @@ function autocompleteTokens(s: SensitiveState, el: Element): string[] {
 
 /**
  * The credential class of `el`, when it is one the recorder recognises
- * without being told (§11.3.1): an `<input type=password>`, or an
- * `autocomplete` of `current-password`, `new-password` or `one-time-code`
- * (class 1, password), or `cc-*` (class 2, a card). A credential field is
- * always sensitive and can never be made public.
+ * without being told (§11.3.1): an `input` the browser renders as a
+ * password field ({@link inputType}: `type=password` in any ASCII case),
+ * or an `autocomplete` of `current-password`, `new-password` or
+ * `one-time-code` (class 1, password), or `cc-*` (class 2, a card). A
+ * credential field is always sensitive and can never be made public
+ * ({@link alwaysSensitive}). It is read afresh at every call, never kept,
+ * so it follows each change of the field's attributes (a password field a
+ * page turns into a text field and back).
  */
 export function credentialClass(
   s: SensitiveState,
@@ -290,8 +389,10 @@ export function isEditingHostOrInside(s: SensitiveState, el: Element): boolean {
 
 /**
  * Whether `el` is a free-text field (§11.3.1): a `textarea`, an editing host
- * of `contenteditable`, or an `input` whose type is absent or one of `text`,
- * `search`, `email`, `tel`, `url`, `password`.
+ * of `contenteditable`, or an `input` the browser renders as one of `text`,
+ * `search`, `email`, `tel`, `url`, `password` ({@link inputType}), which an
+ * absent, unknown or invalid `type` is, `"checkbox "` and `"number\n"`
+ * included.
  */
 export function isFreeTextField(s: SensitiveState, el: Element): boolean {
   const name = localName(el);
@@ -370,15 +471,18 @@ export function fieldOf(s: SensitiveState, target: unknown): Element | null {
 }
 
 /**
- * Whether `el` is sensitive (§11.3.1). In order: a credential field is; then
- * a field a masked keystroke put text into ({@link keystrokeTaints}), which
- * stays sensitive whatever the page declares; then the page's own call
- * (`ct.sensitive(el)` or `ct.public(el)`, the last one made); then the
- * attributes (`data-ct-sensitive` wins over `data-ct-public`); then every
- * free-text field is (fails closed), and nothing else is.
+ * Whether `el` is sensitive (§11.3.1). In order: a credential field is, and
+ * so is an `input` whose type the browser does not render as written and
+ * that may be one ({@link alwaysSensitive}); then a field a masked
+ * keystroke put text into ({@link keystrokeTaints}), which stays sensitive
+ * whatever the page declares; then the page's own call (`ct.sensitive(el)`
+ * or `ct.public(el)`, the last one made); then the attributes
+ * (`data-ct-sensitive` wins over `data-ct-public`); then every free-text
+ * field is (fails closed), and nothing else is. Nothing of it is kept
+ * between calls: each reads the field's attributes as they are then.
  */
 export function isSensitive(s: SensitiveState, el: Element): boolean {
-  if (credentialClass(s, el) !== undefined) return true;
+  if (alwaysSensitive(s, el)) return true;
   if (s.tainted.has(el)) return true;
   const mark = s.marks.get(el);
   if (mark !== undefined) return mark === "sensitive";
@@ -1301,9 +1405,9 @@ export function makeCtApi(
     },
     public(el: Element): Element {
       const e = asElement(w, el, "public");
-      if (credentialClass(s, e) !== undefined) {
+      if (alwaysSensitive(s, e)) {
         throw new TypeError(
-          "ct.public(): a credential field (a password, a one-time code, a card) is always sensitive and cannot be made public",
+          "ct.public(): a credential field (a password, a one-time code, a card), or an input whose type the browser does not render as written and that may be one, is always sensitive and cannot be made public",
         );
       }
       s.marks.set(e, "public");
