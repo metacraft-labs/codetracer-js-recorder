@@ -671,6 +671,53 @@ describe("runNoninterferenceChecks: the checks of one fixture's pair (§11.3.6, 
     });
   });
 
+  it("names a session whose batches carry a secret by the secret it typed, an earlier pair's too", () => {
+    // Every pair is recorded typing X in its first session and Y in its
+    // second (the module comment), and the message names a session by what
+    // it typed. An earlier pair's sessions are neither the last pair's `a`
+    // nor its `b`, so naming a session by which of those it is called the
+    // earlier session that typed X "the session typing Y".
+    const p = conforming();
+    // The session uploaded the secret it typed, as a page that sends its
+    // password field's value would.
+    const leaky = (s: Session) =>
+      withRecording(s, {
+        batches: [...s.recording.batches!, utf8(`{"pass":"${s.secret}"}`)],
+      });
+    const scan = (pair: FixturePair) => checksOf(pair)["no-secret-in-batches"];
+    // The two pairs recorded before the last (at most MAX_ATTEMPTS, 3, are
+    // recorded), in the order the leg keeps them: each pair's X, then its Y.
+    const earlier = [
+      session(X, "4"),
+      session(Y, "3"),
+      session(X, "4"),
+      session(Y, "3"),
+    ];
+    const twice: FixturePair = {
+      ...p,
+      discarded: ["the first pair's difference", "the second pair's"],
+      earlier,
+    };
+    for (const [i, typed] of ["X", "Y", "X", "Y"].entries()) {
+      const one = earlier.map((s, j) => (j === i ? leaky(s) : s));
+      expect(scan({ ...twice, earlier: one }), `earlier[${i}]`).toEqual({
+        name: "no-secret-in-batches",
+        status: "fail",
+        detail: [
+          `a secret occurs in the batches of the session typing ${typed}`,
+        ],
+      });
+    }
+    // The last pair's sessions are named the same way.
+    expect(scan({ ...twice, a: leaky(p.a) }).detail).toEqual([
+      "a secret occurs in the batches of the session typing X",
+    ]);
+    expect(scan({ ...twice, b: leaky(p.b) }).detail).toEqual([
+      "a secret occurs in the batches of the session typing Y",
+    ]);
+    expect(scan(twice).status).toBe("pass");
+  });
+
   it("fails no-secret-in-batches when a session uploaded no batch to scan", () => {
     // Finding no secret in nothing would prove nothing.
     const p = conforming();
