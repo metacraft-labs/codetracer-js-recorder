@@ -526,6 +526,28 @@ const PASSWORDS = ["s3cret-Pw", "h1dden-Qx"] as const;
 const AFTER_SHOW = "Z";
 
 /**
+ * What the visitor types into the public `note` between showing the
+ * password and typing into it again: 32 keystrokes of about a dozen
+ * records each, more than the 256 records after which the recorder's next
+ * macrotask takes a checkpoint (the page reads no clock, so the cadence's
+ * recorded time never advances). So a checkpoint falls between the toggle
+ * and the next `Scrubbed` at `pw`, and replay compares `pw` where only the
+ * `Scrubbed` of the password can have made it sensitive. Its character is
+ * in no secret typed on the page.
+ */
+const BETWEEN = "a".repeat(32);
+
+/**
+ * Show the password as text (`show`), type {@link BETWEEN} into `note`,
+ * then {@link AFTER_SHOW} into `pw`.
+ */
+async function showThenTypeAgain(page: SPage): Promise<void> {
+  await page.click("#show");
+  await page.type("#note", BETWEEN);
+  await page.type("#pw", AFTER_SHOW);
+}
+
+/**
  * Put `password` into `sensitive-taint.html`'s password field `pw` (which
  * the page declares public) by `entry`, show it as text with the page's
  * toggle (`type=text`), type one more character into it, and finish:
@@ -554,19 +576,19 @@ async function enterThenShow(
   } else {
     await page.fill("#pw", password);
   }
-  await page.click("#show");
-  await page.type("#pw", AFTER_SHOW);
+  await showThenTypeAgain(page);
   await page.click("#finish");
 }
 
 /**
  * What a recording of {@link enterThenShow} must hold. Vacuity guards: the
  * toggle ran, the password arrived as `entry` says (the first `input` at
- * `pw`), and the field took it and the character typed after the toggle
- * (its last `Scrubbed` has their length). Then: `pw`'s value is in no
- * `DomEffect`, every printable key and every `data` at it is masked, the
- * character typed once it showed as text included, and the password is in
- * no record.
+ * `pw`), the field took it and the character typed after the toggle (its
+ * last `Scrubbed` has their length), and a checkpoint lies between the
+ * toggle and that character's `keydown` ({@link BETWEEN}). Then: `pw`'s
+ * value is in no `DomEffect`, every printable key and every `data` at it
+ * is masked, the character typed once it showed as text included, and the
+ * password is in no record.
  */
 function expectPasswordStaysMasked(
   records: BoundaryRecord[],
@@ -583,6 +605,15 @@ function expectPasswordStaysMasked(
   expect(scrubbedAt(records, at).at(-1), entry).toMatchObject({
     length: password.length + AFTER_SHOW.length,
   });
+  const shown = inputsAt(records, "path:#show", "click")[0].seq;
+  const next = inputsAt(records, at, "keydown").find((r) => r.seq > shown);
+  expect(next, entry).toBeDefined();
+  expect(
+    records.some(
+      (r) => r.record === "Checkpoint" && r.seq > shown && r.seq < next!.seq,
+    ),
+    entry,
+  ).toBe(true);
   expect(valuesAt(records, at), entry).toEqual([]);
   const downs = inputsAt(records, at, "keydown").map(propsOf);
   expect(downs.at(-1), entry).toMatchObject({ key: "*", code: "Masked" });
@@ -1926,8 +1957,7 @@ describe("sensitive fields that stay sensitive", () => {
         "",
         async (page) => {
           await page.type("#pw", password);
-          await page.click("#show");
-          await page.type("#pw", AFTER_SHOW);
+          await showThenTypeAgain(page);
           await pickExpiry(page);
           await typeNamedNumbers(page);
           await page.click("#finish");
