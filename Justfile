@@ -69,6 +69,15 @@ build-codetracer-test-bins:
       --manifest-path ../codetracer/src/backend-manager/Cargo.toml \
       --target-dir ../codetracer/src/backend-manager/target
 
+# Check that the Repro recipe (repro.nim) builds and tests what `just build`
+# and `just test` do, in both directions: it reads the Justfile and this
+# host's `repro graph default` / `repro graph test` and builds and runs
+# nothing (tests/verify-repro-graph-equivalence.mjs says what it compares).
+# Needs the `repro` CLI, so it is not part of `just test`; CI's reprobuild
+# workflow runs it after `repro build`.
+verify-repro-graph:
+    node tests/verify-repro-graph-equivalence.mjs
+
 # Verify the vendored JS boundary log vectors (tests/boundary/vectors/)
 # against their SHA256SUMS and, when the codetracer sibling is checked out,
 # against the Rust side that writes them (libs/jsbound/vectors). Re-vendor
