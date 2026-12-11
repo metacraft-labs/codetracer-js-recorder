@@ -304,9 +304,10 @@ describe("just build-package npm", () => {
 
   it("packs a package npm publishes, not the private workspace root", () => {
     const manifest = packedManifest(packed());
+    // npm refuses any truthy `private`, not only `true`.
     expect
       .soft(manifest.private, `${written[0]} is private: npm refuses it`)
-      .not.toBe(true);
+      .toBeFalsy();
     expect
       .soft(manifest.workspaces, `${written[0]} is the workspace root`)
       .toBeUndefined();
@@ -325,6 +326,18 @@ describe("just build-package npm", () => {
     // npm runs a bin through its shebang on POSIX and through the shim it
     // writes from that shebang on Windows.
     expect(entry?.toString("utf-8")).toMatch(/^#!\/usr\/bin\/env node\n/);
+  });
+
+  it("ships the licence", () => {
+    // Apache-2.0 section 4(a): a redistribution carries a copy of the
+    // licence. npm packs a LICENSE at the package root whatever `files` says.
+    const licence = packed().get("package/LICENSE");
+    expect(licence, `${written[0]} holds no LICENSE`).toEqual(
+      expect.any(Buffer),
+    );
+    expect(licence?.toString("utf-8")).toBe(
+      fs.readFileSync(path.join(REPO_ROOT, "LICENSE"), "utf-8"),
+    );
   });
 
   it("is what just verify-package npm accepts", async () => {
@@ -484,6 +497,38 @@ describe("scripts/npm-package.mjs", () => {
     expect(verify.stderr).toContain("holds no .tgz");
   });
 
+  it("refuses the recorder package while it depends on private workspace packages", async () => {
+    // The guard publish-npm.yml runs before it uploads. Today the CLI's
+    // dependencies are private workspaces, so the channel fails closed; this
+    // test changes when they are published or bundled.
+    const run = await script("installable");
+    expect(run.status, transcript(run)).not.toBe(0);
+    expect(run.stderr).toMatch(
+      /@codetracer\/instrumenter, a private workspace package npm cannot install/,
+    );
+  });
+
+  it("accepts a package whose runtime dependencies npm can install", async () => {
+    const pkg = cliCopy("installable", (m) => {
+      m.dependencies = { "left-pad": "1.3.0" };
+      m.peerDependencies = { typescript: "*" };
+    });
+    const run = await script("installable", pkg);
+    expect(run.status, transcript(run)).toBe(0);
+  });
+
+  it("refuses a private workspace package named in any runtime dependency field", async () => {
+    for (const field of ["optionalDependencies", "peerDependencies"]) {
+      const pkg = cliCopy(`installable-${field}`, (m) => {
+        m.dependencies = {};
+        m[field] = { "@codetracer/runtime": "*" };
+      });
+      const run = await script("installable", pkg);
+      expect(run.status, `${field}\n${transcript(run)}`).not.toBe(0);
+      expect(run.stderr).toContain(`'s ${field} name @codetracer/runtime`);
+    }
+  });
+
   it("rejects the workspace root's tarball, which the channel once packed", async () => {
     const dist = scratch("root-dist");
     await npmPack(REPO_ROOT, dist);
@@ -526,6 +571,8 @@ describe("publish-npm.yml", () => {
     steps.findIndex((step) => step.some((line) => pattern.test(line)));
   const hasIf = (step: string[]): boolean =>
     step.some((line) => /^\s*(- +)?if:/.test(line));
+  const continuesOnError = (step: string[]): boolean =>
+    step.some((line) => /^\s*(- +)?continue-on-error:/.test(line));
 
   it("builds and verifies the package with the channel's recipes, token or not", () => {
     const build = stepRunning(/\bjust build-package npm\b/);
@@ -535,6 +582,25 @@ describe("publish-npm.yml", () => {
     expect(verify).toBeGreaterThan(build);
     expect(hasIf(steps[build]), steps[build].join("\n")).toBe(false);
     expect(hasIf(steps[verify]), steps[verify].join("\n")).toBe(false);
+  });
+
+  it("publishes only after the checks passed", () => {
+    const verify = stepRunning(/\bjust verify-package npm\b/);
+    const installable = stepRunning(/\bnpm-package\.mjs installable\b/);
+    const publish = stepRunning(/\bnpm publish\b/);
+    expect(installable, "no step runs the installable check").not.toBe(-1);
+    expect(installable).toBeGreaterThan(verify);
+    expect(publish).toBeGreaterThan(installable);
+    for (const at of [verify, installable]) {
+      // A failed check must fail the job, so no later step can upload.
+      expect(hasIf(steps[at]), steps[at].join("\n")).toBe(false);
+      expect(continuesOnError(steps[at]), steps[at].join("\n")).toBe(false);
+    }
+    // Publish runs only on success: no status function lets it run after a
+    // failed check.
+    const condition = steps[publish].join("\n");
+    expect(condition).not.toMatch(/\b(always|failure|cancelled)\s*\(/);
+    expect(continuesOnError(steps[publish]), condition).toBe(false);
   });
 
   it("publishes the tarball it verified, never a pack of the workspace", () => {

@@ -68,6 +68,11 @@ jobs:
           CT_VERIFY_STRICT: '1'
         run: just verify-package npm
 
+      # Fail closed until npm could install what it would upload: the
+      # recorder package depends on private workspace packages, which no
+      # registry holds, and a published version can never be replaced.
+      - name: Check the package can be installed
+        run: node scripts/npm-package.mjs installable
       - name: Publish to npm
         if: ${{ github.event_name == 'push' || inputs.dry_run != true }}
         env:

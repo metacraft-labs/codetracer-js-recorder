@@ -5,6 +5,7 @@
  *
  *   node scripts/npm-package.mjs pack   <dist-dir> [<package-dir>]
  *   node scripts/npm-package.mjs verify <dist-dir> [<package-dir>]
+ *   node scripts/npm-package.mjs installable [<package-dir>]
  *
  * <package-dir> is the package the channel publishes, by default
  * packages/cli (`@codetracer/cli`): the workspace that holds the recorder's
@@ -22,8 +23,9 @@
  * verify fails unless <dist-dir> holds one .tgz, the package's, and
  *        `npm pack --dry-run` of the package matches it: the same name,
  *        version, files and integrity. npm packs deterministically (fixed
- *        mtimes and modes), so a tarball packed from other files, or from
- *        files that have changed since, has another integrity. It also fails
+ *        mtimes; each file's mode is the one on disk, which pack and verify
+ *        read alike), so a tarball packed from other files, or from files
+ *        that have changed since, has another integrity. It also fails
  *        unless npm publishes the package with the recorder's entry point:
  *        the package is not private, and its `codetracer-js-recorder` bin is
  *        one of the files it packs. Those are read from the package, because
@@ -34,6 +36,15 @@
  *        `private` (npm reads it only when it uploads), and
  *        `npm publish --workspace` skips a private workspace with a warning
  *        and exits 0.
+ *
+ * installable fails while a runtime dependency of <package-dir> (its
+ *        `dependencies`, `optionalDependencies` or `peerDependencies`) is a
+ *        private package of this repository's npm workspaces. npm cannot
+ *        install such a dependency from the registry, so a published
+ *        package that names one cannot be installed (E404), and a published
+ *        version can never be published again. publish-npm.yml runs it
+ *        before it uploads, so the channel fails closed until those packages
+ *        are published or bundled; neither pack nor verify checks it.
  *
  * Both run npm offline and without lifecycle scripts: building is `just
  * build`'s job, and verification never installs, uploads or contacts a
@@ -61,7 +72,8 @@ const RECORDER_PACKAGE = path.join(REPO_ROOT, "packages", "cli");
 const ENTRY_POINT = "codetracer-js-recorder";
 
 const USAGE =
-  "usage: node scripts/npm-package.mjs <pack|verify> <dist-dir> [<package-dir>]";
+  "usage: node scripts/npm-package.mjs <pack|verify> <dist-dir> [<package-dir>]\n" +
+  "       node scripts/npm-package.mjs installable [<package-dir>]";
 
 /**
  * Run npm with `args` in `cwd` and return what it printed on stdout; throw,
@@ -163,6 +175,50 @@ function publishProblems(manifest, files) {
     problems.push(
       `the ${ENTRY_POINT} bin, ${packagePath(target)}, is not in the package's files`,
     );
+  }
+  return problems;
+}
+
+/** The runtime dependency fields of a manifest: what npm installs with it. */
+const RUNTIME_DEPENDENCY_FIELDS = [
+  "dependencies",
+  "optionalDependencies",
+  "peerDependencies",
+];
+
+/**
+ * The names of this repository's private workspace packages: the packages
+ * the root manifest's `workspaces` lists whose own manifest is private
+ * (https://docs.npmjs.com/cli/v10/using-npm/workspaces).
+ */
+function privateWorkspacePackages() {
+  const names = new Set();
+  for (const workspace of readManifest(REPO_ROOT).workspaces ?? []) {
+    const manifest = readManifest(path.join(REPO_ROOT, workspace));
+    if (manifest.private) names.add(manifest.name);
+  }
+  return names;
+}
+
+/**
+ * Why npm could not install the package once published: a runtime
+ * dependency it names is a private workspace package, which no registry
+ * holds.
+ */
+function installProblems(manifest) {
+  const name = manifest.name ?? "the package";
+  const unpublished = privateWorkspacePackages();
+  const problems = [];
+  for (const field of RUNTIME_DEPENDENCY_FIELDS) {
+    for (const dependency of Object.keys(manifest[field] ?? {})) {
+      if (unpublished.has(dependency)) {
+        problems.push(
+          `${name}'s ${field} name ${dependency}, a private workspace ` +
+            `package npm cannot install from the registry, so ${name} ` +
+            `could not be installed once published`,
+        );
+      }
+    }
   }
   return problems;
 }
@@ -289,7 +345,29 @@ function verify(distDir, packageDir) {
   return 0;
 }
 
+function installable(packageDir) {
+  const manifest = readManifest(packageDir);
+  const problems = installProblems(manifest);
+  if (problems.length > 0) return fail(problems);
+  console.log(
+    `[installable] ${manifest.name}: no runtime dependency is a private ` +
+      `workspace package`,
+  );
+  return 0;
+}
+
 function main(args) {
+  if (args[0] === "installable") {
+    if (args.length > 2) {
+      console.error(USAGE);
+      return 2;
+    }
+    try {
+      return installable(path.resolve(args[1] ?? RECORDER_PACKAGE));
+    } catch (error) {
+      return fail([error instanceof Error ? error.message : String(error)]);
+    }
+  }
   const [command, distDir, packageDir = RECORDER_PACKAGE, ...extra] = args;
   if (!["pack", "verify"].includes(command) || !distDir || extra.length > 0) {
     console.error(USAGE);
