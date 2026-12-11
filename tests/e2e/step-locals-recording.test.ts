@@ -54,13 +54,20 @@ const FIXTURE = `function compute(a, b) {
 compute(10, 32);
 `;
 
-/** Record `source` through the CLI and decode the container. */
-function recordAndDecode(
+/**
+ * Record `source` through the CLI and decode the container.
+ *
+ * `stdout` is everything the CLI printed: the recorded program's own
+ * output (the CLI runs it with inherited stdio) and then the CLI's
+ * report. A program that fails under the recorder makes the CLI exit
+ * non-zero, which `execFileSync` turns into a thrown error.
+ */
+function recordProgram(
   tmpDir: string,
   filename: string,
   source: string,
   env: Record<string, string> = {},
-): CtFullBundle {
+): { stdout: string; bundle: CtFullBundle } {
   const programPath = path.join(tmpDir, filename);
   fs.writeFileSync(programPath, source);
   const outDir = path.join(tmpDir, "traces");
@@ -80,22 +87,59 @@ function recordAndDecode(
   if (!match) {
     throw new Error(`recorder did not report a trace directory:\n${stdout}`);
   }
-  return ctPrintFull(findCtFile(match[1].trim()));
+  return { stdout, bundle: ctPrintFull(findCtFile(match[1].trim())) };
 }
 
-/** The `(name, value)` pairs recorded on the step at `line`. */
+/** Record `source` through the CLI and decode the container. */
+function recordAndDecode(
+  tmpDir: string,
+  filename: string,
+  source: string,
+  env: Record<string, string> = {},
+): CtFullBundle {
+  return recordProgram(tmpDir, filename, source, env).bundle;
+}
+
+/**
+ * The `(name, value)` pairs recorded on the step at `line`, the
+ * `occurrence`-th time (0-based) that step executed.
+ */
 function varsAtLine(
   bundle: CtFullBundle,
   line: number,
+  occurrence = 0,
 ): Array<[string, CtFullValue]> {
   const steps = bundle.events.filter(
     (e: CtFullEvent): e is Extract<CtFullEvent, { kind: "step" }> =>
       e.kind === "step" && e.line === line,
   );
-  if (steps.length === 0) {
-    throw new Error(`no step recorded on line ${line}`);
+  if (steps.length <= occurrence) {
+    throw new Error(
+      `the step on line ${line} was recorded ${steps.length} time(s), not ${occurrence + 1}`,
+    );
   }
-  return steps[0].vars.map((v) => [v.varname, v.value]);
+  return steps[occurrence].vars.map((v) => [v.varname, v.value]);
+}
+
+/**
+ * The first value recorded for `name` on the `occurrence`-th execution
+ * of the step at `line` — the point-in-time snapshot (see `intAtLine`).
+ */
+function valueAtLine(
+  bundle: CtFullBundle,
+  line: number,
+  name: string,
+  occurrence = 0,
+): CtFullValue {
+  const vars = varsAtLine(bundle, line, occurrence);
+  const match = vars.find(([n]) => n === name);
+  if (!match) {
+    const present = vars.map(([n]) => n);
+    throw new Error(
+      `variable '${name}' not recorded on line ${line}; present: ${present.join(", ") || "(none)"}`,
+    );
+  }
+  return match[1];
 }
 
 /**
@@ -302,5 +346,84 @@ probe(true, 2);
     // The M16a write events still record each binding where it is
     // assigned, so no name disappears from the trace entirely.
     expect(bundle.varnames).toContain("base");
+  });
+});
+
+describe("test_step_locals_temporal_dead_zone_recorded", () => {
+  // The same patterns `tests/transform/step-locals-tdz.test.ts` runs
+  // against the runtime library, recorded through what `record` really
+  // runs: the generated runner, the native addon and the CTFS writer.
+  //
+  // `pick(1)` enters the switch at `case 1`, so `label` (bound in the
+  // whole switch body) was never initialised; `shadow(1)` steps through
+  // its block before the block's own `let x` has run. Before the fix the
+  // capture read both, and the recorded program died with a
+  // ReferenceError the unrecorded one never throws.
+  const PROGRAM = `"use strict";
+function pick(k) {
+  switch (k) {
+    case 0:
+      let label = "zero";
+    case 1:
+      console.log("pick", k);
+      return k;
+  }
+}
+function shadow(x) {
+  if (x) {
+    console.log("enter");
+    let x = 2;
+    return x;
+  }
+}
+pick(0);
+pick(1);
+shadow(1);
+`;
+
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ct-step-locals-tdz-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("records the program without changing what it prints", () => {
+    requireCtPrint();
+    const plainPath = path.join(tmpDir, "plain.js");
+    fs.writeFileSync(plainPath, PROGRAM);
+    const plain = execFileSync(process.execPath, [plainPath], {
+      encoding: "utf-8",
+      timeout: 60000,
+    });
+    expect(plain).toBe("pick 0\npick 1\nenter\n");
+
+    // Throws if the recorded program failed (the CLI exits non-zero).
+    const { stdout } = recordProgram(tmpDir, "tdz.js", PROGRAM);
+    expect(stdout.startsWith(plain)).toBe(true);
+  });
+
+  it("records an uninitialised local as uninitialised, not as a value", () => {
+    requireCtPrint();
+    const { bundle } = recordProgram(tmpDir, "tdz.js", PROGRAM);
+    const uninitialized = { kind: "Raw", r: "<uninitialized>" };
+
+    // Line 7, pick(0): fell through from `case 0`, so `label` is set.
+    expect(valueAtLine(bundle, 7, "label", 0)).toMatchObject({
+      kind: "String",
+      text: "zero",
+    });
+    // Line 7, pick(1): entered at `case 1`, `label` never initialised.
+    expect(valueAtLine(bundle, 7, "label", 1)).toMatchObject(uninitialized);
+
+    // Line 13: `x` is the block's own, before its declaration (line 14).
+    expect(valueAtLine(bundle, 13, "x")).toMatchObject(uninitialized);
+    // Line 15: past the declaration it holds the block's value.
+    expect(intAtLine(bundle, 15, "x")).toBe(2);
+    // Line 12: before the block, `x` is still the parameter.
+    expect(intAtLine(bundle, 12, "x")).toBe(1);
   });
 });
