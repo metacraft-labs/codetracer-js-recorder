@@ -235,7 +235,11 @@ verify-package channel:
         echo "::error::unknown channel '{{channel}}'; JS recorder only supports 'npm'"
         exit 1
     fi
-    if ! compgen -G 'dist/*.tgz' > /dev/null; then
+    # A glob, not `compgen -G`: compgen is a programmable-completion builtin
+    # that a bash built without readline (Nix's default `bash`) lacks.
+    shopt -s nullglob
+    tarballs=(dist/*.tgz)
+    if [ "${#tarballs[@]}" -eq 0 ]; then
         echo "[verify] no .tgz in dist — run \`just build-package npm\` first"
         if [ "${CT_VERIFY_STRICT:-}" = 1 ]; then exit 1; fi
         exit 0
