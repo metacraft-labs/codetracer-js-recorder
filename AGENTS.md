@@ -51,6 +51,14 @@ This is a monorepo managed with npm workspaces:
   (the post-bundle replay build). `bundle-manifest` writes `ct-bundle.json` and
   prints the build hash (`packages/boundary-shim/src/bundle-manifest.ts`).
   Pinned by `tests/integration/deterministic-instrumentation.test.ts`.
+  It is also the package the npm channel publishes: `just build-package npm`
+  packs it into `dist/` (`scripts/npm-package.mjs`), `just verify-package npm`
+  checks that tarball against `npm pack --dry-run` of it and fails on a private
+  package or one without the bin, and `publish-npm.yml` publishes the tarball
+  it verified. Never the repository root, the private workspace root; and never
+  `npm publish --dry-run` or `npm publish --workspace` as the check, since
+  neither fails on a private package. Pinned by
+  `tests/packaging/npm-channel.test.ts`.
 * `packages/{esbuild,rollup,webpack,vite}-plugin` — bundler plugins. Each numbers
   every module in the merged manifest (`ManifestAccumulator`, see below) and
   emits `codetracer.manifest.json` and a source map; the real bundlers (root

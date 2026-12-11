@@ -1,16 +1,21 @@
 name: publish-npm
 
-# Publishes codetracer-js-recorder to npm. Fires on `v*` tag pushes
-# (the primary release path) and also accepts a manual
-# workflow_dispatch (the fallback for manually re-running a single
+# Publishes the JS recorder to npm: the package packages/cli
+# (`@codetracer/cli`), whose `codetracer-js-recorder` bin is the recorder's
+# entry point, never the repository root (the private npm workspace root).
+# Fires on `v*` tag pushes (the primary release path) and also accepts a
+# manual workflow_dispatch (the fallback for manually re-running a single
 # channel after a transient registry outage).
 #
 # Required secrets:
 #   NPM_TOKEN          npm access token with publish permission on
-#                      the `codetracer-js-recorder` package.
+#                      the `@codetracer/cli` package.
 #
-# When NPM_TOKEN is unset the workflow performs a dry-run (npm pack
-# + verification only) without publishing.
+# When NPM_TOKEN is unset the workflow performs a dry-run (build +
+# verification only) without publishing. The verification runs either way,
+# and it is what fails on a package npm would refuse: npm's own dry runs do
+# not (`npm publish --dry-run` never checks `private`, and
+# `npm publish --workspace` skips a private workspace and exits 0).
 
 on:
   push:
@@ -53,13 +58,21 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build
-        run: just build
+      - name: Build package
+        # `just build`, then the recorder package packed into dist/.
+        run: just build-package npm
 
       - name: Verify package
-        run: |
-          npm pack --dry-run
+        # Strict, so that a missing tarball fails rather than skips.
+        env:
+          CT_VERIFY_STRICT: '1'
+        run: just verify-package npm
 
+      # Fail closed until npm could install what it would upload: the
+      # recorder package depends on private workspace packages, which no
+      # registry holds, and a published version can never be replaced.
+      - name: Check the package can be installed
+        run: node scripts/npm-package.mjs installable
       - name: Publish to npm
         if: ${{ github.event_name == 'push' || inputs.dry_run != true }}
         env:
@@ -69,4 +82,5 @@ jobs:
             echo "::warning::NPM_TOKEN not set; skipping publish (dry-run)."
             exit 0
           fi
-          npm publish --access public
+          # The tarball verified above, byte for byte: dist/ holds it alone.
+          npm publish dist/*.tgz --access public
