@@ -210,8 +210,7 @@ describe("read_spans_paths", () => {
       ["trace-1/spans.ct", "trace-2/spans.ct"],
       /holds 2 recordings; name the one to read/,
     ],
-    // What recording two programs into one output directory leaves: every
-    // `record` run writes `trace-1`.
+    // Several containers in one trace directory.
     [
       "two containers in its trace directory",
       ["trace-1/a.ct", "trace-1/b.ct"],

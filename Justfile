@@ -198,8 +198,9 @@ bump-version version:
 # repository root: that is the npm workspace root, which is private (npm
 # refuses to publish it) and holds no entry point. scripts/npm-package.mjs
 # packs and verifies the package, and .github/workflows/publish-npm.yml
-# publishes the tarball it verified. Pinned by
-# tests/packaging/npm-channel.test.ts.
+# publishes the tarball it verified, only after `npm-package.mjs installable`
+# passes (today it fails: the CLI depends on private workspace packages).
+# Pinned by tests/packaging/npm-channel.test.ts.
 
 # Build a release artifact for the given channel.
 # Supported channels: npm

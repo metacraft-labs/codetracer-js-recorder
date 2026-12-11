@@ -55,7 +55,9 @@ This is a monorepo managed with npm workspaces:
   packs it into `dist/` (`scripts/npm-package.mjs`), `just verify-package npm`
   checks that tarball against `npm pack --dry-run` of it and fails on a private
   package or one without the bin, and `publish-npm.yml` publishes the tarball
-  it verified. Never the repository root, the private workspace root; and never
+  it verified, only after `npm-package.mjs installable` passes (today it
+  fails: the CLI depends on private workspace packages). Never the repository
+  root, the private workspace root; and never
   `npm publish --dry-run` or `npm publish --workspace` as the check, since
   neither fails on a private package. Pinned by
   `tests/packaging/npm-channel.test.ts`.

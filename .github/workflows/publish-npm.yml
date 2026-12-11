@@ -16,6 +16,10 @@ name: publish-npm
 # and it is what fails on a package npm would refuse: npm's own dry runs do
 # not (`npm publish --dry-run` never checks `private`, and
 # `npm publish --workspace` skips a private workspace and exits 0).
+#
+# Until the recorder's workspace dependencies can be installed from the
+# registry, `scripts/npm-package.mjs installable` fails every run, dry runs
+# included: the package depends on private workspace packages.
 
 on:
   push:
@@ -73,6 +77,7 @@ jobs:
       # registry holds, and a published version can never be replaced.
       - name: Check the package can be installed
         run: node scripts/npm-package.mjs installable
+
       - name: Publish to npm
         if: ${{ github.event_name == 'push' || inputs.dry_run != true }}
         env:

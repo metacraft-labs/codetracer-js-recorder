@@ -30,7 +30,6 @@ import {
   RECORDER_VERSION,
 } from "@codetracer/instrumenter";
 import type { InstrumentOptions, SiteEntry } from "@codetracer/instrumenter";
-import { expectedFailure } from "../helpers/expected-failure";
 
 const FILE = "/proj/src/app.js";
 
@@ -206,7 +205,8 @@ describe("site positions after what precedes the first statement", () => {
   });
 
   it("reports a statement on an unterminated last line at its own column", () => {
-    // The same line as above, without the final newline: a minified
+    // The line of "reports two statements on one line at their own
+    // columns", without the final newline: a minified
     // bundle, or any file whose last line has no line break.
     const source = "var first = 1; var second = 2;";
     const { manifestSlice } = inst(source);

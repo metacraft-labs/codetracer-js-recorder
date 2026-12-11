@@ -29,7 +29,6 @@ import {
 import { TraceMap, originalPositionFor } from "@jridgewell/trace-mapping";
 import { instrument } from "@codetracer/instrumenter";
 import type { InstrumentResult, SiteEntry } from "@codetracer/instrumenter";
-import { expectedFailure } from "../helpers/expected-failure";
 
 const ORIGINAL = "src/app.ts";
 const ORIGINAL_CONTENT = `const first: number = 1;

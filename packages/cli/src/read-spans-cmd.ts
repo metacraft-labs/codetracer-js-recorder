@@ -97,16 +97,15 @@ export function resolveContainerPath(target: string): string {
     );
   }
 
-  // An output directory. `record` writes a recording into `trace-<n>` under
-  // it, numbered from 1 in each `record` process (`NEXT_HANDLE` and
-  // `trace-{handle}` in crates/recorder_native/src/lib.rs), and the writer
+  // An output directory. `record` writes each recording into a `trace-<n>`
+  // of its own under it, one past the highest already there
+  // (`create_trace_dir` in crates/recorder_native/src/lib.rs), and the writer
   // names the container after the program it recorded (`progBase & ".ct"` in
   // codetracer-trace-format-nim's src/codetracer_trace_writer_ffi.nim), so a
   // recording is a `trace-*` directory holding a container of any name. It
   // is read as if that directory had been named: a `trace.ct` in it is
-  // preferred (above), and otherwise one holding several containers (every
-  // `record` run writes `trace-1`, whatever the program) is refused as
-  // ambiguous.
+  // preferred (above), and otherwise one holding several containers is
+  // refused as ambiguous.
   const traceDirs = fs
     .readdirSync(resolved)
     .filter((name) => name.startsWith("trace-"))
