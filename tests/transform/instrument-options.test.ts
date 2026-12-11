@@ -6,9 +6,11 @@
  *     without JSX, `.tsx` is TypeScript with it);
  *   * every site is reported at the line and column where its statement
  *     starts in the file, whatever precedes the first statement
- *     (indentation, a licence header), and whatever multi-byte characters
- *     precede the statement: columns are UTF-8 byte offsets, like SWC's
- *     spans and the line-length table's counts;
+ *     (indentation, a licence header), on a last line without a line
+ *     break (a minified bundle's only line) as on any other line, and
+ *     whatever multi-byte characters precede the statement: columns are
+ *     UTF-8 byte offsets, like SWC's spans and the line-length table's
+ *     counts;
  *   * the manifest's line-length table counts UTF-8 bytes per line,
  *     including an unterminated last line and nothing after a final
  *     newline;
@@ -166,21 +168,103 @@ describe("site positions after what precedes the first statement", () => {
     ]);
   });
 
-  it("EXPECTED FAILURE: a statement on an unterminated last line keeps its column", () => {
+  it("reports multi-byte text on an unterminated last line at byte columns", () => {
+    // The clamp keeps a last line without a line break whole, and its
+    // positions count UTF-8 bytes like every other line's.
+    const prefix = 'var s = "日本語日本語日本語"; ';
+    const source = `${prefix}var t = 2; var u = 3;`;
+    const { manifestSlice } = inst(source);
+    // Fixture: the text before `var t` is longer in bytes than in UTF-16.
+    expect(positionOf(source, "var t").col).toBe(Buffer.byteLength(prefix));
+    expect(stepPositions(manifestSlice.sites)).toEqual([
+      { line: 1, col: 0 },
+      positionOf(source, "var t"),
+      positionOf(source, "var u"),
+    ]);
+  });
+
+  it("keeps every site of an unterminated last line inside the line-length table", () => {
+    // What the clamp promises: every site of a last line without a line
+    // break, a function's implicit return at the very end of the file
+    // included, names a column the line has (`ManifestSlice.lineLengths`).
+    // SWC's spans end inside the source, so the clamp's upper side is a
+    // guard this test does not reach; it pins the property, not the guard.
+    const first = 'var s = "日本語";';
+    const last = "function h() { var t = 1; }";
+    const { manifestSlice } = inst(`${first}\n${last}`);
+    const table = manifestSlice.lineLengths?.[FILE];
+    expect(table).toEqual([Buffer.byteLength(first), Buffer.byteLength(last)]);
+    expect(manifestSlice.sites.some((s) => s.line === 2)).toBe(true);
+    for (const site of manifestSlice.sites) {
+      expect(site.line, JSON.stringify(site)).toBeLessThanOrEqual(
+        table!.length,
+      );
+      expect(site.col, JSON.stringify(site)).toBeLessThanOrEqual(
+        table![site.line - 1],
+      );
+    }
+  });
+
+  it("reports a statement on an unterminated last line at its own column", () => {
     // The same line as above, without the final newline: a minified
     // bundle, or any file whose last line has no line break.
     const source = "var first = 1; var second = 2;";
     const { manifestSlice } = inst(source);
-    // Fixture: both statements get a step on line 1.
-    expect(stepPositions(manifestSlice.sites).map((p) => p.line)).toEqual([
-      1, 1,
+    expect(stepPositions(manifestSlice.sites)).toEqual([
+      { line: 1, col: 0 },
+      { line: 1, col: 15 },
     ]);
-    expectedFailure("the second statement is reported at column 15", () => {
-      expect(stepPositions(manifestSlice.sites)).toEqual([
-        { line: 1, col: 0 },
-        { line: 1, col: 15 },
-      ]);
+  });
+});
+
+describe("site positions on a last line without a line break", () => {
+  // The last line of a minified bundle (all its code on that one line), or
+  // of any file saved without a final newline. Its sites used to be
+  // reported at column 0, all of them: `LineColMapper.resolve` clamped
+  // every position to the start of the file's last line.
+  const SOURCES: [string, string, string[]][] = [
+    [
+      "the only line, as in a minified bundle",
+      "var first = 1; var second = 2; var third = 3;",
+      ["var first", "var second", "var third"],
+    ],
+    [
+      "the last of several lines",
+      "var first = 1;\nvar second = 2; var third = 3;",
+      ["var first", "var second", "var third"],
+    ],
+    [
+      "an indented last line",
+      "var first = 1;\n\t  var second = 2;",
+      ["var first", "var second"],
+    ],
+    [
+      "a last line after CRLF line ends",
+      "var first = 1;\r\n  var second = 2; var third = 3;",
+      ["var first", "var second", "var third"],
+    ],
+  ];
+
+  for (const [what, source, statements] of SOURCES) {
+    it(`reports each statement where it starts, on ${what}`, () => {
+      expect(stepPositions(inst(source).manifestSlice.sites)).toEqual(
+        statements.map((statement) => positionOf(source, statement)),
+      );
     });
+  }
+
+  it("reports every site and function where it does with a final newline", () => {
+    // Steps, writes, calls and returns, among them the implicit return of
+    // `h`, whose body closes the file: its span ends at the end of the
+    // source, a position on the last line too.
+    const source =
+      "function f(x) { var y = x + 1; return y; } f(1); var z = f(2); function h() { z = f(3); }";
+    const unterminated = inst(source).manifestSlice;
+    const terminated = inst(`${source}\n`).manifestSlice;
+    // Vacuity guard: with the newline, the sites reach the end of the line.
+    expect(Math.max(...terminated.sites.map((s) => s.col))).toBe(source.length);
+    expect(unterminated.sites).toEqual(terminated.sites);
+    expect(unterminated.functions).toEqual(terminated.functions);
   });
 });
 
@@ -344,16 +428,23 @@ f(1);
   }
 
   it("ignores a maxStepLocals option that is not a positive number", () => {
-    withEnv({ CODETRACER_JS_MAX_STEP_LOCALS: undefined }, () => {
+    // Under a cap of one from the environment: an ignored option leaves
+    // that cap, while an accepted one would capture both locals (Infinity)
+    // or none.
+    withEnv({ CODETRACER_JS_MAX_STEP_LOCALS: "1" }, () => {
       for (const maxStepLocals of [0, -1, Number.NaN, Infinity]) {
-        expect(capturedAtReturn({ maxStepLocals })).toEqual(["a", "b"]);
+        expect(
+          capturedAtReturn({ maxStepLocals }),
+          String(maxStepLocals),
+        ).toEqual(["a"]);
       }
     });
   });
 
   it("lets the maxStepLocals option override the environment", () => {
-    withEnv({ CODETRACER_JS_MAX_STEP_LOCALS: "0" }, () =>
-      expect(capturedAtReturn({ maxStepLocals: 1 })).toEqual(["a"]),
+    // A valid cap in the environment, so that only precedence decides.
+    withEnv({ CODETRACER_JS_MAX_STEP_LOCALS: "1" }, () =>
+      expect(capturedAtReturn({ maxStepLocals: 2 })).toEqual(["a", "b"]),
     );
   });
 });

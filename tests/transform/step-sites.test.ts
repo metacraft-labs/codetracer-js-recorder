@@ -7,11 +7,15 @@
  * `isExecutableStatement` in `packages/instrumenter/src/visitor.ts`):
  * an empty statement does nothing, and a TypeScript interface or type
  * alias is erased before the program runs. A step on either would stop
- * the debugger on a line where nothing happens.
+ * the debugger on a line where nothing happens. That holds for the forms
+ * pinned below; an exported interface or type alias, an ambient
+ * declaration and a function overload signature are erased too but still
+ * get a module-level step (the EXPECTED FAILURE tests at the end).
  */
 
 import { describe, it, expect } from "vitest";
 import { instrument } from "@codetracer/instrumenter";
+import { expectedFailure } from "../helpers/expected-failure";
 
 /** The lines holding a step site, ascending. */
 function stepLines(code: string, filename = "test.js"): number[] {
@@ -193,4 +197,35 @@ describe("statements inside a default export get steps", () => {
 `;
     expect(stepLines(code)).toEqual([1, 2, 3]);
   });
+});
+
+describe("erased TypeScript forms that still get a module-level step", () => {
+  // `isExecutableModuleItem` looks only at a module item's own type, so an
+  // `export` wrapper, `declare` or a body-less overload hides the erased
+  // declaration from it.
+  const FORMS: [string, string, number[]][] = [
+    [
+      "an exported interface",
+      "export interface Shape {\n  area(): number;\n}\n",
+      [4],
+    ],
+    ["an exported type alias", "export type Id = string;\n", [2]],
+    ["an ambient declaration", "declare const ambient: number;\n", [2]],
+    [
+      "a function overload signature",
+      "function f(x: string): void;\nfunction f(x: unknown): void {}\n",
+      [2, 3],
+    ],
+  ];
+  for (const [what, declaration, expected] of FORMS) {
+    it(`EXPECTED FAILURE: skips ${what}`, () => {
+      const code = `${declaration}const unit = 1;\n`;
+      const lines = stepLines(code, "test.ts");
+      // Fixture: the statement after the declaration gets its step.
+      expect(lines).toContain(expected[expected.length - 1]);
+      expectedFailure(`${what} gets no step`, () => {
+        expect(lines).toEqual(expected);
+      });
+    });
+  }
 });

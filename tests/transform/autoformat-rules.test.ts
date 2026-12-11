@@ -104,10 +104,10 @@ describe("looksMinified", () => {
   });
 
   it("uses the documented default threshold", () => {
-    expect(looksMinified("x".repeat(DEFAULT_MINIFIED_THRESHOLD))).toBe(false);
-    expect(looksMinified("x".repeat(DEFAULT_MINIFIED_THRESHOLD + 1))).toBe(
-      true,
-    );
+    // 500 characters, as `DEFAULT_MINIFIED_THRESHOLD`'s documentation says.
+    expect(DEFAULT_MINIFIED_THRESHOLD).toBe(500);
+    expect(looksMinified("x".repeat(500))).toBe(false);
+    expect(looksMinified("x".repeat(501))).toBe(true);
   });
 });
 
@@ -135,12 +135,19 @@ describe("the CT_AUTOFORMAT switches", () => {
     // Short lines: not minified under the default threshold, minified
     // under any threshold below ten characters.
     const source = "var x = 1;\nvar y = 2;\n";
+    // A line over the default threshold that prettier cannot break up: with
+    // the default threshold in force it is minified, which a threshold read
+    // as NaN or as a huge number would hide.
+    const long = `// ${"x".repeat(DEFAULT_MINIFIED_THRESHOLD + 50)}`;
     for (const value of ["0", "-5", "many"]) {
-      withEnv({ CT_AUTOFORMAT_THRESHOLD: value }, () =>
+      withEnv({ CT_AUTOFORMAT_THRESHOLD: value }, () => {
         expect(tryAutoformat(source, "short.js", { enabled: true }).kind).toBe(
           "not-minified",
-        ),
-      );
+        );
+        expect(tryAutoformat(long, "long.js", { enabled: true }).kind).toBe(
+          "no-change",
+        );
+      });
     }
   });
 
@@ -189,19 +196,24 @@ describe("tryAutoformat", () => {
   // default threshold.
   const LONG_LINE = `// ${"x".repeat(DEFAULT_MINIFIED_THRESHOLD + 50)}`;
 
+  // Both under the default threshold, whatever the shell exports.
   it("reports no change when prettier adds no line", () => {
-    expect(looksMinified(LONG_LINE)).toBe(true);
-    for (const source of [LONG_LINE, `${LONG_LINE}\n`]) {
-      expect(tryAutoformat(source, "blob.js", { enabled: true }).kind).toBe(
-        "no-change",
-      );
-    }
+    withEnv({ CT_AUTOFORMAT_THRESHOLD: undefined }, () => {
+      expect(looksMinified(LONG_LINE)).toBe(true);
+      for (const source of [LONG_LINE, `${LONG_LINE}\n`]) {
+        expect(tryAutoformat(source, "blob.js", { enabled: true }).kind).toBe(
+          "no-change",
+        );
+      }
+    });
   });
 
   it("reports a source prettier cannot parse as a tool error", () => {
-    const source = `function (${"a,".repeat(DEFAULT_MINIFIED_THRESHOLD)}`;
-    const outcome = tryAutoformat(source, "broken.min.js", { enabled: true });
-    expect(outcome.kind).toBe("tool-error");
+    withEnv({ CT_AUTOFORMAT_THRESHOLD: undefined }, () => {
+      const source = `function (${"a,".repeat(DEFAULT_MINIFIED_THRESHOLD)}`;
+      const outcome = tryAutoformat(source, "broken.min.js", { enabled: true });
+      expect(outcome.kind).toBe("tool-error");
+    });
   });
 });
 
