@@ -477,6 +477,21 @@ describe("the declaration check (level 1)", () => {
     ).toEqual(['capabilities lacks "inject"']);
   });
 
+  // The names are literals: a loop over REQUIRED_CAPABILITIES would follow
+  // a mutant that drops one of them.
+  it.each(["input", "targets", "inject", "checkpoint"])(
+    "refuses capabilities without %s",
+    (name) => {
+      const caps = CAPS.filter((c) => c !== name);
+      expect(
+        declared(
+          { capabilities: caps },
+          { capabilities: JSON.stringify(caps) },
+        ),
+      ).toEqual([`capabilities lacks "${name}"`]);
+    },
+  );
+
   it("requires the record hooks stop and resolveTarget", () => {
     // chk-decl-stop, chk-decl-resolve
     expect(declared({ hasStop: false })).toEqual([
@@ -942,6 +957,53 @@ describe("the checkpoints check", () => {
     expect(problems(levelZeroRun, "checkpoints")).toEqual([
       `the final checkpoint's dom-v1 is ${DOM}, the document's is ${OTHER_DOM}`,
     ]);
+  });
+
+  it("holds the last checkpoint to the document, not the first", () => {
+    // chk-cp-final with a mid-session checkpoint, due by time as in the
+    // mid-session test below: the final state is the last checkpoint's.
+    const longRunning = { midSessionCheckpoint: true };
+    const body = (
+      cp: (fields?: Fields) => BoundaryRecord,
+      first: Fields,
+      last: Fields,
+    ) => [
+      task(1n, 1),
+      clock(1000),
+      task(3n, 1),
+      clock(3000),
+      cp(first),
+      domEffect(),
+      task(2n, 5),
+      input(2n),
+      cp({ ordinal: 1, ...last }),
+    ];
+    const atOne = (first: Fields, last: Fields) =>
+      problems(
+        levelOne({
+          records: session(body(checkpoint, first, last)),
+          fixture: longRunning,
+        }),
+        "checkpoints",
+      );
+    expect(atOne({}, { dom_digest: OTHER_DOM })).toEqual([
+      `the final checkpoint's dom-v1 is ${OTHER_DOM}, the document's is ${DOM}`,
+    ]);
+    // Control: only the mid-session checkpoint differs from the document.
+    expect(atOne({ dom_digest: OTHER_DOM }, {})).toEqual([]);
+    // Level 0 holds the last checkpoint's state_hash to the document.
+    const atZero = (first: Fields, last: Fields) =>
+      problems(
+        levelZero({
+          records: session(body(domCheckpoint, first, last), LEVEL0_HEADER),
+          fixture: longRunning,
+        }),
+        "checkpoints",
+      );
+    expect(atZero({}, { state_hash: OTHER_DOM })).toEqual([
+      `the final checkpoint's dom-v1 is ${OTHER_DOM}, the document's is ${DOM}`,
+    ]);
+    expect(atZero({ state_hash: OTHER_DOM }, {})).toEqual([]);
   });
 
   it("refuses a log with no checkpoint", () => {

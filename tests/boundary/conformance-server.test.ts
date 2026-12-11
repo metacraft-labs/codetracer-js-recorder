@@ -490,18 +490,14 @@ describe("the conformance harness's server: its routes", () => {
     expect(requested).toBe(false);
 
     // The first request for the gate resolves gateRequested, and is held:
-    // the server has it, and has not answered it.
-    let answered = false;
-    const held = get(gate).then((answer) => {
-      answered = true;
-      return answer;
-    });
+    // the server has it open (activity() below; no client-side check could
+    // tell a held request from one whose answer is still in flight).
+    const held = get(gate);
     // Awaited below; should the test fail first, its rejection when the
     // server closes must not also go unhandled.
     held.catch(() => undefined);
     await server.gateRequested;
     await settle();
-    expect(answered).toBe(false);
     expect(server.activity()).toContain(`GET ${ROUTES.hydrateGate} (open `);
 
     // The release answers it.

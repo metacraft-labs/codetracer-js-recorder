@@ -623,10 +623,52 @@ describe("runNoninterferenceChecks: the checks of one fixture's pair (§11.3.6, 
     };
     const got = checksOf(again)["no-secret-in-batches"];
     expect(got.status).toBe("fail");
+    // Only the prefix: the check labels an earlier pair's session by
+    // identity with this pair's X session (`s === a`), so this session,
+    // which typed X, is reported as typing Y. That mislabel is a separate
+    // fix in noninterference.ts.
     expect(got.detail).toEqual([
       expect.stringMatching(/^a secret occurs in the batches of the session/),
     ]);
     expect(checksOf(p)["no-secret-in-batches"].status).toBe("pass");
+  });
+
+  it("finds a session's own secret in its batches, for either secret", () => {
+    // The likeliest leak: a session uploads the password it typed itself.
+    const p = conforming();
+    const ownX = withRecording(p.a, {
+      batches: [upload("4"), utf8(`{"pass":"${X}"}`)],
+    });
+    expect(checksOf({ ...p, a: ownX })["no-secret-in-batches"]).toEqual({
+      name: "no-secret-in-batches",
+      status: "fail",
+      detail: ["a secret occurs in the batches of the session typing X"],
+    });
+    const ownY = withRecording(p.b, {
+      batches: [upload("3"), utf8(`{"pass":"${Y}"}`)],
+    });
+    expect(checksOf({ ...p, b: ownY })["no-secret-in-batches"]).toEqual({
+      name: "no-secret-in-batches",
+      status: "fail",
+      detail: ["a secret occurs in the batches of the session typing Y"],
+    });
+  });
+
+  it("scans every session of the earlier pairs, not only the first", () => {
+    const p = conforming();
+    const leaked = withRecording(session(Y, "3"), {
+      batches: [upload("3"), utf8(`{"pass":"${Y}"}`)],
+    });
+    const again: FixturePair = {
+      ...p,
+      discarded: ["the first pair's difference"],
+      earlier: [session(X, "4"), leaked],
+    };
+    expect(checksOf(again)["no-secret-in-batches"]).toEqual({
+      name: "no-secret-in-batches",
+      status: "fail",
+      detail: ["a secret occurs in the batches of the session typing Y"],
+    });
   });
 
   it("fails no-secret-in-batches when a session uploaded no batch to scan", () => {

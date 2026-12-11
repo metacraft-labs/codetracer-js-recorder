@@ -30,6 +30,7 @@ import {
   type ReferenceDefects,
   buildGenericFixtures,
   buildReferenceFixtures,
+  DEFAULT_SECRETS,
   fixtureNamed,
   loadPlaywright,
   PROBE_PATH,
@@ -293,7 +294,11 @@ describe("the harness's interaction problems", () => {
 
 describe("the suite builds' leakRawRead falsifier", () => {
   /** The paths of the requests the login fixture's recording logged with `?first=`. */
-  async function leakRequests(build: string, level: 0 | 1): Promise<string[]> {
+  async function leakRequests(
+    build: string,
+    level: 0 | 1,
+    secret: string = DEFAULT_SECRETS[0],
+  ): Promise<string[]> {
     const recording = await recordPage(
       browser,
       build,
@@ -302,6 +307,7 @@ describe("the suite builds' leakRawRead falsifier", () => {
       false,
       probeSource,
       STEP_MS,
+      { secret },
     );
     expect(recording.interactionProblems).toEqual([]);
     expect(recording.log).toBeDefined();
@@ -328,6 +334,15 @@ describe("the suite builds' leakRawRead falsifier", () => {
       ]);
       expect(await leakRequests(leakyReference, 1)).toEqual(leak);
       expect(await leakRequests(leakyGeneric, 0)).toEqual(leak);
+      // The second secret starts with "a": the request follows the secret,
+      // it is not a fixed one.
+      const other = [`${ROUTES.items}?first=b`];
+      expect(await leakRequests(leakyReference, 1, DEFAULT_SECRETS[1])).toEqual(
+        other,
+      );
+      expect(await leakRequests(leakyGeneric, 0, DEFAULT_SECRETS[1])).toEqual(
+        other,
+      );
       // Negative controls: the same builds without the option.
       expect(await leakRequests(reference, 1)).toEqual([]);
       expect(await leakRequests(generic, 0)).toEqual([]);

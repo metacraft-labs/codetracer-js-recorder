@@ -208,6 +208,16 @@ describe("checkBatches: what the batches name (§9.8)", () => {
     ]);
   });
 
+  it("requires the Header to name the envelope's build", () => {
+    const records = renumber([
+      { ...header(), build_hash: OTHER_BUILD },
+      ...SESSION_RECORDS.slice(1),
+    ]);
+    expect(problemsOf(bodies(cut(records, 4, 7)))).toEqual([
+      `the Header names session ${SESSION} build ${OTHER_BUILD}, the envelope ${SESSION} ${BUILD}`,
+    ]);
+  });
+
   it("requires every batch to name the first batch's session and build", () => {
     expect(
       problemsOf(
@@ -228,6 +238,10 @@ describe("checkBatches: what the batches name (§9.8)", () => {
   it("refuses a Header or an Env after the first batch", () => {
     const withEnv = [THREE[0], [env, ...THREE[1]], THREE[2]];
     expect(problemsOf(bodies(withEnv))).toEqual([
+      "batch_seq 1 carries a Header or Env, which only the first batch may",
+    ]);
+    const withHeader = [THREE[0], [header(), ...THREE[1]], THREE[2]];
+    expect(problemsOf(bodies(withHeader))).toEqual([
       "batch_seq 1 carries a Header or Env, which only the first batch may",
     ]);
   });

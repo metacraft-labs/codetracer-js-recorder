@@ -174,6 +174,38 @@ describe("the ct-boundary-conformance command's usage", () => {
     }
   });
 
+  it("conformance_cli_refuses_a_level_other_than_0_or_1", () => {
+    expect(usageError(["record", "--build", missing, "--level", "2"])).toBe(
+      '--level "2" is not 0 or 1',
+    );
+    // Negative control: 1 is taken, and parsing goes on to the line's next
+    // problem, the unknown fixture.
+    const control = ["record", "--build", missing, "--level", "1"];
+    expect(usageError([...control, "--fixture", "nope"])).toBe(
+      'no fixture named "nope"',
+    );
+  });
+
+  it("conformance_cli_requires_a_build", () => {
+    expect(usageError(["record", "--level", "0"])).toBe("--build is required");
+    // Negative control: with a build, parsing goes on to the missing --level.
+    expect(usageError(["record", "--build", missing])).toBe(
+      "--level is required",
+    );
+  });
+
+  it("conformance_cli_refuses_an_unknown_fixture", () => {
+    expect(usageError(line("record", "--fixture", "nope"))).toBe(
+      'no fixture named "nope"',
+    );
+    // Negative control: a known fixture is taken, and parsing goes on to the
+    // line's next problem, the lone secret.
+    const known = ["--fixture", "sensitive-login", "--secret-a", "Ab3@ex.com"];
+    expect(usageError(line("noninterference", ...known))).toBe(
+      "--secret-a and --secret-b go together",
+    );
+  });
+
   it("conformance_cli_refuses_one_secret_without_the_other", () => {
     for (const flag of ["--secret-a", "--secret-b"]) {
       const alone = line("noninterference", flag, "Ab3@ex.com");
