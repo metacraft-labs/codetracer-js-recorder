@@ -181,10 +181,12 @@ describe("checkInstrumentedBuild", () => {
     const { merged } = instrumentBuild({ "app.js": "var a = 1;\n" });
     writeFiles({
       [MANIFEST_FILE_NAME]: manifestFileContents(merged),
+      "app.js": `var a = 1;\n${recorderVersionDeclaration("0.0.0-js")}\n`,
       "esm.mjs": `export const x = 1;\n${recorderVersionDeclaration("0.0.1-esm")}\n`,
       "lib/cjs.cjs": `module.exports = 1;\n${recorderVersionDeclaration("0.0.2-cjs")}\n`,
     });
     expect(checkInstrumentedBuild(dir)).toEqual([
+      { file: "app.js", declared: "0.0.0-js" },
       { file: "esm.mjs", declared: "0.0.1-esm" },
       { file: "lib/cjs.cjs", declared: "0.0.2-cjs" },
     ]);
