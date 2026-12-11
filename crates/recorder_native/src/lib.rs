@@ -1144,11 +1144,14 @@ fn new_recorder_state(
 /// recordings: every `record` run is a new process, whose first handle is 1.
 /// Numbering past the highest entry, not into the first gap, keeps the
 /// numbers in the order the recordings were made when an earlier one has
-/// been deleted.  `create_dir` fails when the name is taken, so two
-/// recorders that start at once in the same output directory each claim a
-/// number of their own.
+/// been deleted.  `create_dir` fails when the name is taken (an atomic
+/// `mkdir`: https://doc.rust-lang.org/std/fs/fn.create_dir.html,
+/// https://pubs.opengroup.org/onlinepubs/9799919799/functions/mkdir.html),
+/// so two recorders that start at once in the same output directory each
+/// claim a number of their own.
 fn create_trace_dir(out_dir: &Path) -> std::io::Result<PathBuf> {
-    fs::create_dir_all(out_dir)?;
+    fs::create_dir_all(out_dir)
+        .map_err(|e| io_context(e, "cannot create the output directory", out_dir))?;
     // An empty `out_dir` is the working directory, where `join` below puts
     // the trace directory, so that is the directory to look in.
     let listed = if out_dir.as_os_str().is_empty() {
@@ -1156,19 +1159,21 @@ fn create_trace_dir(out_dir: &Path) -> std::io::Result<PathBuf> {
     } else {
         out_dir
     };
-    let mut n: u64 = 0;
-    // An entry that cannot be read is skipped: the scan only picks where to
-    // start, and `create_dir` below never takes a name that exists.
-    for entry in fs::read_dir(listed)?.flatten() {
-        let taken = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_prefix("trace-"))
-            .and_then(|number| number.parse::<u64>().ok());
-        if let Some(taken) = taken {
-            n = n.max(taken);
+    // The scan only picks where the search starts. A listing that fails (an
+    // output directory the recorder may write into but not list, such as a
+    // drop box) or ends early at an entry it cannot read (std stops a
+    // listing at its first error) starts it lower, never at a taken name:
+    // `create_dir` below never takes a name that exists, and moves on.
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(listed) {
+        for entry in entries {
+            match entry {
+                Ok(entry) => names.push(entry.file_name()),
+                Err(_) => break,
+            }
         }
     }
+    let mut n = highest_trace_number(&names);
     loop {
         n = n.checked_add(1).ok_or_else(|| {
             std::io::Error::other(format!(
@@ -1179,11 +1184,31 @@ fn create_trace_dir(out_dir: &Path) -> std::io::Result<PathBuf> {
         let trace_dir = out_dir.join(format!("trace-{n}"));
         match fs::create_dir(&trace_dir) {
             Ok(()) => return Ok(trace_dir),
-            // Another recorder claimed this number after the scan.
+            // Another recorder claimed this number after the scan, or the
+            // scan did not see it.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(io_context(e, "cannot create", &trace_dir)),
         }
     }
+}
+
+/// The highest `n` among `names` of the form `trace-<n>`, directories and
+/// files alike (either takes the name), or 0 when there is none.
+fn highest_trace_number(names: &[std::ffi::OsString]) -> u64 {
+    names
+        .iter()
+        .filter_map(|name| {
+            name.to_str()
+                .and_then(|name| name.strip_prefix("trace-"))
+                .and_then(|number| number.parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// `e`, of the same kind, with what failed and where in front of its message.
+fn io_context(e: std::io::Error, failed: &str, path: &Path) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{failed} {}: {e}", path.display()))
 }
 
 #[napi]
@@ -2986,6 +3011,84 @@ mod trace_dir_tests {
         }
         assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-5"));
         assert_eq!(fs::read(out.join("trace-4")).unwrap(), b"not a recording");
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn counts_a_file_and_leaves_gaps_below_the_highest() {
+        // Every entry has a gap above it, so no later `create_dir` retry can
+        // make up for a scan that missed one; the highest is a file.
+        let out = scratch_dir("gaps");
+        fs::create_dir(out.join("trace-1")).unwrap();
+        fs::create_dir(out.join("trace-3")).unwrap();
+        fs::write(out.join("trace-7"), b"not a recording").unwrap();
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-8"));
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn takes_the_highest_number_wherever_it_is_listed() {
+        let names = |list: &[&str]| -> Vec<std::ffi::OsString> {
+            list.iter().map(std::ffi::OsString::from).collect()
+        };
+        for order in [
+            ["trace-7", "trace-2", "trace-x", "trace-3"],
+            ["trace-2", "trace-7", "trace-x", "trace-3"],
+            ["trace-2", "trace-3", "trace-x", "trace-7"],
+        ] {
+            assert_eq!(highest_trace_number(&names(&order)), 7, "{order:?}");
+        }
+        assert_eq!(
+            highest_trace_number(&names(&["9", "trace-", "traces-4"])),
+            0
+        );
+    }
+
+    #[test]
+    fn gives_recorders_that_start_at_once_a_directory_each() {
+        const RECORDERS: usize = 8;
+        for round in 0..50 {
+            let out = scratch_dir(&format!("race-{round}"));
+            let start = std::sync::Arc::new(std::sync::Barrier::new(RECORDERS));
+            let claimed: Vec<PathBuf> = (0..RECORDERS)
+                .map(|_| {
+                    let (out, start) = (out.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        create_trace_dir(&out).expect("a trace directory")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|recorder| recorder.join().expect("the recorder thread"))
+                .collect();
+            let mut got: Vec<PathBuf> = claimed.clone();
+            got.sort();
+            got.dedup();
+            assert_eq!(got.len(), RECORDERS, "round {round}: {claimed:?}");
+            let mut want: Vec<PathBuf> = (1..=RECORDERS)
+                .map(|n| out.join(format!("trace-{n}")))
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "round {round}");
+            fs::remove_dir_all(&out).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn numbers_into_an_output_directory_it_cannot_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let out = scratch_dir("unlistable");
+        fs::create_dir(out.join("trace-1")).unwrap();
+        // Writable and searchable but not readable, like a drop box.
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o300)).unwrap();
+        // A user who ignores permissions (root) can still list it: nothing
+        // to check then.
+        if fs::read_dir(&out).is_err() {
+            assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-2"));
+        }
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(&out).unwrap();
     }
 

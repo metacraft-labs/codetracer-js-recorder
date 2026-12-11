@@ -57,6 +57,11 @@ ct-print --summary /path/to/traces/trace-1/<program>.ct
 
 ## Output directory structure
 
+Each recording is written to a `trace-<N>` directory of its own, `N` one
+past the highest `trace-<N>` already in `<out-dir>`; earlier recordings are
+kept. `record` prints the directory after "Trace written to:" (a plain
+listing sorts `trace-10` before `trace-9`).
+
 ```
 <out-dir>/
   trace-<N>/
