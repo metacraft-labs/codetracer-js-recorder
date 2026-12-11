@@ -115,6 +115,27 @@ const DEFAULT_MAX_SIZE = 100;
  */
 export const DEFAULT_STEP_LOCALS_MAX_SIZE = 32;
 
+/**
+ * M37: what a step records for a local whose declaration has not run —
+ * a `let`/`const` in its temporal dead zone.
+ *
+ * Reading such a binding throws a `ReferenceError`, so the instrumenter
+ * never reads it: it leaves a *hole* in that local's slot of the step's
+ * locals array instead (`mkStepLocalsArray` in
+ * `packages/instrumenter/src/visitor.ts`).  A hole is told apart from a
+ * slot that holds `undefined` with `in`, so a binding that is
+ * initialised to `undefined` is still recorded as `None`.  It is a `Raw`
+ * value because the trace format has no "uninitialised" kind; the text
+ * is what the State panel shows.
+ *
+ * `generateRunner()` in `packages/cli/src/record-cmd.ts` bakes the same
+ * value into the runner it generates.
+ */
+export const UNINITIALIZED_LOCAL: Readonly<EncodedValue> = Object.freeze({
+  value: "<uninitialized>",
+  typeKind: "Raw",
+});
+
 /** Resolve the per-step breadth budget from the environment, once. */
 function readStepLocalsMaxSize(): number {
   const raw = process.env.CODETRACER_JS_STEP_LOCALS_MAX_SIZE;
@@ -890,7 +911,12 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         if (locals !== undefined && locals.length > 0) {
           encoded = new Array(locals.length);
           for (let i = 0; i < locals.length; i++) {
-            encoded[i] = encodeValue(locals[i], stepLocalsEncodeOptions);
+            // A hole is a local the instrumenter did not read because its
+            // declaration has not run (see UNINITIALIZED_LOCAL).
+            encoded[i] =
+              i in locals
+                ? encodeValue(locals[i], stepLocalsEncodeOptions)
+                : UNINITIALIZED_LOCAL;
           }
         }
         buffer.push(

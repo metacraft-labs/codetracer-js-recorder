@@ -38,7 +38,10 @@ import {
 // The generated runner re-implements the runtime inline (it must be a
 // dependency-free CommonJS script), but the *budgets* it encodes with
 // are imported from the real runtime so the two cannot drift.
-import { DEFAULT_STEP_LOCALS_MAX_SIZE } from "@codetracer/runtime";
+import {
+  DEFAULT_STEP_LOCALS_MAX_SIZE,
+  UNINITIALIZED_LOCAL,
+} from "@codetracer/runtime";
 import type {
   ManifestSlice,
   FilterOptions,
@@ -353,6 +356,11 @@ var DEFAULT_MAX_SIZE = 100;
 // sync with DEFAULT_STEP_LOCALS_MAX_SIZE in packages/runtime/src/runtime.ts
 // and resolved from the same environment variable.
 var STEP_LOCALS_MAX_SIZE = ${JSON.stringify(opts.stepLocalsMaxSize)};
+// M37: what a step records for a local the instrumenter left as a hole in
+// the locals array because its declaration has not run (a let/const in its
+// temporal dead zone). UNINITIALIZED_LOCAL in packages/runtime/src/runtime.ts,
+// baked in here so the two runtimes cannot drift.
+var UNINITIALIZED_LOCAL = ${JSON.stringify(UNINITIALIZED_LOCAL)};
 
 // \`maxSize\` is the per-collection breadth budget.  It is a parameter
 // rather than a constant because the M37 per-step visible-locals
@@ -576,7 +584,10 @@ globalThis.__ct = {
       if (locals !== undefined && locals.length > 0) {
         encodedLocals = new Array(locals.length);
         for (var i = 0; i < locals.length; i++) {
-          encodedLocals[i] = encodeValue(locals[i], 0, undefined, STEP_LOCALS_MAX_SIZE);
+          // A hole: a local whose declaration has not run, left unread.
+          encodedLocals[i] = i in locals
+            ? encodeValue(locals[i], 0, undefined, STEP_LOCALS_MAX_SIZE)
+            : UNINITIALIZED_LOCAL;
         }
       }
       pushEvent(0, siteId, encodedLocals === undefined ? undefined : { locals: encodedLocals });

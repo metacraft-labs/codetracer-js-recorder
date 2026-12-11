@@ -28,10 +28,47 @@
  *   1. declared in the **innermost function frame** (parameters plus
  *      `var` / `let` / `const`, including destructured binders, loop
  *      binders and `catch` params), and
- *   2. **textually before** that step site, so a `let`/`const` is never
- *      referenced inside its temporal dead zone, and
+ *   2. **textually before** that step site, and
  *   3. still in a live block scope (`let`/`const` disappear when their
- *      block ends; `var` is hoisted to the function scope and stays).
+ *      block ends; `var` is hoisted to the function scope and stays),
+ *
+ * and, for each name, whether the binding the name *resolves to* at that
+ * step has been initialised (see "Never read a binding in its temporal
+ * dead zone" below).
+ *
+ * ## Never read a binding in its temporal dead zone
+ *
+ * The capture is emitted as plain identifier reads, so a name resolves
+ * through the ordinary JS scope chain at the step — to the innermost
+ * binding of that name, which is not necessarily the one the walk saw
+ * declared.  Reading a `let`/`const`/`class` binding before its
+ * declaration has executed throws a `ReferenceError`
+ * (https://tc39.es/ecma262/#sec-declarative-environment-records-getbindingvalue-n-s),
+ * so a recorded program would fail where the unrecorded one runs.  Being
+ * textually before the step is not enough to rule that out:
+ *
+ *   * **Shadowing.**  A block's `let`/`const`/`class` (and function)
+ *     declarations bind their names for the *whole* block from its first
+ *     statement (https://tc39.es/ecma262/#sec-blockdeclarationinstantiation),
+ *     so a step in the block before `let x` names the inner `x`, still
+ *     uninitialised, not the outer `x` the walk had seen.  That holds for
+ *     a parameter, a `catch` param or a loop binder shadowed by a block's
+ *     own declaration alike.  Each block therefore pre-declares its own
+ *     declarations when it is entered (`hoistBlockDeclarations`), and
+ *     every name is resolved to its innermost binding.
+ *   * **`switch` cases.**  The case clauses of a `switch` share one
+ *     block, but control enters it at the matching clause, skipping the
+ *     clauses before it.  A `let` declared in one clause is initialised
+ *     in the following clauses only if control fell through to them, so
+ *     whether it can be read there is only known at run time.
+ *
+ * Each captured local therefore carries a {@link LocalInitState}: a
+ * binding whose declaration has run on every path to the step is read;
+ * one whose declaration has run on no path is never read and is recorded
+ * as uninitialised instead; one in between (an earlier `switch` clause's)
+ * is read under a guard that records it as uninitialised when the read
+ * throws.  How the visitor emits each state is described on
+ * `mkStepLocalsArray` in `visitor.ts`.
  *
  * ## What it deliberately excludes
  *
@@ -46,7 +83,10 @@
  * * **Function and class declarations.**  Both are hoisted bindings
  *   whose values are of little debugging interest, and a class binding
  *   has a TDZ of its own.  Excluding them keeps the per-step payload
- *   proportional to the data the program is actually working with.
+ *   proportional to the data the program is actually working with.  A
+ *   block-scoped one still *shadows*: in a block that declares
+ *   `class x {}` or `function x() {}`, the name `x` no longer reaches an
+ *   outer `x`, so the outer binding is not captured there either.
  *
  * * **`arguments`**, which `__ct.enter` already records as call args.
  *
@@ -61,13 +101,75 @@ import type { Module, BlockStatement } from "@swc/types";
 type Node = Record<string, unknown> & { type: string };
 
 /**
+ * Whether the binding a captured name resolves to has been initialised
+ * when a step executes.
+ *
+ * * `"initialized"` — its declaration has executed on every path to the
+ *   step (always true of a parameter and a `var`, which have no temporal
+ *   dead zone), so the step reads it.
+ * * `"uninitialized"` — its declaration has executed on no path to the
+ *   step: the name resolves to a `let`/`const` still in its temporal dead
+ *   zone.  The step must not read it (that throws a `ReferenceError`);
+ *   it records the local as uninitialised instead.
+ * * `"conditional"` — its declaration has executed on some paths only: a
+ *   `let`/`const` declared in an earlier clause of the `switch` the step
+ *   is in, initialised only when control fell through from that clause.
+ *   The step reads it under a guard that records it as uninitialised
+ *   when the read throws.
+ */
+export type LocalInitState = "initialized" | "uninitialized" | "conditional";
+
+/** One local a step captures: its name and its {@link LocalInitState}. */
+export interface StepLocal {
+  readonly name: string;
+  readonly state: LocalInitState;
+}
+
+/**
  * Map from an AST node that receives a step site to the ordered list of
- * local binding names visible immediately *before* that node executes.
+ * locals visible immediately *before* that node executes.
  *
  * Keys are the original AST nodes, so lookups are identity-based and
  * unaffected by the statement rewriting the visitor performs afterwards.
  */
-export type StepLocalsMap = Map<object, string[]>;
+export type StepLocalsMap = Map<object, StepLocal[]>;
+
+/**
+ * What a binding is, as far as capturing it goes.
+ *
+ * * `"var"` — a parameter or a `var`: function-scoped and initialised
+ *   (to `undefined` at worst) before the frame's first step, so it never
+ *   has a temporal dead zone.
+ * * `"lexical"` — a `let`/`const`, a `catch` parameter or a loop-head
+ *   binder: block-scoped, captured once its declaration has executed.
+ * * `"hidden"` — a block-scoped function or class declaration (or a
+ *   TypeScript `enum`, or a `using` declaration): never captured (see the
+ *   module docstring), but it shadows any outer binding of its name for
+ *   the whole block, so the outer one is not captured there either.
+ */
+type BindingKind = "var" | "lexical" | "hidden";
+
+/** A binding of one block scope, and its state at the walk's position. */
+interface Binding {
+  readonly kind: BindingKind;
+  state: LocalInitState;
+}
+
+/** One block scope of a frame. */
+class BlockScope {
+  /**
+   * Every binding of the scope that the walk knows of: those declared so
+   * far, and those pre-declared when the block was entered
+   * (`hoistBlockDeclarations`), which are in their temporal dead zone
+   * until the walk reaches their declaration.
+   */
+  readonly bindings = new Map<string, Binding>();
+  /**
+   * The capturable names whose declaration the walk has passed, in
+   * declaration order — the order the step's capture lists them in.
+   */
+  readonly declared: string[] = [];
+}
 
 /**
  * A single function frame's scope chain.
@@ -79,11 +181,11 @@ export type StepLocalsMap = Map<object, string[]>;
  * trace's per-step value list can rely on.
  */
 class FrameScope {
-  private readonly blocks: string[][] = [[]];
+  private readonly blocks: BlockScope[] = [new BlockScope()];
 
   /** Enter a nested block scope (`{ … }`, loop head, `catch`, `switch`). */
   pushBlock(): void {
-    this.blocks.push([]);
+    this.blocks.push(new BlockScope());
   }
 
   /** Leave the innermost block scope, dropping its `let`/`const` binders. */
@@ -93,12 +195,42 @@ class FrameScope {
     if (this.blocks.length > 1) this.blocks.pop();
   }
 
+  private get innermost(): BlockScope {
+    return this.blocks[this.blocks.length - 1];
+  }
+
+  /**
+   * Pre-declare a binding of the innermost block that its declaration
+   * has not reached yet (see `hoistBlockDeclarations`).
+   *
+   * A lexical binding starts in its temporal dead zone.  A name the block
+   * already binds keeps its binding: a block cannot declare a name twice
+   * (an early error), so a second entry could only come from an AST shape
+   * the parser accepted anyway, and the first is as good as any.
+   */
+  hoist(name: string, kind: BindingKind): void {
+    const block = this.innermost;
+    if (block.bindings.has(name)) return;
+    block.bindings.set(name, { kind, state: "uninitialized" });
+  }
+
   /**
    * Declare a block-scoped binding (`let`, `const`, `catch` param, loop
-   * binder) in the innermost block.
+   * binder) in the innermost block, now that its declaration has run.
+   *
+   * A binding the block pre-declared leaves its temporal dead zone here;
+   * a hidden one (a function or class of the same name, which the parser
+   * would have rejected) stays hidden.
    */
   declareLexical(name: string): void {
-    this.declareIn(this.blocks.length - 1, name);
+    const block = this.innermost;
+    const existing = block.bindings.get(name);
+    if (existing === undefined) {
+      block.bindings.set(name, { kind: "lexical", state: "initialized" });
+    } else if (existing.kind === "lexical") {
+      existing.state = "initialized";
+    }
+    this.markDeclared(block, name);
   }
 
   /**
@@ -110,35 +242,68 @@ class FrameScope {
    * up on the function's `return` line.
    */
   declareVar(name: string): void {
-    this.declareIn(0, name);
+    const block = this.blocks[0];
+    if (!block.bindings.has(name)) {
+      block.bindings.set(name, { kind: "var", state: "initialized" });
+    }
+    this.markDeclared(block, name);
   }
 
-  private declareIn(blockIndex: number, name: string): void {
+  private markDeclared(block: BlockScope, name: string): void {
     if (!isRecordableBindingName(name)) return;
-    const block = this.blocks[blockIndex];
-    if (!block) return;
-    if (block.indexOf(name) !== -1) return;
-    block.push(name);
+    if (block.declared.indexOf(name) !== -1) return;
+    block.declared.push(name);
   }
 
   /**
-   * The visible binding names, outermost scope first, de-duplicated.
+   * Cross into the next clause of the `switch` whose body is the
+   * innermost block.
+   *
+   * Control can enter the body at any clause, so a `let`/`const` declared
+   * in a clause already walked is initialised in the clauses after it
+   * only when control fell through from its own clause.
+   */
+  enterNextCaseClause(): void {
+    for (const binding of this.innermost.bindings.values()) {
+      if (binding.kind === "lexical" && binding.state === "initialized") {
+        binding.state = "conditional";
+      }
+    }
+  }
+
+  /**
+   * The visible locals, outermost scope first, de-duplicated.
    *
    * A shadowed name appears once: the identifier the instrumenter emits
    * resolves through the ordinary JS scope chain, so it reads the
-   * innermost binding — exactly what the debugger should show.
+   * innermost binding — exactly what the debugger should show.  That
+   * binding is also what decides the local's state (and whether it is
+   * captured at all), because it is the one the read would touch: an
+   * outer `let x` declared before the step does not make `x` readable in
+   * a block whose own `let x` has not run yet.
    */
-  visible(): string[] {
+  visible(): StepLocal[] {
     const seen = new Set<string>();
-    const out: string[] = [];
+    const out: StepLocal[] = [];
     for (const block of this.blocks) {
-      for (const name of block) {
+      for (const name of block.declared) {
         if (seen.has(name)) continue;
         seen.add(name);
-        out.push(name);
+        const binding = this.resolve(name);
+        if (binding === undefined || binding.kind === "hidden") continue;
+        out.push({ name, state: binding.state });
       }
     }
     return out;
+  }
+
+  /** The innermost binding of `name` in this frame, if any. */
+  private resolve(name: string): Binding | undefined {
+    for (let i = this.blocks.length - 1; i >= 0; i--) {
+      const binding = this.blocks[i].bindings.get(name);
+      if (binding !== undefined) return binding;
+    }
+    return undefined;
   }
 }
 
@@ -430,18 +595,27 @@ function walkStatement(
 
     case "SwitchStatement": {
       walkExpression(node.discriminant, map);
-      // The whole switch body is one block scope in JS — a `let` in one
-      // case is visible (in TDZ) in the following cases.
+      // The whole switch body is one block scope in JS: every clause's
+      // declarations bind their names in all the clauses, but control
+      // enters at the matching clause, so a `let` declared in one clause
+      // is initialised in a later one only on fall-through.
       frame.pushBlock();
       const cases = (node.cases as Node[] | undefined) ?? [];
       for (const c of cases) {
+        hoistBlockDeclarations(
+          (c.consequent as unknown[] | undefined) ?? [],
+          frame,
+        );
+      }
+      cases.forEach((c, clauseIndex) => {
+        if (clauseIndex > 0) frame.enterNextCaseClause();
         if (c.test) walkExpression(c.test, map);
         const consequent = (c.consequent as unknown[] | undefined) ?? [];
         for (const s of consequent) {
           record(s, frame, map);
           walkStatement(s, frame, map);
         }
-      }
+      });
       frame.popBlock();
       return;
     }
@@ -450,6 +624,9 @@ function walkStatement(
       walkBlockStatements(node.block, frame, map);
       const handler = node.handler as Node | undefined;
       if (handler) {
+        // The catch parameter and the catch body share one block here:
+        // the body may not redeclare a parameter name (an early error),
+        // so merging the two scopes cannot change what a name resolves to.
         frame.pushBlock();
         if (handler.param) {
           for (const name of collectBindingNames(handler.param)) {
@@ -492,6 +669,85 @@ function walkStatement(
 }
 
 /**
+ * Pre-declare, in the innermost block, the block-scoped declarations of
+ * the statements that make up that block's body.
+ *
+ * A block binds every name its `let`/`const`/`class`/function
+ * declarations declare from its first statement on
+ * (https://tc39.es/ecma262/#sec-blockdeclarationinstantiation): a
+ * `let`/`const`/`class` stays uninitialised until its declaration runs,
+ * and a function is initialised at once.  So from the first step of the
+ * block, such a name no longer reaches an outer binding of the same
+ * name — which is what makes a capture of that outer binding read the
+ * inner one, in its temporal dead zone.
+ *
+ * Only the statements directly in the block declare into it; nested
+ * blocks are pre-declared when the walk enters them.  `var` is not
+ * pre-declared: it is function-scoped and has no temporal dead zone, so
+ * it cannot hide another binding of the frame from a step.
+ *
+ * The function (and module) scope itself is not pre-declared either:
+ * nothing in the frame is outside it, so no name a step captures can be
+ * shadowed there — the parser rejects a `let` that repeats a parameter
+ * or a `var`, and a function declaration that repeats one shares its
+ * binding rather than shadowing it.
+ */
+function hoistBlockDeclarations(stmts: unknown[], frame: FrameScope): void {
+  for (const stmt of stmts) {
+    if (!stmt || typeof stmt !== "object") continue;
+    let node = stmt as Node;
+    // `label: function f() {}` (sloppy-mode Annex B) still declares `f`
+    // in the block. A labelled `let`/`class` is a syntax error.
+    while (node.type === "LabeledStatement") {
+      const body = node.body as Node | undefined;
+      if (!body || typeof body !== "object") break;
+      node = body;
+    }
+
+    switch (node.type) {
+      case "VariableDeclaration": {
+        if (node.kind === "var") break;
+        const decls = (node.declarations as Node[] | undefined) ?? [];
+        for (const decl of decls) {
+          for (const name of collectBindingNames(decl.id)) {
+            frame.hoist(name, "lexical");
+          }
+        }
+        break;
+      }
+      // Explicit resource management (`using x = …`): block-scoped with a
+      // temporal dead zone, like `const`. The instrumenter's parser does
+      // not enable it today; it is listed so a parser upgrade cannot turn
+      // it into a shadowing binding this analysis does not see.
+      case "UsingDeclaration": {
+        const decls = (node.decls as Node[] | undefined) ?? [];
+        for (const decl of decls) {
+          for (const name of collectBindingNames(decl.id)) {
+            frame.hoist(name, "hidden");
+          }
+        }
+        break;
+      }
+      case "FunctionDeclaration":
+      case "ClassDeclaration":
+        hoistDeclaredName(node.identifier, frame);
+        break;
+      case "TsEnumDeclaration":
+        hoistDeclaredName(node.id, frame);
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+/** Pre-declare the hidden binding a function/class/enum identifier names. */
+function hoistDeclaredName(identifier: unknown, frame: FrameScope): void {
+  const name = (identifier as Node | undefined)?.value;
+  if (typeof name === "string" && name) frame.hoist(name, "hidden");
+}
+
+/**
  * Add the binders of a `var`/`let`/`const` declaration to the frame.
  *
  * `var` goes to the function scope, `let`/`const` to the innermost
@@ -529,6 +785,10 @@ function walkBranch(
     return;
   }
   frame.pushBlock();
+  // A lone statement cannot be a `let`/`const`/`class`, but in sloppy
+  // mode it can be a function declaration (Annex B's `if (c) function
+  // f() {}`), which the wrapping block then declares.
+  hoistBlockDeclarations([node], frame);
   record(node, frame, map);
   walkStatement(node, frame, map);
   frame.popBlock();
@@ -538,7 +798,9 @@ function walkBranch(
  * Walk the statements of a block, minting a step-site entry for each.
  *
  * `ownScope` is false when the caller has already pushed the block scope
- * because it needed to seed it first (the `catch` binding).
+ * because it needed to seed it first (the `catch` binding).  Either way
+ * the block's own declarations are pre-declared in that scope before its
+ * first step (`hoistBlockDeclarations`).
  */
 function walkBlockStatements(
   block: unknown,
@@ -549,6 +811,7 @@ function walkBlockStatements(
   if (!block || typeof block !== "object") return;
   const stmts = ((block as Node).stmts as unknown[] | undefined) ?? [];
   if (ownScope) frame.pushBlock();
+  hoistBlockDeclarations(stmts, frame);
   for (const stmt of stmts) {
     record(stmt, frame, map);
     walkStatement(stmt, frame, map);
@@ -592,7 +855,8 @@ function walkFunctionLike(node: Node, map: StepLocalsMap): void {
  * Walk a function body.
  *
  * The function scope *is* the body's block scope — `instrumentFunctionBody`
- * does not introduce another level — so no extra block is pushed here.
+ * does not introduce another level — so no extra block is pushed here,
+ * and nothing is pre-declared (see `hoistBlockDeclarations`).
  * Directive prologues receive no step site.
  */
 function walkFunctionBody(

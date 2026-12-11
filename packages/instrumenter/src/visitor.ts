@@ -25,7 +25,7 @@ import type {
 } from "@swc/types";
 import { ManifestBuilder } from "./manifest.js";
 import type { SourceMapResolver } from "./sourcemap.js";
-import type { StepLocalsMap } from "./scopes.js";
+import type { StepLocal, StepLocalsMap } from "./scopes.js";
 import { collectBindingNames } from "./scopes.js";
 
 // ---------- helpers for building AST nodes ----------
@@ -206,21 +206,137 @@ function extractParamNames(params: unknown[]): string[] {
  * The value array is a plain array literal of live bindings: the only
  * way to read a JS scope from inside the program is to name the
  * bindings, so the instrumenter names exactly the ones its static scope
- * analysis proved to be declared and past their temporal dead zone at
- * this point (see `scopes.ts`).  The names travel in the manifest, not
- * in the emitted code, so the per-step runtime cost is one array
- * allocation plus the value encoding — no string work.
+ * analysis found declared before this point (see `scopes.ts`), and
+ * reads each only as far as the analysis proved it initialised
+ * (`mkStepLocalsArray`).  The names travel in the manifest, not in the
+ * emitted code, so the per-step runtime cost is one array allocation
+ * plus the value encoding — no string work.
  *
  * The one-argument form is kept for sites with nothing to capture so
  * the emitted code (and the manifest) stays identical to pre-M37 output
  * for programs with no locals.
  */
-function mkStepCall(siteId: number, varNames?: string[]): Statement {
+function mkStepCall(siteId: number, locals?: readonly StepLocal[]): Statement {
   const args: Expression[] = [mkNumericLiteral(siteId)];
-  if (varNames && varNames.length > 0) {
-    args.push(mkArrayLiteral(varNames.map((name) => mkIdentifier(name))));
+  if (locals && locals.length > 0) {
+    args.push(mkStepLocalsArray(locals));
   }
   return mkExprStmt(mkCallExpr(mkMemberExpr("__ct", "step"), args));
+}
+
+/**
+ * The array of a step's captured values, positionally aligned with the
+ * names its site lists in the manifest.
+ *
+ * A local is never read before its declaration has executed — that
+ * throws a `ReferenceError` the unrecorded program would not
+ * (`scopes.ts`, "Never read a binding in its temporal dead zone").  The
+ * array says "uninitialised" with a *hole* in that local's slot: no
+ * expression at all, so nothing is evaluated, while the array keeps its
+ * length and every other slot its position.  The runtimes encode a hole
+ * as uninitialised (`UNINITIALIZED_LOCAL` in `packages/runtime`), which
+ * keeps it apart from a binding that holds `undefined`.
+ *
+ * * `initialized` — the identifier: `[a, b]`.
+ * * `uninitialized` — a hole: `[a, , c]`.
+ * * `conditional` — a hole, filled by a guarded read when the binding
+ *   turns out to be initialised:
+ *
+ *   ```js
+ *   function () {
+ *     try { arguments[0][1] = b; } catch {}
+ *     return arguments[0];
+ *   }([a, , c])
+ *   ```
+ *
+ *   A read of an uninitialised binding throws before the store, which
+ *   leaves the hole, and the throw is caught; one guard per local, so
+ *   one uninitialised local does not cost the others their values.  The
+ *   guard reaches the array through `arguments` rather than a parameter
+ *   so that it declares no name that could shadow the binding it reads.
+ *   Only the analysis's `conditional` locals need it — a `let` from an
+ *   earlier clause of the enclosing `switch` — so the common step stays
+ *   a plain array literal.
+ */
+function mkStepLocalsArray(locals: readonly StepLocal[]): Expression {
+  const array: Expression = {
+    type: "ArrayExpression",
+    span: DUMMY_SPAN,
+    // SWC's JSON AST spells a hole as `null`; its code generator prints
+    // the commas that keep every later element in place (`[a, , c]`).
+    elements: locals.map((local) =>
+      local.state === "initialized"
+        ? { spread: null, expression: mkIdentifier(local.name) }
+        : null,
+    ),
+  } as unknown as Expression;
+
+  const guarded: Statement[] = [];
+  locals.forEach((local, index) => {
+    if (local.state !== "conditional") return;
+    guarded.push(
+      mkGuardedStmt(
+        mkExprStmt({
+          type: "AssignmentExpression",
+          span: DUMMY_SPAN,
+          operator: "=",
+          left: mkComputedMember(mkGuardArray(), index),
+          right: mkIdentifier(local.name),
+        } as unknown as Expression),
+      ),
+    );
+  });
+  if (guarded.length === 0) return array;
+
+  const guard = {
+    type: "FunctionExpression",
+    span: DUMMY_SPAN,
+    ctxt: 0,
+    identifier: null,
+    params: [],
+    decorators: [],
+    body: mkBlock([...guarded, mkReturnStmt(mkGuardArray()) as Statement]),
+    generator: false,
+    async: false,
+    typeParameters: null,
+    returnType: null,
+  } as unknown as Expression;
+  return mkCallExpr(guard, [array]);
+}
+
+/** `arguments[0]` — the array a step's guard fills (`mkStepLocalsArray`). */
+function mkGuardArray(): Expression {
+  return mkComputedMember(mkIdentifier("arguments"), 0);
+}
+
+/** `object[index]`. */
+function mkComputedMember(object: Expression, index: number): Expression {
+  return {
+    type: "MemberExpression",
+    span: DUMMY_SPAN,
+    object,
+    property: {
+      type: "Computed",
+      span: DUMMY_SPAN,
+      expression: mkNumericLiteral(index),
+    },
+  } as unknown as Expression;
+}
+
+/** `try { stmt } catch {}` — a statement whose exception is dropped. */
+function mkGuardedStmt(stmt: Statement): Statement {
+  return {
+    type: "TryStatement",
+    span: DUMMY_SPAN,
+    block: mkBlock([stmt]),
+    handler: {
+      type: "CatchClause",
+      span: DUMMY_SPAN,
+      param: null,
+      body: mkBlock([]),
+    },
+    finalizer: null,
+  } as unknown as Statement;
 }
 
 /**
@@ -231,14 +347,24 @@ function mkStepCall(siteId: number, varNames?: string[]): Statement {
  * instruments but the analysis does not model — degrade to the pre-M37
  * behaviour rather than guess), or when nothing is in scope.
  */
-function stepLocalsFor(node: unknown, ctx: TransformContext): string[] {
+function stepLocalsFor(node: unknown, ctx: TransformContext): StepLocal[] {
   if (!ctx.stepLocals) return [];
   if (!node || typeof node !== "object") return [];
-  const names = ctx.stepLocals.get(node as object);
-  if (!names || names.length === 0) return [];
-  return names.length > ctx.maxStepLocals
-    ? names.slice(0, ctx.maxStepLocals)
-    : names;
+  const locals = ctx.stepLocals.get(node as object);
+  if (!locals || locals.length === 0) return [];
+  return locals.length > ctx.maxStepLocals
+    ? locals.slice(0, ctx.maxStepLocals)
+    : locals;
+}
+
+/**
+ * The names a step site lists in the manifest: every captured local,
+ * uninitialised ones included, so the trace records those as
+ * uninitialised rather than leaving them out.  Same order as the array
+ * `mkStepLocalsArray` builds from the same list.
+ */
+function stepLocalNames(locals: readonly StepLocal[]): string[] {
+  return locals.map((local) => local.name);
 }
 
 function mkEnterCall(fnId: number): Statement {
@@ -1050,7 +1176,7 @@ export function transformModule(module: Module, ctx: TransformContext): void {
         resolved.pathIndex,
         resolved.line,
         resolved.col,
-        locals,
+        stepLocalNames(locals),
       );
       newBody.push(mkStepCall(siteId, locals) as unknown as ModuleItem);
     }
@@ -1351,7 +1477,7 @@ function transformBlockBody(stmts: Statement[], ctx: TransformContext): void {
         resolved.pathIndex,
         resolved.line,
         resolved.col,
-        locals,
+        stepLocalNames(locals),
       );
       newStmts.push(mkStepCall(siteId, locals));
     }
@@ -1842,7 +1968,7 @@ function transformArrowFunction(
       bodyResolved.pathIndex,
       bodyResolved.line,
       bodyResolved.col,
-      bodyLocals,
+      stepLocalNames(bodyLocals),
     );
     ctx.manifest.addReturnSite(
       fnId,
@@ -2075,7 +2201,7 @@ function mkStepCallForStmt(stmt: Statement, ctx: TransformContext): Statement {
     resolved.pathIndex,
     resolved.line,
     resolved.col,
-    locals,
+    stepLocalNames(locals),
   );
   return mkStepCall(siteId, locals);
 }
