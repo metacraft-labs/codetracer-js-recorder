@@ -182,7 +182,18 @@ This is a monorepo managed with npm workspaces:
   compares a URL with `<scrubbed>` as a wildcard (`urlMatches` in `scrub.ts`)
   and an error by its template. An undeclared free-text field is sensitive,
   so a test page that shows what was typed must mark the field
-  `data-ct-public`. An input event's field is found through shadow trees
+  `data-ct-public`. An `input` is classified by the type the browser
+  renders it as (the platform's own `type` getter, captured before page
+  code; HTML's rule on the attribute, `inputTypeOf`, where it is missing),
+  never by the attribute's text read another way (trimmed, or folded beyond
+  ASCII), and one whose `type` the browser does not render as written and
+  that may be a credential field (`ambiguousInputType`: not written as a
+  keyword, or a secret's word in its type, `autocomplete`, `name` or `id`)
+  is sensitive whatever the page declares; pinned by
+  `tests/browser/sensitive-input-types.test.ts` and
+  `tests/boundary/sensitive-input-types.test.ts`, each with falsifiers
+  (`tests/browser/input-type-mutations.ts`). An input event's field is
+  found through shadow trees
   (`eventField`: the composed path, the roots `attachShadow` made, and a
   fail-closed rule for a tree the shim cannot see into, `textEventMaskedAt`:
   a closed root the HTML parser attaches is invisible to scripts, so a
