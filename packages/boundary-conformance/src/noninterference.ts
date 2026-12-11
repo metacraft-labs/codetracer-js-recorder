@@ -532,8 +532,11 @@ export function runNoninterferenceChecks(
         }
         for (const secret of [a.secret, b.secret]) {
           if (occursIn(bodies, secret)) {
+            // Named by the secret it typed, not by being `a`: every pair
+            // types X first and Y second, and an earlier pair's sessions
+            // are neither `a` nor `b`.
             problems.push(
-              `a secret occurs in the batches of the session typing ${s === a ? "X" : "Y"}`,
+              `a secret occurs in the batches of the session typing ${s.secret === a.secret ? "X" : "Y"}`,
             );
           }
         }
