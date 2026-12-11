@@ -101,11 +101,14 @@ const HOLE = "\uFDD0ct:hole\uFDD1";
 
 /**
  * Whether `el` is a sensitive field, by §11.3.1 read afresh: a credential
- * field always; then the page's own declaration (`ct.public` /
- * `ct.sensitive`, which the recorders keep in the page's shared
- * sensitive-input state, read here as data); then `data-ct-sensitive`, then
- * `data-ct-public`; then any free-text field. Written from the
- * specification, sharing no code with the recorders' classifier.
+ * field always (an `input`, `textarea` or `select` with a credential
+ * `autocomplete` token, a password `input`, or a field the visitor types or
+ * picks a value into whose `name` or `id` names a credential); then the
+ * page's own declaration (`ct.public` / `ct.sensitive`, which the recorders
+ * keep in the page's shared sensitive-input state, read here as data); then
+ * `data-ct-sensitive`, then `data-ct-public`; then any free-text field.
+ * Written from the specification, sharing no code with the recorders'
+ * classifier.
  */
 function isSensitiveField(el: Element): boolean {
   const name = el.localName;
@@ -114,7 +117,7 @@ function isSensitiveField(el: Element): boolean {
     .trim()
     .toLowerCase()
     .split(/\s+/);
-  if (name === "input" || name === "textarea") {
+  if (name === "input" || name === "textarea" || name === "select") {
     if (name === "input" && type === "password") return true;
     if (
       tokens.some(
@@ -124,6 +127,13 @@ function isSensitiveField(el: Element): boolean {
           t === "new-password" ||
           t === "one-time-code",
       )
+    ) {
+      return true;
+    }
+    if (
+      (name !== "input" || !NO_TYPED_VALUE.has(type)) &&
+      (namesCredential(el.getAttribute("name")) ||
+        namesCredential(el.getAttribute("id")))
     ) {
       return true;
     }
@@ -144,6 +154,81 @@ function isSensitiveField(el: Element): boolean {
     el instanceof HTMLElement &&
     el.isContentEditable &&
     !(el.parentElement?.isContentEditable ?? false)
+  );
+}
+
+/**
+ * The `input` types whose value the visitor neither types nor picks, which
+ * no name makes a credential.
+ */
+const NO_TYPED_VALUE = new Set([
+  "checkbox",
+  "radio",
+  "file",
+  "hidden",
+  "submit",
+  "image",
+  "reset",
+  "button",
+]);
+
+/** The words a field's name or id names a credential by, as whole words. */
+const CREDENTIAL_WORDS = new Set(["pin", "otp", "ssn", "cvv"]);
+
+/** What follows `cc-` in HTML's card autofill field names, up to a `-`. */
+const CARD_NAME_SECOND_WORDS = new Set([
+  "name",
+  "given",
+  "additional",
+  "family",
+  "number",
+  "exp",
+  "csc",
+  "type",
+]);
+
+/**
+ * Whether a field's `name` or `id` names a credential: one of its words is
+ * one of {@link CREDENTIAL_WORDS}, or a word `cc` is followed by the next
+ * word of a card autofill field name (`cc-number`, `ccExpMonth`). Words are
+ * the runs of ASCII letters and of digits, a run of letters also cut
+ * before a capital that starts a lowercase word (`pinCode`, `CVVCode`).
+ */
+function namesCredential(value: string | null): boolean {
+  if (value === null) return false;
+  const words: string[] = [];
+  let word = "";
+  const kind = (c: string): "upper" | "lower" | "digit" | "other" =>
+    c >= "A" && c <= "Z"
+      ? "upper"
+      : c >= "a" && c <= "z"
+        ? "lower"
+        : c >= "0" && c <= "9"
+          ? "digit"
+          : "other";
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    const k = kind(c);
+    const prev = word === "" ? "other" : kind(word[word.length - 1]);
+    const next = i + 1 < value.length ? kind(value[i + 1]) : "other";
+    const cut =
+      k === "other" ||
+      (k === "digit") !== (prev === "digit") ||
+      (k === "upper" && prev === "lower") ||
+      (k === "upper" && prev === "upper" && next === "lower");
+    if (cut && word !== "") {
+      words.push(word.toLowerCase());
+      word = "";
+    }
+    if (k !== "other") word += c;
+  }
+  if (word !== "") words.push(word.toLowerCase());
+  return words.some(
+    (w, i) =>
+      CREDENTIAL_WORDS.has(w) ||
+      (w === "cc" &&
+        i + 1 < words.length &&
+        CARD_NAME_SECOND_WORDS.has(words[i + 1])),
   );
 }
 

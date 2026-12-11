@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>sensitive fields that stay sensitive</title>
+  </head>
+  <body>
+    <main>
+      <!-- The page declares the password field public, which is ignored
+           while it is one; its "show password" toggle makes it type=text. -->
+      <input id="pw" type="password" data-ct-public />
+      <button id="show" type="button">Show password</button>
+      <textarea id="source" data-ct-sensitive></textarea>
+      <select id="exp" autocomplete="cc-exp">
+        <option value="">MM/YY</option>
+        <option>01/27</option>
+        <option>06/27</option>
+        <option>07/27</option>
+        <option>08/27</option>
+      </select>
+      <input id="pin" type="number" name="pin" />
+      <input id="otp" type="number" name="otp" />
+      <input id="cvv" type="number" name="cvv" />
+      <input id="ssn" type="number" name="ssn" />
+      <input id="qty" type="number" name="quantity" />
+      <button id="finish" type="button">Finish</button>
+    </main>
+    <script src="sensitive-taint.js"></script>
+  </body>
+</html>

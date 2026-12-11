@@ -200,7 +200,19 @@ This is a monorepo managed with npm workspaces:
   character into becomes sensitive (`keystrokeTaints`, `SensitiveState.tainted`),
   told to replay by a `Scrubbed` that `applyScrubbed` reads the same way;
   an input method's `Process` keys and a `Dead` key have their `code`
-  masked. Pinned by `tests/boundary/sensitive.test.ts`.
+  masked. A credential field (`credentialClass`: an `input`, `textarea` or
+  `select` with an `autocomplete` `cc-*` token, a password field, or, where
+  the value is typed or picked, a `name` or `id` whose whole words,
+  `nameWords`, include `pin`, `otp`, `ssn` or `cvv`, or a `cc` that a card
+  autofill name's next word follows, `nameCredentialClass`) can never be
+  made public. Once it has held a value the visitor entered it stays
+  sensitive for its lifetime, whatever its type or attributes become (a
+  show-password toggle): the `Scrubbed` of that value taints it
+  (`noteScrubbed`), where the recorder writes it and where `applyScrubbed`
+  applies it, so both sides agree from the same record on. The conformance
+  probe's `dom-v1` oracle (`probe.ts`) classifies the same names with its
+  own word splitter. Pinned by `tests/boundary/sensitive.test.ts` and
+  `tests/browser/sensitive-fields.test.ts`.
 * The browser error reporter (`packages/runtime-browser/src/error-report.ts`,
   `installErrorReporter`): a window `error` of a script error or an
   `unhandledrejection` becomes one report, scrubbed by the boundary log's

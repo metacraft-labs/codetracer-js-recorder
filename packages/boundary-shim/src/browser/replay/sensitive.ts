@@ -25,6 +25,7 @@ import {
   isSensitive,
   isValueField,
   makeCtApi,
+  noteScrubbed,
   placeholder,
   rememberSensitive,
   trackShadowRoots,
@@ -148,6 +149,9 @@ export function applyScrubbed(
   // it precedes is injected, which keeps the checkpoints, the holing and
   // the raw-read reports in step with the record side.
   if (!isSensitive(s, field)) s.tainted.add(field);
+  // A credential field that held what the visitor entered stays sensitive
+  // whatever its type becomes, from the same record as on record.
+  noteScrubbed(s, field);
   const value = placeholder(e.class, e.length);
   if (
     field instanceof w.HTMLInputElement ||

@@ -17,6 +17,7 @@ import {
   keystrokeMasked,
   keystrokeTaints,
   maskEventProps,
+  noteScrubbed,
   rememberSensitive,
   sensitiveClass,
 } from "./sensitive.js";
@@ -643,6 +644,10 @@ export function recordInput(
         class: sensitiveClass(s, field!),
         length: v.length,
       });
+      // A credential field holds what the visitor entered from here on: it
+      // stays sensitive whatever its type becomes (a "show password"
+      // toggle), as replay makes it where it applies this `Scrubbed`.
+      noteScrubbed(s, field!);
       continue;
     }
     rec.emit("DomEffect", {

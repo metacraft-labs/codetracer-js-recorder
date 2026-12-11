@@ -455,4 +455,125 @@ describe("the probe's dom-v1 serialisation", () => {
     },
     TIMEOUT,
   );
+
+  it(
+    "holes a select with a card's autocomplete and a field named for a credential",
+    async () => {
+      const context = await browser.newContext();
+      try {
+        const page = await context.newPage();
+        const html =
+          "<!doctype html><html><head></head><body>" +
+          '<select autocomplete="cc-exp" data-ct-public><option>07/27</option></select>' +
+          '<input type="number" name="pin" value="4821">' +
+          '<input type="number" id="cardCVV" value="738">' +
+          '<input name="user[ssnLast4]" data-ct-public value="2946">' +
+          '<select name="ccType" data-ct-public><option>visa</option></select>' +
+          '<input type="number" name="pinned" value="3">' +
+          '<input type="email" name="cc" data-ct-public value="a@b.c">' +
+          '<input type="checkbox" name="pin" checked>' +
+          "</body></html>";
+        await page.goto(
+          `data:text/html;charset=utf-8,${encodeURIComponent(html)}`,
+          { waitUntil: "load" },
+        );
+        await page.evaluate(probeSource);
+        const text = await page.evaluate(() =>
+          (
+            globalThis as unknown as {
+              __ctConformanceProbe: { domV1Text(): string };
+            }
+          ).__ctConformanceProbe.domV1Text(),
+        );
+        expect(text.split("\n")).toEqual([
+          E("html", []),
+          E("head", []),
+          "/",
+          E("body", []),
+          // A select with a card's autocomplete token is a credential,
+          // declared public or not: its value is a hole. Its options are
+          // the page's own markup.
+          E("select", [
+            ["autocomplete", "cc-exp"],
+            ["data-ct-public", ""],
+          ]),
+          V(HOLE, false),
+          E("option", []),
+          T("07/27"),
+          "/",
+          "/",
+          // A number field named for a PIN: its value and its value
+          // attribute are holes.
+          E("input", [
+            ["name", "pin"],
+            ["type", "number"],
+            ["value", HOLE],
+          ]),
+          V(HOLE, false),
+          "/",
+          // Named by its id, whose camel-case words hold `cvv`.
+          E("input", [
+            ["id", "cardCVV"],
+            ["type", "number"],
+            ["value", HOLE],
+          ]),
+          V(HOLE, false),
+          "/",
+          // Named for an SSN (a national identity number): a credential,
+          // declared public or not.
+          E("input", [
+            ["data-ct-public", ""],
+            ["name", "user[ssnLast4]"],
+            ["value", HOLE],
+          ]),
+          V(HOLE, false),
+          "/",
+          // A `cc-type` name on a select is a card's.
+          E("select", [
+            ["data-ct-public", ""],
+            ["name", "ccType"],
+          ]),
+          V(HOLE, false),
+          E("option", []),
+          T("visa"),
+          "/",
+          "/",
+          // Words are matched whole: `pinned` names no PIN, and a number is
+          // not free text.
+          E("input", [
+            ["name", "pinned"],
+            ["type", "number"],
+            ["value", "3"],
+          ]),
+          V("3", false),
+          "/",
+          // A lone `cc` (an e-mail's copy recipients) names no card: the
+          // page's declaration holds.
+          E("input", [
+            ["data-ct-public", ""],
+            ["name", "cc"],
+            ["type", "email"],
+            ["value", "a@b.c"],
+          ]),
+          V("a@b.c", false),
+          "/",
+          // A check box holds no typed value: its name makes it no
+          // credential.
+          E("input", [
+            ["checked", ""],
+            ["name", "pin"],
+            ["type", "checkbox"],
+          ]),
+          V("on", true),
+          "/",
+          "/",
+          "/",
+          "",
+        ]);
+      } finally {
+        await context.close();
+      }
+    },
+    TIMEOUT,
+  );
 });

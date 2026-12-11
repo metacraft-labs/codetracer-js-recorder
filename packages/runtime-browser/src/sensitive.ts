@@ -78,9 +78,12 @@ export interface SensitiveState {
    */
   lastMaskedKeydown: string | undefined;
   /**
-   * The fields a masked keystroke put text into after focus left its
-   * sensitive field ({@link keystrokeTaints}): sensitive from then on,
-   * whatever the page declares ({@link isSensitive}).
+   * The fields that are sensitive for the rest of their life, whatever the
+   * page declares and whatever their `type` or `autocomplete` becomes
+   * ({@link isSensitive}): those a masked keystroke put text into after
+   * focus left its sensitive field ({@link keystrokeTaints}), and the
+   * credential fields that held a value the visitor entered
+   * ({@link noteScrubbed}).
    */
   tainted: WeakSet<Element>;
   /** Reads made by the recorder or the runtime themselves, never the page's. */
@@ -91,6 +94,7 @@ export interface SensitiveState {
   readonly getters: {
     inputValue: (this: HTMLInputElement) => string;
     textareaValue: (this: HTMLTextAreaElement) => string;
+    selectValue: (this: HTMLSelectElement) => string;
     textContent: (this: Node) => string | null;
     getAttribute: (this: Element, name: string) => string | null;
     hasAttribute: (this: Element, name: string) => boolean;
@@ -158,6 +162,7 @@ export function sensitiveState(w: Window & typeof globalThis): SensitiveState {
     getters: {
       inputValue: getter(w.HTMLInputElement.prototype, "value"),
       textareaValue: getter(w.HTMLTextAreaElement.prototype, "value"),
+      selectValue: getter(w.HTMLSelectElement.prototype, "value"),
       textContent: getter(w.Node.prototype, "textContent"),
       getAttribute: w.Element.prototype.getAttribute,
       hasAttribute: w.Element.prototype.hasAttribute,
@@ -230,18 +235,112 @@ function autocompleteTokens(s: SensitiveState, el: Element): string[] {
 }
 
 /**
+ * The words that name a field holding a credential ({@link credentialClass}),
+ * with the class each makes it: a personal identification number, a
+ * one-time password and a national identity number, an SSN (class 1, a
+ * secret the visitor knows, like a password), and a card's verification value
+ * (class 2, a card). A name such as `cc-number`, the `cc-*` autofill field
+ * names of HTML used as a field's name, is a card too
+ * ({@link nameCredentialClass}).
+ */
+const CREDENTIAL_NAME_WORDS: ReadonlyMap<string, 1 | 2> = new Map([
+  ["pin", SensitiveClass.password],
+  ["otp", SensitiveClass.password],
+  ["ssn", SensitiveClass.password],
+  ["cvv", SensitiveClass.creditCard],
+]);
+
+/**
+ * The words of a field's `name` or `id`, lowercased: its runs of ASCII
+ * letters and of digits, a run of letters split where camel case starts a
+ * word (`pinCode` is `pin`, `code`; `CVVCode` is `cvv`, `code`), and every
+ * other character a separator (`card[cvv]`, `ssn_last4`, `otp-1`). So a
+ * word is matched whole: `pinned`, `spinner`, `shipping`, `classname` and
+ * `hotpot` hold none of {@link CREDENTIAL_NAME_WORDS}.
+ */
+export function nameWords(name: string): string[] {
+  const words = name.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+/g);
+  return words === null ? [] : words.map((w) => w.toLowerCase());
+}
+
+/**
+ * The words that follow `cc` in HTML's card autofill field names
+ * (`cc-name`, `cc-given-name`, `cc-additional-name`, `cc-family-name`,
+ * `cc-number`, `cc-exp`, `cc-exp-month`, `cc-exp-year`, `cc-csc`,
+ * `cc-type`):
+ * https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#autofill-field
+ */
+const CARD_FIELD_NAME_WORDS = new Set([
+  "name",
+  "given",
+  "additional",
+  "family",
+  "number",
+  "exp",
+  "csc",
+  "type",
+]);
+
+/**
+ * The credential class a field's `name` or `id` gives it: the class of the
+ * first of its words ({@link nameWords}) that is one of
+ * {@link CREDENTIAL_NAME_WORDS}, or a card (class 2) where a word `cc` is
+ * followed by the next word of one of HTML's card autofill field names
+ * ({@link CARD_FIELD_NAME_WORDS}: `cc-number`, `cc_exp_month`, `ccType`,
+ * `card[cc][csc]`; not a lone `cc` or `cc_list`, an e-mail's copy
+ * recipients); `undefined` for any other name.
+ */
+export function nameCredentialClass(name: string): 1 | 2 | undefined {
+  const words = nameWords(name);
+  for (let i = 0; i < words.length; i++) {
+    if (words[i] === "cc" && CARD_FIELD_NAME_WORDS.has(words[i + 1])) {
+      return SensitiveClass.creditCard;
+    }
+    const c = CREDENTIAL_NAME_WORDS.get(words[i]);
+    if (c !== undefined) return c;
+  }
+  return undefined;
+}
+
+/**
+ * The `input` types whose value the visitor neither types nor picks: a
+ * check box's or a radio button's state, a file chooser's files, a hidden
+ * field's value and a button's label. A field's name makes none of them a
+ * credential ({@link credentialClass}).
+ */
+const NO_ENTERED_VALUE_INPUT_TYPES = new Set([
+  "checkbox",
+  "radio",
+  "file",
+  "hidden",
+  "submit",
+  "image",
+  "reset",
+  "button",
+]);
+
+/**
  * The credential class of `el`, when it is one the recorder recognises
- * without being told (§11.3.1): an `<input type=password>`, or an
- * `autocomplete` of `current-password`, `new-password` or `one-time-code`
- * (class 1, password), or `cc-*` (class 2, a card). A credential field is
- * always sensitive and can never be made public.
+ * without being told (§11.3.1), for an `input`, a `textarea` or a `select`
+ * (HTML allows `autocomplete` on each, and a card's expiry or type is often
+ * picked from a `select`): an `autocomplete` token `cc-*` (class 2, a card);
+ * an `<input type=password>`, or an `autocomplete` of `current-password`,
+ * `new-password` or `one-time-code` (class 1, password); then, for a field
+ * whose value the visitor types or picks (not a check box, a radio button,
+ * a file chooser, a hidden field or a button), a `name` or `id` that names
+ * a credential ({@link nameCredentialClass}: a PIN, a one-time password, an
+ * SSN, a card's verification value, a `cc-*` name), so a
+ * `type=number` field named `pin` or `cvv`, which is no free text, is one.
+ * A credential field is always sensitive and can never be made public.
  */
 export function credentialClass(
   s: SensitiveState,
   el: Element,
 ): 1 | 2 | undefined {
   const name = localName(el);
-  if (name !== "input" && name !== "textarea") return undefined;
+  if (name !== "input" && name !== "textarea" && name !== "select") {
+    return undefined;
+  }
   const tokens = autocompleteTokens(s, el);
   if (tokens.some((t) => t.startsWith("cc-"))) return SensitiveClass.creditCard;
   if (name === "input" && inputType(s, el) === "password") {
@@ -257,7 +356,35 @@ export function credentialClass(
   ) {
     return SensitiveClass.password;
   }
+  if (name === "input" && NO_ENTERED_VALUE_INPUT_TYPES.has(inputType(s, el))) {
+    return undefined;
+  }
+  for (const attr of ["name", "id"]) {
+    const v = s.getters.getAttribute.call(el, attr);
+    const c = v === null ? undefined : nameCredentialClass(v);
+    if (c !== undefined) return c;
+  }
   return undefined;
+}
+
+/**
+ * Note that a `Scrubbed` of `field`'s value was written (record) or applied
+ * (replay, `applyScrubbed`): the field holds a value the visitor entered,
+ * since the browser's `input` and `change` at a sensitive field write one,
+ * whether the value was typed, pasted, dropped, picked or autofilled. A
+ * credential field ({@link credentialClass}) is tainted then
+ * ({@link SensitiveState.tainted}): it stays sensitive for the rest of its
+ * life, whatever its `type` or `autocomplete` becomes and whatever the
+ * page declares, so a password field that a "show password" toggle turns
+ * into `type=text` keeps its value out of the log and its keystrokes
+ * masked although it carries `data-ct-public` (ignored while it was a
+ * password field) or the page then calls `ct.public` on it. Both sides
+ * call it at the same record of the log, so the checkpoints see the field
+ * sensitive from the same point. A credential field that never held an
+ * entered value is not tainted: what it holds then is the page's own.
+ */
+export function noteScrubbed(s: SensitiveState, field: Element): void {
+  if (credentialClass(s, field) !== undefined) s.tainted.add(field);
 }
 
 function isEditingHost(s: SensitiveState, el: Element): boolean {
@@ -371,7 +498,9 @@ export function fieldOf(s: SensitiveState, target: unknown): Element | null {
 
 /**
  * Whether `el` is sensitive (§11.3.1). In order: a credential field is; then
- * a field a masked keystroke put text into ({@link keystrokeTaints}), which
+ * a tainted field ({@link SensitiveState.tainted}: a masked keystroke put
+ * text into it, {@link keystrokeTaints}, or it held a value the visitor
+ * entered while it was a credential field, {@link noteScrubbed}), which
  * stays sensitive whatever the page declares; then the page's own call
  * (`ct.sensitive(el)` or `ct.public(el)`, the last one made); then the
  * attributes (`data-ct-sensitive` wins over `data-ct-public`); then every
@@ -967,8 +1096,9 @@ export function inSensitiveField(s: SensitiveState, node: Node): boolean {
 
 /**
  * The value of a field as the page would read it, through the platform's
- * getters (never a patched one): an `input`'s or `textarea`'s `value`, an
- * editing host's text.
+ * getters (never a patched one): an `input`'s, `textarea`'s or `select`'s
+ * `value` (a `select`'s is its first selected option's value, not the text
+ * of all its options), an editing host's text.
  */
 export function fieldValue(s: SensitiveState, el: Element): string {
   const name = localName(el);
@@ -976,6 +1106,8 @@ export function fieldValue(s: SensitiveState, el: Element): string {
     return s.getters.inputValue.call(el as HTMLInputElement);
   if (name === "textarea")
     return s.getters.textareaValue.call(el as HTMLTextAreaElement);
+  if (name === "select")
+    return s.getters.selectValue.call(el as HTMLSelectElement);
   return s.getters.textContent.call(el) ?? "";
 }
 
@@ -1005,7 +1137,7 @@ export function currentSensitiveValues(
     try {
       const list = s.getters.querySelectorAll.call(
         w.document,
-        "input, textarea, [contenteditable]",
+        "input, textarea, select, [contenteditable]",
       );
       for (let i = 0; i < list.length; i++) fields.add(list[i]);
     } catch {
@@ -1303,7 +1435,7 @@ export function makeCtApi(
       const e = asElement(w, el, "public");
       if (credentialClass(s, e) !== undefined) {
         throw new TypeError(
-          "ct.public(): a credential field (a password, a one-time code, a card) is always sensitive and cannot be made public",
+          "ct.public(): a credential field (a password, a one-time code, a PIN, a card) is always sensitive and cannot be made public",
         );
       }
       s.marks.set(e, "public");

@@ -82,6 +82,7 @@ interface SPage {
   goto(url: string): Promise<unknown>;
   type(selector: string, text: string): Promise<void>;
   fill(selector: string, text: string): Promise<void>;
+  focus(selector: string): Promise<void>;
   press(selector: string, key: string): Promise<void>;
   click(selector: string): Promise<void>;
   evaluate<T>(fn: () => T): Promise<T>;
@@ -493,6 +494,202 @@ function expectInsertMasked(
     if (typeof p.data === "string") {
       for (const d of digits) expect(p.data, at).not.toContain(d);
       expect(p.data, at).not.toContain(IME_TEXT);
+    }
+  }
+}
+
+// ── Fields that stay sensitive (`fixtures/sensitive-taint.html`) ─────────
+
+/** Every record of `records` as JSON text, one per line. */
+const logText = (records: BoundaryRecord[]) =>
+  records
+    .map((r) =>
+      JSON.stringify(r, (_k, v: unknown) =>
+        typeof v === "bigint" ? v.toString() : v,
+      ),
+    )
+    .join("\n");
+
+/** How the password reaches the field `pw` before the page shows it. */
+type PasswordEntry = "typed" | "pasted" | "autofilled";
+
+const PASSWORD_ENTRIES: readonly PasswordEntry[] = [
+  "typed",
+  "pasted",
+  "autofilled",
+];
+
+/** Two passwords of one shape: one length, letters and digits alike placed. */
+const PASSWORDS = ["s3cret-Pw", "h1dden-Qx"] as const;
+
+/** The character typed into `pw` once the page shows it as text. */
+const AFTER_SHOW = "Z";
+
+/**
+ * Put `password` into `sensitive-taint.html`'s password field `pw` (which
+ * the page declares public) by `entry`, show it as text with the page's
+ * toggle (`type=text`), type one more character into it, and finish:
+ *
+ * - typed: key by key;
+ * - pasted: copied from the sensitive text area `source` and pasted with
+ *   the keyboard, the browser's own paste (Blink's editing key bindings: an
+ *   `input` of `insertFromPaste`);
+ * - autofilled: put there in one step, without a keystroke, as a browser's
+ *   autofill or password manager fills a field (Playwright's `fill`, by CDP
+ *   `Input.insertText`: one `input` of the whole value).
+ */
+async function enterThenShow(
+  page: SPage,
+  entry: PasswordEntry,
+  password: string,
+): Promise<void> {
+  if (entry === "typed") {
+    await page.type("#pw", password);
+  } else if (entry === "pasted") {
+    await page.type("#source", password);
+    await page.keyboard.press("Control+A");
+    await page.keyboard.press("Control+C");
+    await page.click("#pw");
+    await page.keyboard.press("Control+V");
+  } else {
+    await page.fill("#pw", password);
+  }
+  await page.click("#show");
+  await page.type("#pw", AFTER_SHOW);
+  await page.click("#finish");
+}
+
+/**
+ * What a recording of {@link enterThenShow} must hold. Vacuity guards: the
+ * toggle ran, the password arrived as `entry` says (the first `input` at
+ * `pw`), and the field took it and the character typed after the toggle
+ * (its last `Scrubbed` has their length). Then: `pw`'s value is in no
+ * `DomEffect`, every printable key and every `data` at it is masked, the
+ * character typed once it showed as text included, and the password is in
+ * no record.
+ */
+function expectPasswordStaysMasked(
+  records: BoundaryRecord[],
+  entry: PasswordEntry,
+  password: string,
+): void {
+  const at = "path:#pw";
+  expect(inputsAt(records, "path:#show", "click"), entry).toHaveLength(1);
+  const inputs = inputsAt(records, at, "input").map(propsOf);
+  expect(inputs[0].inputType, entry).toBe(
+    entry === "pasted" ? "insertFromPaste" : "insertText",
+  );
+  if (entry !== "typed") expect(inputs, entry).toHaveLength(2);
+  expect(scrubbedAt(records, at).at(-1), entry).toMatchObject({
+    length: password.length + AFTER_SHOW.length,
+  });
+  expect(valuesAt(records, at), entry).toEqual([]);
+  const downs = inputsAt(records, at, "keydown").map(propsOf);
+  expect(downs.at(-1), entry).toMatchObject({ key: "*", code: "Masked" });
+  for (const r of records) {
+    if (r.record !== "Input" || r.target !== at) continue;
+    const p = propsOf(r);
+    if (typeof p.key === "string" && [...p.key].length === 1) {
+      expect(p.key, `${entry} ${r.type}`).toBe("*");
+    }
+    if (typeof p.data === "string") {
+      expect(p.data, `${entry} ${r.type}`).toMatch(/^\**$/);
+    }
+  }
+  const text = logText(records);
+  for (const f of forms(password)) {
+    expect(text.includes(f), `${entry} ${f}`).toBe(false);
+  }
+}
+
+/** The card's expiry picked in `exp` (a `select` with `autocomplete=cc-exp`). */
+const EXPIRY = "07/27";
+
+/** Pick {@link EXPIRY} in `exp` by typing its first characters at it. */
+async function pickExpiry(page: SPage): Promise<void> {
+  await page.focus("#exp");
+  await page.keyboard.type("07");
+}
+
+/**
+ * The digits typed into the number fields named for credentials, each
+ * with the class its name gives it; four digits or more, so that each is
+ * also remembered and holed. No `5` among them, nor in {@link EXPIRY} or
+ * {@link PASSWORDS}: that is {@link QUANTITY}.
+ */
+const NAMED_NUMBERS = [
+  { id: "pin", value: "4821", cls: 1 },
+  { id: "otp", value: "690147", cls: 1 },
+  { id: "cvv", value: "7384", cls: 2 },
+  { id: "ssn", value: "302946816", cls: 1 },
+] as const;
+
+/** What is typed into `qty`, the number field whose name is no credential's. */
+const QUANTITY = "5";
+
+/** Type {@link NAMED_NUMBERS} into their fields and {@link QUANTITY} into `qty`. */
+async function typeNamedNumbers(page: SPage): Promise<void> {
+  for (const { id, value } of NAMED_NUMBERS) await page.type(`#${id}`, value);
+  await page.type("#qty", QUANTITY);
+}
+
+/** The card expiry `select` as {@link expectFieldsMasked} checks it. */
+const EXPIRY_FIELD = [{ id: "exp", value: EXPIRY, keys: 2, cls: 2 }] as const;
+
+/** The number fields named for credentials as {@link expectFieldsMasked} checks them. */
+const NUMBER_FIELDS = NAMED_NUMBERS.map((f) => ({
+  ...f,
+  keys: f.value.length,
+}));
+
+/**
+ * Vacuity guard of the number fields: `qty`, a number field whose name is
+ * no credential's, is recorded as typed, its value a `DomEffect` (one at
+ * its `input` and one at its `change`) and its key as pressed.
+ */
+function expectQuantityRecorded(records: BoundaryRecord[]): void {
+  const values = valuesAt(records, "path:#qty").map((r) => r.value);
+  expect(values.length).toBeGreaterThan(0);
+  expect(new Set(values)).toEqual(new Set([JSON.stringify(QUANTITY)]));
+  expect(
+    inputsAt(records, "path:#qty", "keydown").map((r) => propsOf(r).key),
+  ).toEqual([QUANTITY]);
+}
+
+/**
+ * Each of `fields` is sensitive: the card expiry `select` (§11.3.1: an
+ * `autocomplete` `cc-*` is a card) and the number fields named `pin`,
+ * `otp`, `cvv` and `ssn`. Its value, whose last state the last `Scrubbed`
+ * at it gives with its class and length (the vacuity guard that the value
+ * arrived), is in no `DomEffect`; each of the `keys` printable keys typed
+ * at it is masked, and so is every key and `data` an event at it carries.
+ */
+function expectFieldsMasked(
+  records: BoundaryRecord[],
+  fields: readonly { id: string; value: string; keys: number; cls: number }[],
+): void {
+  for (const { id, value, keys, cls } of fields) {
+    const at = `path:#${id}`;
+    expect(valuesAt(records, at), id).toEqual([]);
+    expect(scrubbedAt(records, at).at(-1), id).toMatchObject({
+      class: cls,
+      length: value.length,
+    });
+    expect(
+      inputsAt(records, at, "keydown").map((r) => propsOf(r).key),
+      id,
+    ).toEqual(Array(keys).fill("*"));
+    for (const r of records) {
+      if (r.record === "DomEffect") expect(r.value, id).not.toContain(value);
+      if (r.record !== "Input" || r.target !== at) continue;
+      const p = propsOf(r);
+      if (typeof p.key === "string" && [...p.key].length === 1) {
+        expect(p.key, `${id} ${r.type}`).toBe("*");
+      }
+      expect(String(p.code).startsWith("Digit"), `${id} ${r.type}`).toBe(false);
+      if (typeof p.data === "string") {
+        expect(p.data, `${id} ${r.type}`).toMatch(/^\**$/);
+      }
     }
   }
 }
@@ -1644,6 +1841,123 @@ const statusOf = (report: NoninterferenceReport) =>
   report.fixtures.flatMap((f) =>
     f.checks.map((c) => `${f.name} ${c.name} ${c.status}`),
   );
+
+describe("sensitive fields that stay sensitive", () => {
+  const lastHash = (records: BoundaryRecord[]) =>
+    records
+      .filter((r): r is RecordOf<"Checkpoint"> => r.record === "Checkpoint")
+      .at(-1)?.state_hash;
+
+  for (const entry of PASSWORD_ENTRIES) {
+    it(
+      `a_password_${entry}_then_shown_as_text_stays_masked`,
+      async () => {
+        // The page's "show password" toggle makes its password field, which
+        // it declares public, a text field after the visitor entered a
+        // password: the field stays sensitive. Recorded with two passwords
+        // of one shape, the last checkpoint (the session's end, the field
+        // shown as text) holds the hole token, not the password, so the two
+        // agree; and the replay makes the field sensitive where the log's
+        // `Scrubbed` at it says, as the record side did, so it matches.
+        const runs: BoundaryRecord[][] = [];
+        for (const password of PASSWORDS) {
+          const records = await rr.record("sensitive-taint.html", (p) =>
+            enterThenShow(p as unknown as SPage, entry, password),
+          );
+          expectPasswordStaysMasked(records, entry, password);
+          runs.push(records);
+        }
+        expect(lastHash(runs[0])).toBeDefined();
+        expect(lastHash(runs[0])).toEqual(lastHash(runs[1]));
+        for (const records of runs) {
+          expectReplayed(await rr.replay(records), records);
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  it(
+    "a_card_expiry_select_is_masked_and_replays",
+    async () => {
+      // A card's expiry picked from a `select` with `autocomplete=cc-exp`
+      // by typing at it: a card field, so its value is a `Scrubbed` of
+      // class 2 and the keys typed at it are masked; the replay matches.
+      const records = await rr.record("sensitive-taint.html", async (p) => {
+        const page = p as unknown as SPage;
+        await pickExpiry(page);
+        await page.click("#finish");
+      });
+      expectFieldsMasked(records, EXPIRY_FIELD);
+      const text = logText(records);
+      for (const f of forms(EXPIRY)) expect(text.includes(f), f).toBe(false);
+      expectReplayed(await rr.replay(records), records);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "number_fields_named_pin_otp_cvv_or_ssn_are_masked_and_replay",
+    async () => {
+      // Number fields are no free text, so only a credential's name makes
+      // them sensitive: `pin`, `otp` and `ssn` (class 1) and `cvv` (class
+      // 2) are; `qty` is recorded as typed. The replay matches.
+      const records = await rr.record("sensitive-taint.html", async (p) => {
+        const page = p as unknown as SPage;
+        await typeNamedNumbers(page);
+        await page.click("#finish");
+      });
+      expectQuantityRecorded(records);
+      expectFieldsMasked(records, NUMBER_FIELDS);
+      expectReplayed(await rr.replay(records), records);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "fields_that_stay_sensitive_never_uploaded",
+    async () => {
+      // The three in one session on the upload route: a typed password
+      // shown as text and typed into again, a card expiry picked, the
+      // number fields typed. What the stub ingest received and what
+      // `ct-jsbound assemble` made of it hold none of what was entered.
+      const password = PASSWORDS[0];
+      const up = await upload(
+        "",
+        async (page) => {
+          await page.type("#pw", password);
+          await page.click("#show");
+          await page.type("#pw", AFTER_SHOW);
+          await pickExpiry(page);
+          await typeNamedNumbers(page);
+          await page.click("#finish");
+        },
+        { enabled: true },
+        () => null,
+        "sensitive-taint.html",
+      );
+      expectPasswordStaysMasked(up.records, "typed", password);
+      expectFieldsMasked(up.records, [...EXPIRY_FIELD, ...NUMBER_FIELDS]);
+      expectQuantityRecorded(up.records);
+      const blobs = [...up.bodies, up.container];
+      // Vacuity guard: the key typed into the public `qty` is found.
+      for (const blob of [up.bodies, [up.container]]) {
+        expect(found(blob, `"key":"${QUANTITY}"`)).toBe(true);
+      }
+      for (const v of [password, EXPIRY, "690147", "302946816"]) {
+        expect(found(blobs, v), v).toBe(false);
+      }
+      const typed = new Set(
+        [password, AFTER_SHOW, ...NAMED_NUMBERS.map((f) => f.value)].join(""),
+      );
+      for (const c of typed) {
+        expect(found(blobs, `"key":"${c}"`), c).toBe(false);
+        expect(found(blobs, `"data":"${c}"`), c).toBe(false);
+      }
+    },
+    TIMEOUT,
+  );
+});
 
 describe("the non-interference leg", () => {
   it(
