@@ -152,6 +152,50 @@ describe("read_spans_paths", () => {
     fs.symlinkSync(path.join(dir, "missing"), dangling, "junction");
     const looping = path.join(dir, "trace-5");
     fs.symlinkSync(looping, looping, "junction");
+    // Only a `trace-*` directory is a recording, and only a regular `.ct`
+    // file in it is a container.
+    placeContainers(dir, ["other/spans.ct"]);
+    fs.mkdirSync(path.join(dir, "trace-6", "x.ct"), { recursive: true });
+    expect(summary(await readSpans([dir]))).toEqual(SETTLED);
+  });
+
+  it("reads a recording beside a container link that cannot be followed", async () => {
+    // A `.ct` link left behind by a deleted recording is no container: it
+    // hides neither the trace directory's own container nor, through it, the
+    // output directory's one recording. (A junction is used for the same
+    // reason as above; a dangling one fails to stat as a dangling symlink
+    // does.)
+    const dir = freshDir("stale-link");
+    placeContainers(dir, ["trace-1/spans.ct"]);
+    fs.symlinkSync(
+      path.join(dir, "missing"),
+      path.join(dir, "trace-1", "stale.ct"),
+      "junction",
+    );
+    expect(summary(await readSpans([path.join(dir, "trace-1")]))).toEqual(
+      SETTLED,
+    );
+    expect(summary(await readSpans([dir]))).toEqual(SETTLED);
+  });
+
+  it("prefers a trace directory's trace.ct to its other containers", async () => {
+    // A program named `trace` records into `trace.ct`, which wins over any
+    // other container beside it; `other.ct` here is not a container at all,
+    // so reading it would fail, and counting it would refuse the directory.
+    const dir = freshDir("trace-ct");
+    placeContainers(dir, ["trace-1/trace.ct"]);
+    fs.writeFileSync(path.join(dir, "trace-1", "other.ct"), "not a container");
+    expect(summary(await readSpans([path.join(dir, "trace-1")]))).toEqual(
+      SETTLED,
+    );
+    expect(summary(await readSpans([dir]))).toEqual(SETTLED);
+  });
+
+  it("reads a directory's own container before looking for recordings in it", async () => {
+    const dir = freshDir("own-container");
+    placeContainers(dir, ["own.ct"]);
+    fs.mkdirSync(path.join(dir, "trace-1"));
+    fs.writeFileSync(path.join(dir, "trace-1", "broken.ct"), "not a container");
     expect(summary(await readSpans([dir]))).toEqual(SETTLED);
   });
 

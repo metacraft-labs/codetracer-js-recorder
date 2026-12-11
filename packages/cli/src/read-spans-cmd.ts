@@ -29,29 +29,47 @@ interface SpanReadingAddon {
   readSpanStream(containerPath: string, settled: boolean): string;
 }
 
-/** The `.ct` container files directly inside the directory `dir`. */
+/** Whether `candidate` is a regular file, through links; false if unreadable. */
+function isRegularFile(candidate: string): boolean {
+  try {
+    return fs.statSync(candidate).isFile();
+  } catch {
+    // A dangling or looping link, or an entry without permission.
+    return false;
+  }
+}
+
+/**
+ * The `.ct` container files directly inside the directory `dir`. A `.ct`
+ * entry that is not a regular file (a directory, or a link that cannot be
+ * followed, such as one left behind by a deleted recording) is no container,
+ * and does not hide the containers beside it.
+ */
 function containersIn(dir: string): string[] {
   return fs
     .readdirSync(dir)
     .filter((name) => name.endsWith(".ct"))
     .map((name) => path.join(dir, name))
-    .filter((candidate) => fs.statSync(candidate).isFile());
+    .filter(isRegularFile);
 }
 
 /**
  * Whether `entry` is a recording: a directory holding at least one container.
  * `record` creates `trace-<n>` when a recording starts, so one that never
- * finished can leave it without any. An entry whose containers cannot be
- * listed (a file, a dangling or looping link, a directory without permission)
- * is no recording either, so that it cannot keep an output directory's one
- * recording from being read; naming it directly reports what is wrong.
+ * finished can leave it without any. An entry that cannot be listed (a file,
+ * a dangling or looping link, a directory without permission) is no
+ * recording either, so that it cannot keep an output directory's one
+ * recording from being read; naming it directly is refused (as `no such
+ * path` for a link that cannot be followed).
  */
 function isRecording(entry: string): boolean {
+  let containers: string[];
   try {
-    return containersIn(entry).length > 0;
+    containers = containersIn(entry);
   } catch {
     return false;
   }
+  return containers.length > 0;
 }
 
 /**
@@ -80,11 +98,15 @@ export function resolveContainerPath(target: string): string {
   }
 
   // An output directory. `record` writes a recording into `trace-<n>` under
-  // it and names the container after the program it recorded
-  // (`trace-<n>/<program>.ct`), so a recording is a `trace-*` directory
-  // holding a container of any name. It is read as if that directory had
-  // been named, so one holding several containers (every `record` run
-  // writes `trace-1`, whatever the program) is refused as ambiguous too.
+  // it, numbered from 1 in each `record` process (`NEXT_HANDLE` and
+  // `trace-{handle}` in crates/recorder_native/src/lib.rs), and the writer
+  // names the container after the program it recorded (`progBase & ".ct"` in
+  // codetracer-trace-format-nim's src/codetracer_trace_writer_ffi.nim), so a
+  // recording is a `trace-*` directory holding a container of any name. It
+  // is read as if that directory had been named: a `trace.ct` in it is
+  // preferred (above), and otherwise one holding several containers (every
+  // `record` run writes `trace-1`, whatever the program) is refused as
+  // ambiguous.
   const traceDirs = fs
     .readdirSync(resolved)
     .filter((name) => name.startsWith("trace-"))

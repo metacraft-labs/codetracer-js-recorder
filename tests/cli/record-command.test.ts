@@ -33,7 +33,12 @@ import { runnerEncoding, type RunnerValue } from "./recorded-values.js";
 
 let tmp: string;
 beforeEach(() => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ct-cli-record-"));
+  // Resolved, as the CLI resolves the paths it reports from its working
+  // directory: on macOS the temp directory is under /var, a link to
+  // /private/var, and a path built from the link would never match.
+  tmp = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(os.tmpdir(), "ct-cli-record-")),
+  );
 });
 afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
