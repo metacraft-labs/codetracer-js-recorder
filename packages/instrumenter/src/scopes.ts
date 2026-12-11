@@ -147,7 +147,7 @@ class FrameScope {
  *
  * `arguments` is already captured by `__ct.enter`; re-reading it would
  * materialise the array a second time on every step for no new
- * information.  Anything that is not a plain identifier (the `...rest`
+ * information.  Anything that is not an identifier (the `...rest`
  * spelling `extractPatternName` produces, or an empty name from a
  * pattern shape we do not decompose) is dropped rather than emitted as
  * invalid syntax.
@@ -155,10 +155,15 @@ class FrameScope {
 function isRecordableBindingName(name: string): boolean {
   if (!name) return false;
   if (name === "arguments") return false;
-  // Conservative identifier check: the analysis only ever sees names
-  // that SWC already parsed as identifiers, so this is a guard against
-  // synthetic placeholders leaking in (`_param0`, `...rest`).
-  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
+  // The analysis only ever sees names that SWC already parsed as
+  // identifiers, so this guards against a non-identifier spelling
+  // (`...rest`) leaking in; it must accept every name the language does.
+  // JavaScript names are Unicode (`π`, `résultat`): an IdentifierName is
+  // a code point with the Unicode property ID_Start, `$` or `_`, then any
+  // of ID_Continue code points, `$`, ZWNJ and ZWJ
+  // (https://tc39.es/ecma262/#sec-names-and-keywords).  SWC decodes a
+  // name's escapes (`caf\u00e9` is `café`), so none are left to match.
+  return /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u.test(name);
 }
 
 /**
