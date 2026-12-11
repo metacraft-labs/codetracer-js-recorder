@@ -115,11 +115,15 @@ impl Trace {
 }
 
 /// The `files/` path a source at `absolute` is copied to: its absolute path
-/// without the root (a POSIX `/`, or a Windows drive and separator).
+/// without the root (a POSIX `/`, or a Windows drive and separator), as
+/// `relativise_for_files_dir` strips it. Only the path's named components
+/// are kept, so the same helper works for a host path on every platform.
 fn copied(trace: &Trace, absolute: &Path) -> PathBuf {
-    trace
-        .files()
-        .join(absolute.strip_prefix("/").expect("an absolute path"))
+    let relative: PathBuf = absolute
+        .components()
+        .filter(|part| matches!(part, std::path::Component::Normal(_)))
+        .collect();
+    trace.files().join(relative)
 }
 
 /// Each source the manifest lists is copied under the trace's `files/`
@@ -139,8 +143,11 @@ fn sources_are_copied_beside_the_container_under_their_absolute_paths() {
         src.join("disk.js"),
         src.join("gone.js"),
     );
-    let windows = root.join("win").join("app.js");
-    let windows_path = format!("C:{}", windows.display());
+    // A Windows path the manifest names only through `sourcesContent`: a
+    // made-up drive key, so it is the same on every host (a host path with
+    // `C:` put in front is `C:C:\...` on Windows).
+    let windows_path = "C:/ct-js-recorder-test/win/app.js".to_string();
+    let windows = Path::new("/ct-js-recorder-test/win/app.js");
     let manifest = json!({
         "formatVersion": 1,
         "paths": [inline, disk, gone, windows_path],
@@ -162,7 +169,7 @@ fn sources_are_copied_beside_the_container_under_their_absolute_paths() {
     );
     assert_eq!(read(copied(&trace, &disk)).as_deref(), Some("disk();\n"));
     assert!(!copied(&trace, &gone).exists());
-    assert_eq!(read(copied(&trace, &windows)).as_deref(), Some("win();\n"));
+    assert_eq!(read(copied(&trace, windows)).as_deref(), Some("win();\n"));
     assert_eq!(
         fs::read_to_string(&inline).expect("the source is still there"),
         "stale();\n",

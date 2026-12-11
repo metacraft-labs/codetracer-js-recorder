@@ -11,9 +11,9 @@
 //!
 //! `startRecording` takes a JavaScript options object, which needs a live
 //! N-API environment, so [`Recording::start`] does what `start_recording`
-//! does once it has read its options: allocate a handle, create
-//! `<out>/trace-<handle>` and install the state [`new_recorder_state`]
-//! builds.
+//! does once it has read its options: allocate a handle, create its own
+//! `<out>/trace-<n>` (`create_trace_dir`) and install the state
+//! [`new_recorder_state`] builds.
 
 mod container;
 mod events;
@@ -205,8 +205,7 @@ impl Recording {
         let manifest: Manifest =
             serde_json::from_value(manifest).expect("the test manifest parses");
         let handle = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
-        let trace_dir = scratch.path().join(format!("trace-{handle}"));
-        fs::create_dir_all(&trace_dir).expect("create the trace directory");
+        let trace_dir = create_trace_dir(scratch.path()).expect("create the trace directory");
         let state = new_recorder_state(
             trace_dir,
             manifest,
