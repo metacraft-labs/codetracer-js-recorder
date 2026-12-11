@@ -12,6 +12,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -135,6 +136,43 @@ describe("record_out_dir", () => {
     writeTree(tmp, { "app.js": "let a = 1;\n" });
     const r = await recordIn(["app.js"], { env });
     expect(path.dirname(traceDirOf(r))).toBe(path.join(tmp, "ct-traces"));
+  });
+
+  /** Every file under `dir`, with the SHA-256 of its bytes. */
+  function fileHashes(dir: string): Record<string, string> {
+    return Object.fromEntries(
+      listTree(dir).map((rel) => [
+        rel,
+        crypto
+          .createHash("sha256")
+          .update(fs.readFileSync(path.join(dir, rel)))
+          .digest("hex"),
+      ]),
+    );
+  }
+
+  // The README lays the output out as `<out-dir>/trace-<N>/`, one numbered
+  // directory per recording, and `read-spans` asks which recording to read
+  // when an output directory holds several. The program changes between the
+  // two runs, as it does while one works on it, so a second recording
+  // written over the first would change the first one's files.
+  it("gives a second recording into the same directory its own trace-<n>, keeping the first", async () => {
+    writeTree(tmp, { "app.js": "let a = 1;\n" });
+    const first = traceDirOf(await recordIn(["app.js", "-o", "out"]));
+    const firstFiles = fileHashes(first);
+    writeTree(tmp, { "app.js": "let a = 2;\n" });
+    const second = traceDirOf(await recordIn(["app.js", "-o", "out"]));
+
+    expect(second).not.toBe(first);
+    const out = path.join(tmp, "out");
+    for (const dir of [first, second]) {
+      expect(path.dirname(dir)).toBe(out);
+      expect(path.basename(dir)).toMatch(/^trace-\d+$/);
+    }
+    expect(fs.readdirSync(out).sort()).toEqual(
+      [path.basename(first), path.basename(second)].sort(),
+    );
+    expect(fileHashes(first)).toEqual(firstFiles);
   });
 });
 

@@ -283,7 +283,7 @@ demo-request-panel-js SCHEDULE="sequential": build
       exit 1
     fi
     # Leave the path the recipe used in a marker file rather than making the
-    # caller guess the handle number.
+    # caller guess the trace directory's number.
     printf '%s' "$trace_dir" > "$demo_dir/.trace_dir"
     echo "[demo] recorded session in $trace_dir"
     # Print the spans straight out of the container, through the canonical Nim
