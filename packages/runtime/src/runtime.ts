@@ -991,15 +991,17 @@ export function startRecording(
 
   // RS-M9: forward web-request span boundaries into the container's span
   // stream.  Installed before async tracking is enabled so a middleware that
-  // opens a span in the very first tick still lands.
+  // opens a span in the very first tick still lands.  The metadata is
+  // written with the `JSON.stringify` captured at load, as the batches are:
+  // a span opens and closes inside the program, which may have replaced it.
   runtime.attachSpanSink({
     open(spanType: string, label: string, metadata: SpanMetadata): number {
       if (stopped) return 0;
-      return addon.spanOpen(handle, spanType, label, JSON.stringify(metadata));
+      return addon.spanOpen(handle, spanType, label, jsonStringify(metadata));
     },
     close(spanId: number, status: SpanStatus, metadata: SpanMetadata): void {
       if (stopped) return;
-      addon.spanClose(handle, spanId, status, JSON.stringify(metadata));
+      addon.spanClose(handle, spanId, status, jsonStringify(metadata));
     },
   });
 

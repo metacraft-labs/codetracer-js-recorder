@@ -29,11 +29,14 @@ import {
   createRuntime,
   createValueEncoder as createInNode,
   encodeValue as encodeInNode,
+  SPAN_STATUS_OK,
+  startRecording,
   stringifyBatchJson,
 } from "@codetracer/runtime";
 import type {
   EncodedValue,
   EventBatch,
+  TraceManifest,
   ValueEncodeOptions,
   ValueEncoder,
 } from "@codetracer/runtime";
@@ -830,6 +833,60 @@ describe("the event path outside the encoder calls no built-in the program repla
     const values = JSON.parse(valuesJson) as Array<Record<string, unknown>>;
     expect(values.map((v) => v.eventIndex)).toEqual([1, 2, 3, 4]);
     expect(values[2].returnValue).toEqual({ value: "-0", typeKind: "Float" });
+  });
+
+  it("the runtime package recording into a trace: events, a web-request span and the flushes", () => {
+    // `startRecording` (the bundler plugins' path) flushes into the native
+    // addon and forwards span boundaries to it, with their metadata as JSON.
+    const { calls, count } = counter();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ct-event-path-"));
+    const manifest: TraceManifest = {
+      formatVersion: 1,
+      paths: ["src/main.js"],
+      functions: [
+        { name: "<module>", pathIndex: 0, line: 1, col: 0 },
+        { name: "handle", pathIndex: 0, line: 3, col: 0, params: ["req"] },
+      ],
+      sites: [
+        { kind: "call", pathIndex: 0, line: 1, col: 0, fnId: 0 },
+        { kind: "step", pathIndex: 0, line: 4, col: 2 },
+      ],
+    };
+    const manifestPath = path.join(tmp, "codetracer.manifest.json");
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    const runtime = createRuntime({
+      bufferCapacity: 1024,
+      skipProcessHooks: true,
+    });
+    runtime.init(manifestPath);
+    const session = startRecording({
+      runtime,
+      addonPath: path.resolve(
+        __dirname,
+        "../../crates/recorder_native/index.node",
+      ),
+      outDir: path.join(tmp, "traces"),
+      program: "app.js",
+      skipProcessHooks: true,
+    });
+    expect(session).not.toBeNull();
+    let spanId = 0;
+    try {
+      withReplacedBuiltIns(count, () => {
+        // A span opens and closes with a flush before each mark.
+        spanId = runtime.webRequestStart("GET /", { method: "GET" });
+        runtime.step(1, [{ a: 1 }]);
+        runtime.enter(1, ["x"] as unknown as IArguments);
+        runtime.ret(1, 2);
+        runtime.webRequestStop(spanId, SPAN_STATUS_OK, { status: 200 });
+      });
+    } finally {
+      session!.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+    expect(calls, "replaced built-ins the event path called").toEqual({});
+    // Control: the span was opened in the trace.
+    expect(spanId).toBeGreaterThan(0);
   });
 
   it("the browser runtime: step, enter, ret, write and a flush", () => {
