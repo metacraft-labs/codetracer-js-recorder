@@ -211,7 +211,9 @@ ${recorderVersionDeclaration()}
     if (t === "number") {
       if (isNaN(v)) return { value: "NaN", typeKind: "Raw" };
       if (!isFinite(v)) return { value: v > 0 ? "Infinity" : "-Infinity", typeKind: "Raw" };
-      return { value: v, typeKind: (v | 0) === v ? "Int" : "Float" };
+      // numberTypeKind() in packages/runtime/src/runtime.ts: an Int only
+      // when a safe integer and not -0; every other finite number a Float.
+      return { value: v, typeKind: Number.isSafeInteger(v) && !Object.is(v, -0) ? "Int" : "Float" };
     }
     if (t === "string") {
       return { value: v.length > 1000 ? v.slice(0, 1000) : v, typeKind: "String" };

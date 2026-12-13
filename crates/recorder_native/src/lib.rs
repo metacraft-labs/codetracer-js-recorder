@@ -849,30 +849,84 @@ fn recorder_map() -> &'static Mutex<HashMap<u32, RecorderState>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// A JavaScript number as the addon decodes it from an `Int` or `Float`
+/// encoded value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum JsNumber {
+    Int(i64),
+    Float(f64),
+}
+
+/// Decode the payload of an `Int` or `Float` encoded value.
+///
+/// The runtimes send an `Int` only for a safe integer that is not `-0`
+/// (`numberTypeKind()` in `packages/runtime/src/runtime.ts`), but this is the
+/// last place a wrong payload can be caught, so it never invents a value:
+///
+/// - an `Int` whose payload is not a JSON integer within `i64` (a whole
+///   number past 2^63, a fraction, `-0`) is decoded as the `Float` it is;
+/// - a `Float` of negative zero arrives as the string `"-0"`, because
+///   `JSON.stringify` writes `-0` as `0` (`stringifyBatchJson()` in the
+///   runtime), so a string spelling a finite number is accepted;
+/// - anything else is not a number, and the caller records it as `Raw`
+///   rather than as a made-up `0`.
+fn decode_js_number(kind: TypeKind, value: &serde_json::Value) -> Option<JsNumber> {
+    if kind == TypeKind::Int {
+        if let Some(i) = value.as_i64() {
+            return Some(JsNumber::Int(i));
+        }
+    }
+    let f = match value {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    f.is_finite().then_some(JsNumber::Float(f))
+}
+
 /// Convert an EncodedValue (from JS) to a ValueRecord (TraceLowLevelEvent-compatible).
 fn encoded_to_value_record(
     ev: &EncodedValue,
     type_registry: &mut TypeRegistry,
     pending_events: &mut Vec<TraceEvent>,
 ) -> ValueRecord {
-    let kind = TypeKind::from_str(&ev.type_kind);
+    let mut kind = TypeKind::from_str(&ev.type_kind);
+    // Numbers are decoded before the type is registered: the payload decides
+    // whether this is an `Int`, a `Float` or (not a number at all) `Raw`.
+    let number = match kind {
+        TypeKind::Int | TypeKind::Float => {
+            let number = decode_js_number(kind, &ev.value);
+            kind = match number {
+                Some(JsNumber::Int(_)) => TypeKind::Int,
+                Some(JsNumber::Float(_)) => TypeKind::Float,
+                None => TypeKind::Raw,
+            };
+            number
+        }
+        _ => None,
+    };
     let (type_id, type_event) = type_registry.get_or_register(kind);
     if let Some(te) = type_event {
         pending_events.push(te);
     }
 
     match kind {
-        TypeKind::Int => {
-            let i = ev.value.as_i64().unwrap_or(0);
-            ValueRecord::Int { i, type_id }
-        }
-        TypeKind::Float => {
-            let f = ev.value.as_f64().unwrap_or(0.0);
-            ValueRecord::Float {
+        TypeKind::Int | TypeKind::Float => match number {
+            Some(JsNumber::Int(i)) => ValueRecord::Int { i, type_id },
+            // `f64`'s `Display` is the shortest text that parses back to the
+            // same value, `-0` included, so `local_value_to_upstream`
+            // recovers it exactly.
+            Some(JsNumber::Float(f)) => ValueRecord::Float {
                 f: f.to_string(),
                 type_id,
-            }
-        }
+            },
+            // Not reached: a payload that is not a number set `kind` to
+            // `Raw` above. Kept total so the addon cannot panic here.
+            None => ValueRecord::Raw {
+                r: ev.value.to_string(),
+                type_id,
+            },
+        },
         TypeKind::Bool => {
             let b = ev.value.as_bool().unwrap_or(false);
             ValueRecord::Bool { b, type_id }
@@ -2764,4 +2818,81 @@ pub fn list_ctfs_members(container_path: String) -> Result<Vec<String>> {
         )
     })?;
     Ok(reader.list_files())
+}
+
+#[cfg(test)]
+mod number_value_tests {
+    use super::*;
+
+    fn record(type_kind: &str, value: serde_json::Value) -> ValueRecord {
+        let ev = EncodedValue {
+            value,
+            type_kind: type_kind.to_string(),
+        };
+        encoded_to_value_record(&ev, &mut TypeRegistry::new(), &mut Vec::new())
+    }
+
+    fn float_of(record: ValueRecord) -> f64 {
+        match record {
+            ValueRecord::Float { f, .. } => f.parse::<f64>().expect("a Float's text parses"),
+            other => panic!("expected a Float, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn safe_integer_int_stays_int() {
+        match record("Int", serde_json::json!(5)) {
+            ValueRecord::Int { i, .. } => assert_eq!(i, 5),
+            other => panic!("expected Int 5, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn negative_zero_float_keeps_its_sign() {
+        // As the runtime sends it (`stringifyBatchJson`)...
+        let f = float_of(record("Float", serde_json::json!("-0")));
+        assert!(f == 0.0 && f.is_sign_negative(), "decoded {f}");
+        // ...and as a JSON `-0` token, which serde_json reads as -0.0.
+        let parsed: serde_json::Value = serde_json::from_str("-0").unwrap();
+        let f = float_of(record("Float", parsed));
+        assert!(f == 0.0 && f.is_sign_negative(), "decoded {f}");
+    }
+
+    #[test]
+    fn float_is_decoded_exactly() {
+        // `JSON.stringify` writes the shortest text that round-trips; the
+        // addon must read it back to the same double, not a neighbour.
+        let x: serde_json::Value = serde_json::from_str("1.1805916207174113e+21").unwrap();
+        assert_eq!(float_of(record("Float", x)), 2f64.powi(70));
+        let x: serde_json::Value = serde_json::from_str("0.30000000000000004").unwrap();
+        assert_eq!(float_of(record("Float", x)), 0.1 + 0.2);
+    }
+
+    #[test]
+    fn int_past_i64_falls_back_to_float_not_zero() {
+        // 2^70 as JSON.stringify writes it, and 2^64 as an exact integer
+        // token that does not fit an i64.
+        let big: serde_json::Value = serde_json::from_str("1.1805916207174113e+21").unwrap();
+        assert_eq!(float_of(record("Int", big)), 2f64.powi(70));
+        let past_i64: serde_json::Value = serde_json::from_str("18446744073709551616").unwrap();
+        assert_eq!(float_of(record("Int", past_i64)), 2f64.powi(64));
+        let past_i64_max: serde_json::Value = serde_json::from_str("9223372036854775808").unwrap();
+        assert_eq!(float_of(record("Int", past_i64_max)), 2f64.powi(63));
+    }
+
+    #[test]
+    fn non_number_payload_is_raw_not_zero() {
+        match record("Int", serde_json::json!("not a number")) {
+            ValueRecord::Raw { r, .. } => assert_eq!(r, "not a number"),
+            other => panic!("expected Raw, got {other:?}"),
+        }
+        match record("Float", serde_json::json!(null)) {
+            ValueRecord::Raw { .. } => {}
+            other => panic!("expected Raw, got {other:?}"),
+        }
+        match record("Float", serde_json::json!("Infinity")) {
+            ValueRecord::Raw { .. } => {}
+            other => panic!("expected Raw, got {other:?}"),
+        }
+    }
 }

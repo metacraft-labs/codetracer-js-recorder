@@ -450,9 +450,17 @@ function encodeInner(
             typeKind: "Raw",
           };
         }
-        return Number.isInteger(value)
-          ? { value, typeKind: "Int" }
-          : { value, typeKind: "Float" };
+        // `numberTypeKind()` in packages/runtime/src/runtime.ts: an `Int`
+        // only when a safe integer and not -0 (an `Int` has no negative
+        // zero, and past 2^53 an integer is no longer exact); every other
+        // finite number is a `Float`.
+        return {
+          value,
+          typeKind:
+            Number.isSafeInteger(value) && !Object.is(value, -0)
+              ? "Int"
+              : "Float",
+        };
       case "string": {
         const truncated =
           value.length > MAX_STRING_LENGTH

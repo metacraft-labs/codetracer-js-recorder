@@ -373,8 +373,9 @@ function encodeValue(value, depth, seen, maxSize) {
       case "number":
         if (value !== value) return { value: "NaN", typeKind: "Raw" };
         if (!isFinite(value)) return { value: value > 0 ? "Infinity" : "-Infinity", typeKind: "Raw" };
-        if (Number.isInteger(value)) return { value: value, typeKind: "Int" };
-        return { value: value, typeKind: "Float" };
+        // numberTypeKind() in packages/runtime/src/runtime.ts: an Int only
+        // when a safe integer and not -0, every other finite number a Float.
+        return { value: value, typeKind: Number.isSafeInteger(value) && !Object.is(value, -0) ? "Int" : "Float" };
       case "string":
         return { value: value.length > MAX_STRING_LENGTH ? value.slice(0, MAX_STRING_LENGTH) : value, typeKind: "String" };
       case "bigint": return { value: value.toString(), typeKind: "BigInt" };
@@ -488,11 +489,20 @@ function _ctStringifyNanos(value) {
   return "0";
 }
 
+// stringifyBatchJson() in packages/runtime/src/runtime.ts: JSON.stringify
+// writes -0 as 0, so a recorded -0 is sent as the string "-0", which the
+// addon decodes back to a Float of -0.0.
+function stringifyBatchJson(data) {
+  return JSON.stringify(data, function (_key, v) {
+    return typeof v === "number" && Object.is(v, -0) ? "-0" : v;
+  });
+}
+
 function flushBuffer() {
   if (bufLen === 0) return;
   try {
-    var valuesJson = valueEntries.length > 0 ? JSON.stringify(valueEntries) : "[]";
-    var writesJson = writeEntries.length > 0 ? JSON.stringify(writeEntries) : "[]";
+    var valuesJson = valueEntries.length > 0 ? stringifyBatchJson(valueEntries) : "[]";
+    var writesJson = writeEntries.length > 0 ? stringifyBatchJson(writeEntries) : "[]";
     var markersJson = markerEntries.length > 0 ? JSON.stringify(markerEntries) : "[]";
     addon.appendEvents(handle, eventKinds.slice(0, bufLen), ids.slice(0, bufLen), valuesJson, writesJson, markersJson);
   } catch(e) {
