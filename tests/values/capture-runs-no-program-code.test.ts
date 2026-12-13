@@ -423,6 +423,36 @@ describe("state the encoder reads through the platform's own getters", () => {
   }
 });
 
+describe("a platform getter is called only on the platform's own error", () => {
+  // Node's DOMException getters are JavaScript: on a value that is not a
+  // DOMException they throw a TypeError and set its `code` by assignment,
+  // which runs a setter the program put on `Object.prototype`. Node tells
+  // the encoder which values are errors it made (`util.types.isNativeError`).
+  // A browser's getters check their receiver natively, so the browser
+  // runtime, which cannot be asked this outside a browser, is not.
+  it("records a value that only inherits DOMException's getter as [getter], running no setter (the runtime package)", () => {
+    const called: string[] = [];
+    Object.defineProperty(Object.prototype, "code", {
+      set() {
+        called[called.length] = "code setter";
+      },
+      configurable: true,
+    });
+    let inherited: EncodedValue;
+    let real: EncodedValue;
+    try {
+      inherited = encodeInNode(Object.create(DOMException.prototype));
+      real = encodeInNode(new DOMException("aborted", "AbortError"));
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).code;
+    }
+    expect(called).toEqual([]);
+    expect(inherited).toEqual({ value: "[getter]", typeKind: "Error" });
+    // Control: a DOMException is still recorded by its message.
+    expect(real).toEqual({ value: "aborted", typeKind: "Error" });
+  });
+});
+
 describe("a typed array is read by its length, never by listing its keys", () => {
   /**
    * An encoder created while `Object.keys` counts its calls: the encoder
@@ -970,6 +1000,17 @@ class LoudError extends Error {
   get message() { count("message getter"); return "loud"; }
 }
 probe("error", new LoudError());
+// Node's DOMException getters are JavaScript: on a value that is not a
+// DOMException they throw a TypeError whose code they set by assignment.
+Object.defineProperty(Object.prototype, "code", {
+  set(value) { count("code setter"); },
+  configurable: true,
+});
+try {
+  probe("not a DOMException", Object.create(DOMException.prototype));
+} finally {
+  delete Object.prototype.code;
+}
 
 function replace(owner, ownerName, key) {
   const descriptor = Object.getOwnPropertyDescriptor(owner, key);
@@ -1097,6 +1138,13 @@ describe("the runner record generates runs no program code while capturing", () 
 
   it("records an error whose message is a getter as [getter]", () => {
     expect(probed("error")).toMatchObject({ kind: "Raw", r: "[getter]" });
+  });
+
+  it("does not call the platform's message getter on a value that is not the platform's error", () => {
+    expect(probed("not a DOMException")).toMatchObject({
+      kind: "Raw",
+      r: "[getter]",
+    });
   });
 
   it("records the values the replaced built-ins hold as the originals read them", () => {

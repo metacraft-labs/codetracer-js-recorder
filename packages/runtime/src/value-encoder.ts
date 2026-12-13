@@ -31,7 +31,15 @@
  *     calls the constructor's `Symbol.hasInstance`. The one getter it calls
  *     is a platform's own that reads internal state, captured likewise:
  *     `DOMException.prototype.message`, and only where it is the accessor
- *     the error's prototype chain holds.
+ *     the error's prototype chain holds and the value is an error the
+ *     platform made, where the platform can say so
+ *     (`platform.isNativeError`): Node's getter is JavaScript, and on any
+ *     other value it throws a `TypeError` whose `code` it sets by
+ *     assignment, which runs a setter the program put on
+ *     `Object.prototype`. A value that only inherits the getter is
+ *     `Error "[getter]"`. Not guarded: an error Node made, with no message
+ *     of its own, whose prototype the program set to
+ *     `DOMException.prototype`.
  *   - The options are read as the encoder's own properties, never looked
  *     up on `Object.prototype`, where the program can define a getter. The
  *     runtimes' event paths pass none: `encodeEventValue` takes the
@@ -86,6 +94,14 @@ export interface ValueEncoderPlatform {
    * such check.
    */
   isProxy?: (value: object) => boolean;
+  /**
+   * Whether `value` is an error the platform made, answered from its
+   * internal slots (Node: `util.types.isNativeError`). Where it is given,
+   * the encoder calls a platform getter of an error (`DOMException`'s
+   * `message`) only on such a value. Absent in a browser, whose getters
+   * check their receiver natively and run no script when it fails.
+   */
+  isNativeError?: (value: object) => boolean;
 }
 
 /** The nodes one event may still encode, across all of its values. */
@@ -179,6 +195,10 @@ export function createValueEncoder(
   const isProxy =
     platform !== undefined && typeof platform.isProxy === "function"
       ? platform.isProxy
+      : undefined;
+  const isNativeError =
+    platform !== undefined && typeof platform.isNativeError === "function"
+      ? platform.isNativeError
       : undefined;
   // Argument lists for `apply`, made once: the encoder never changes them.
   const NO_ARGUMENTS: never[] = [];
@@ -592,11 +612,18 @@ export function createValueEncoder(
 
   /**
    * An error, by its `message`: a data property's value, or what the
-   * platform's own `DOMException.prototype.message` getter reads; any
-   * other accessor is `[getter]`, not called.
+   * platform's own `DOMException.prototype.message` getter reads from an
+   * error the platform made; any other accessor is `[getter]`, not called.
    */
   function encodeError(error: object): EncodedValue {
-    const message = inheritedProperty(error, "message", domExceptionMessage);
+    // Where the platform can tell (Node), its getter is offered only for
+    // an error it made: on anything else Node's getter runs the path that
+    // reports a wrong receiver, which assigns to the error it throws.
+    const platformMessage =
+      isNativeError === undefined || isNativeError(error) === true
+        ? domExceptionMessage
+        : undefined;
+    const message = inheritedProperty(error, "message", platformMessage);
     let text: string;
     if (message === ACCESSOR) text = "[getter]";
     else if (message === ABSENT || message === UNREADABLE) text = "";

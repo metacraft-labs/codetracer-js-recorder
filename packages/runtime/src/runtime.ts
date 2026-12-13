@@ -183,9 +183,13 @@ export function stringifyBatchJson(data: unknown): string {
  * built-ins it reads values with are captured before the program can
  * replace them (see `value-encoder.ts`). Node tells a Proxy apart without
  * touching it, so a proxy is recorded as `[Proxy]` and none of its traps
- * run.
+ * run; and it tells which values are errors it made, so its JavaScript
+ * `DOMException` getters are called only on those.
  */
-const valueEncoder = createValueEncoder({ isProxy: nodeTypes.isProxy });
+const valueEncoder = createValueEncoder({
+  isProxy: nodeTypes.isProxy,
+  isNativeError: nodeTypes.isNativeError,
+});
 
 /**
  * The nodes one event may encode across all of its values: the default

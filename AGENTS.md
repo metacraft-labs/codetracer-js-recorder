@@ -413,7 +413,9 @@ its `get` trap), and calls only built-ins it captured when the runtime loaded,
 a method through the captured `Reflect.apply`, a static function (`Object.keys`,
 `Object.hasOwn`) as captured (no `instanceof`, no `toString`/`toJSON`,
 no `Map.prototype.forEach`; the one getter it calls is the platform's own
-`DOMException.prototype.message`). It reads its options as own properties,
+`DOMException.prototype.message`, in Node only on an error Node made,
+`util.types.isNativeError`, since Node's getter is JavaScript whose
+wrong-receiver path assigns to the error it throws). It reads its options as own properties,
 and lists a typed array's indices by its length, never with `Object.keys`.
 It runs on every value of every event, so it is held to the speed of a plain
 walk by `tests/benchmarks/benchmarks.test.ts`: the runtimes' event paths call
