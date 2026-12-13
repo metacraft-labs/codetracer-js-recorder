@@ -5,10 +5,11 @@
  *
  * 1. Instruments the entry file (and directory siblings if entry is a dir).
  * 2. Creates a temp directory with:
- *    - Instrumented source code
+ *    - Instrumented source code (and, for a directory entry, the
+ *      directory's other files, copied as they are)
  *    - codetracer.manifest.json
- *    - __ct_runner.js — a bootstrap script that sets up the runtime + addon
- * 3. Executes __ct_runner.js with Node.js as a child process.
+ *    - __ct_runner.cjs — a bootstrap script that sets up the runtime + addon
+ * 3. Executes __ct_runner.cjs with Node.js as a child process.
  * 4. Reports the trace directory path on completion.
  *
  * The recorder always writes the canonical CTFS multi-stream container into
@@ -19,9 +20,12 @@
  *
  * Environment variables (each a fallback for the flag it names; the flag wins):
  *   CODETRACER_JS_RECORDER_OUT_DIR    Fallback for --out-dir.
- *   CODETRACER_JS_RECORDER_DISABLED   When set to "1" / "true", skip recording
- *                                     entirely and exit 0 without running the
- *                                     target program.
+ *   CODETRACER_JS_RECORDER_DISABLED   When set to "1" / "true", write no trace
+ *                                     but still run the target program,
+ *                                     uninstrumented, with plain `node`, and
+ *                                     exit with its exit status as when
+ *                                     recording (128+N when signal N kills
+ *                                     it).
  */
 
 import * as fs from "node:fs";
@@ -46,12 +50,36 @@ import type {
 } from "@codetracer/instrumenter";
 
 /**
- * Recursively collect all instrumentable files under a directory.
- *
- * Uses glob-based include/exclude filtering via picomatch.
- * By default, includes all JS/TS files and excludes node_modules.
+ * The directories, by name, that the walk of a directory entry does not
+ * descend into. `node_modules` is linked into the staging directory instead
+ * (`linkNodeModules`), never copied: a copy made through that link would
+ * write into the project's own `node_modules`. `.git` holds the
+ * repository's history, which can be far larger than the program, and
+ * changes while `git` runs (its lock files come and go); a program that
+ * reads it finds nothing there under `record`.
  */
-function collectFiles(dir: string, filterOpts?: FilterOptions): string[] {
+const UNSTAGED_DIRECTORIES: ReadonlySet<string> = new Set([
+  "node_modules",
+  ".git",
+]);
+
+/**
+ * Recursively collect the files of a directory entry: every regular file
+ * under `dir`, in the order the walk meets them, except those inside an
+ * {@link UNSTAGED_DIRECTORIES} directory or inside `outputDir`, the
+ * recording's own output directory, when it lies in `dir` (`record .`
+ * writes to `./ct-traces/`, and each trace there keeps a copy of the
+ * program's sources, which would otherwise be staged, instrumented and even
+ * taken for the program's `index.js`).
+ *
+ * The program runs from a staging copy of the directory, so the copy must
+ * hold every file the program may load or read, not only the sources that
+ * are instrumented: under `node`, `require("./config.json")` or a data file
+ * read next to `__dirname` resolves against the directory itself. The
+ * caller decides which of these files are instrumented and copies the rest
+ * as they are.
+ */
+function collectFiles(dir: string, outputDir: string): string[] {
   const results: string[] = [];
 
   function walk(current: string): void {
@@ -59,13 +87,11 @@ function collectFiles(dir: string, filterOpts?: FilterOptions): string[] {
     for (const entry of entries) {
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
-        walk(fullPath);
-      } else if (entry.isFile()) {
-        // Use relative path for glob matching
-        const relPath = path.relative(dir, fullPath);
-        if (shouldInstrument(relPath, filterOpts)) {
-          results.push(fullPath);
+        if (!UNSTAGED_DIRECTORIES.has(entry.name) && fullPath !== outputDir) {
+          walk(fullPath);
         }
+      } else if (entry.isFile()) {
+        results.push(fullPath);
       }
     }
   }
@@ -770,6 +796,19 @@ function recordingDisabledByEnv(): boolean {
 }
 
 /**
+ * The exit status `record` reports for a program that `signal` killed,
+ * recorded or not.  A signal leaves the program no exit status to mirror
+ * (`execFileSync`'s error has `status: null`), so this is the shell's
+ * 128+N convention for a signal this platform numbers (SIGKILL, 9, gives
+ * 137), and a plain failure, 1, for one it does not.  Never 0: a caller
+ * that checks only the exit status must not see a crashed program succeed.
+ */
+function signalExitStatus(signal: string): number {
+  const signum = (os.constants.signals as Record<string, number>)[signal];
+  return typeof signum === "number" ? 128 + signum : 1;
+}
+
+/**
  * Entry point for the `record` command.
  */
 export function recordCommand(args: string[]): void {
@@ -806,7 +845,16 @@ export function recordCommand(args: string[]): void {
       });
       process.exit(0);
     } catch (err: unknown) {
-      const exitErr = err as { status?: number };
+      const exitErr = err as { status?: number | null; signal?: string | null };
+      // Killed by a signal: report it as the recording path below does.
+      // Node reports a signal it has no name for (Linux real-time signals,
+      // 34-64) as `signal: ""`, which is falsy but still a signal death:
+      // compare with null, or such a program would make `record` exit 0.
+      // `signal` is null only when the program was not killed by a signal:
+      // https://nodejs.org/api/child_process.html#child_processspawnsynccommand-args-options
+      if (exitErr.signal != null) {
+        process.exit(signalExitStatus(exitErr.signal));
+      }
       process.exit(exitErr.status ?? 0);
     }
   }
@@ -829,6 +877,9 @@ export function recordCommand(args: string[]): void {
         }
       : undefined;
 
+  // Resolve output directory for traces (a directory entry's walk skips it)
+  const traceOutDir = path.resolve(outDir);
+
   // Collect files to instrument
   let files: string[];
   let baseDir: string;
@@ -836,9 +887,11 @@ export function recordCommand(args: string[]): void {
 
   if (isDir) {
     baseDir = entryPath;
-    // Select the entry independently of instrumentation filters. Excluded
-    // source files must still exist when the instrumented app requires them.
-    files = collectFiles(entryPath);
+    // Stage every file of the directory, not only its sources: the program
+    // may load or read any of them. Select the entry independently of
+    // instrumentation filters. Excluded source files must still exist when
+    // the instrumented app requires them.
+    files = collectFiles(entryPath, traceOutDir);
     // Look for index.js or index.ts as entry point
     const indexFile = files.find(
       (f) => path.basename(f) === "index.js" || path.basename(f) === "index.ts",
@@ -891,10 +944,28 @@ export function recordCommand(args: string[]): void {
 
     for (const file of files) {
       const relPath = path.relative(baseDir, file);
-      if (isDir && !shouldInstrument(relPath, filterOpts)) {
+      // A file of a directory entry is instrumented only when it is a JS/TS
+      // source (the default filter) that --include/--exclude select; any
+      // other file (a JSON module, a data file, an excluded source) is
+      // copied as it is, whatever glob --include gives.
+      if (
+        isDir &&
+        !(shouldInstrument(relPath) && shouldInstrument(relPath, filterOpts))
+      ) {
         const plainPath = path.join(tmpDir, relPath);
-        fs.mkdirSync(path.dirname(plainPath), { recursive: true });
-        fs.copyFileSync(file, plainPath);
+        try {
+          fs.mkdirSync(path.dirname(plainPath), { recursive: true });
+          fs.copyFileSync(file, plainPath);
+        } catch (err) {
+          // The walk lists files the program may never open: one this user
+          // cannot read, or one deleted since it was listed.  Under `node`
+          // such a file does not stop the program, so it must not stop the
+          // recording either: it is left out, and the program fails only if
+          // it opens it.
+          console.error(
+            `Warning: could not stage '${file}' (${err}); the recorded program will not find it.`,
+          );
+        }
         continue;
       }
       const originalCode = fs.readFileSync(file, "utf-8");
@@ -995,7 +1066,10 @@ export function recordCommand(args: string[]): void {
 
     if (slices.length === 0) {
       console.error("Error: no files were successfully instrumented.");
-      process.exit(1);
+      // `return`, not `process.exit()`: the `finally` below must still
+      // remove the staging directory, which holds a copy of the project.
+      process.exitCode = 1;
+      return;
     }
 
     // Merge manifests and write
@@ -1040,11 +1114,10 @@ export function recordCommand(args: string[]): void {
       console.error(
         `Error: native addon not found at '${addonPath}'. Run 'just build-native' first.`,
       );
-      process.exit(1);
+      // As above: let the `finally` remove the staging directory.
+      process.exitCode = 1;
+      return;
     }
-
-    // Resolve output directory for traces
-    const traceOutDir = path.resolve(outDir);
 
     // Determine the instrumented entry file path.  The instrumented
     // output keeps the original filename (autoformat only changes
@@ -1068,7 +1141,11 @@ export function recordCommand(args: string[]): void {
       stepLocalsMaxSize: resolveStepLocalsMaxSize(),
     });
 
-    const runnerPath = path.join(tmpDir, "__ct_runner.js");
+    // `.cjs`, because the runner is CommonJS whatever the program is: a
+    // directory entry's own package.json is staged beside it, and its
+    // `"type": "module"` would make Node load a `.js` runner as an ES
+    // module (https://nodejs.org/api/packages.html#determining-module-system).
+    const runnerPath = path.join(tmpDir, "__ct_runner.cjs");
     fs.writeFileSync(runnerPath, runnerCode);
 
     // Execute the runner with Node.js
@@ -1114,10 +1191,7 @@ export function recordCommand(args: string[]): void {
         console.error(
           `Warning: recorded program was killed by signal ${exitErr.signal}`,
         );
-        const signum = (os.constants.signals as Record<string, number>)[
-          exitErr.signal
-        ];
-        process.exitCode = signum === undefined ? 1 : 128 + signum;
+        process.exitCode = signalExitStatus(exitErr.signal);
       } else {
         // `execFileSync` threw without a status or a signal — the child
         // could not be spawned at all (missing interpreter, bad cwd).

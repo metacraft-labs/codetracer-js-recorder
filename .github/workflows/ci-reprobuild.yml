@@ -107,13 +107,25 @@ jobs:
         # reprobuild engine identically to `just build`.
         run: dev-exec repro build
 
+      - name: repro graph matches the Justfile
+        # `repro build` and `repro test` must build and test what `just build`
+        # and `just test` do. This reads the Justfile and this host's
+        # `repro graph default` / `repro graph test`, builds and runs nothing,
+        # and names every step one side has and the other lacks
+        # (tests/verify-repro-graph-equivalence.mjs says what it compares).
+        run: dev-exec just verify-repro-graph
+
       - name: repro test
-        # Materialises the `test` collection. It also builds ct-print in the
-        # sibling `../codetracer-trace-format-nim`, which the vitest suite of
-        # `just test (cross-check)` below decodes every recording with:
-        # `repro.nim` declares that compile as an edge, through the sibling's
-        # own `buildCtPrint` constructor, so the declared C compiler and
-        # zstd-dev reach it on every host, Windows included.
+        # Materialises the `test` collection: the cargo tests, the whole
+        # Vitest suite and the guards `just test` runs, after everything
+        # `repro build` builds. Before the suite it also builds the tools the
+        # suite runs from sibling checkouts, as edges of the graph: ct-print
+        # in `../codetracer-trace-format-nim` (through that sibling's own
+        # `buildCtPrint` constructor, so the declared C compiler and zstd-dev
+        # reach it on every host, Windows included), and codetracer's
+        # `ct-jsbound` and `session-manager` with the arguments of
+        # `just build-codetracer-test-bins`. `just test (cross-check)` below
+        # reads the same binaries.
         run: dev-exec repro test
 
       - name: just build (cross-check)
@@ -147,6 +159,9 @@ jobs:
       - name: Build codetracer test binaries
         # The boundary replay tests `just test` runs need `ct-jsbound` and
         # `session-manager` from the codetracer sibling; same recipe as ci.yml.
+        # `repro test` above has already built them, with the same arguments
+        # and into the same target directories; this step keeps the
+        # cross-check independent of what `repro test` did.
         run: dev-exec just build-codetracer-test-bins
 
       - name: just test (cross-check)

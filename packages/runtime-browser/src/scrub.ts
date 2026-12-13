@@ -272,6 +272,19 @@ const SECRET_WORDS = [
   "signature",
 ];
 
+/** {@link SECRET_WORDS} as one pattern, matched anywhere, in any case. */
+const SECRET_NAMED = new RegExp(SECRET_WORDS.join("|"), "i");
+
+/**
+ * Whether `text` holds one of the words that make a key secret-named
+ * ({@link SECRET_WORDS}), in any case. The same heuristic judges a form
+ * field by its names where its type does not say what it holds
+ * (`ambiguousInputType` in `sensitive.ts`).
+ */
+export function secretNamed(text: string): boolean {
+  return SECRET_NAMED.test(text);
+}
+
 /**
  * One left-to-right scan; at each position the first rule that matches
  * wins, in the order and with the placeholders of the exception templating
