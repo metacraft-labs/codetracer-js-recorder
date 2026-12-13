@@ -13,8 +13,11 @@
  *   - A Proxy is encoded as `Raw "[Proxy]"` without touching its target or
  *     handler, where the platform can tell one apart (Node's
  *     `util.types.isProxy`, passed in as `platform.isProxy`). A browser has
- *     no such check, so there a descriptor read on a proxy still runs its
- *     `getOwnPropertyDescriptor` trap (never its `get` trap).
+ *     no such check, so there a proxy is read as any object is, and those
+ *     reads run its handler's `getPrototypeOf` trap (up to 256 times, along
+ *     its prototype chain), its `ownKeys` trap and its
+ *     `getOwnPropertyDescriptor` trap (never its `get` trap, and never a
+ *     getter behind it).
  *   - No method of the program is called: not `toString`, `toJSON`,
  *     `valueOf` or `Symbol.toPrimitive`, and not a built-in the program has
  *     replaced. Every built-in the encoder uses (`Map` and `Set` iteration,
@@ -23,12 +26,21 @@
  *     load, and is called through the captured `Reflect.apply`. A built-in
  *     object is told apart by its prototype chain and by the brand check of
  *     the captured method it is then read with, never by `instanceof`, which
- *     calls the constructor's `Symbol.hasInstance`.
+ *     calls the constructor's `Symbol.hasInstance`. The one getter it calls
+ *     is a platform's own that reads internal state, captured likewise:
+ *     `DOMException.prototype.message`, and only where it is the accessor
+ *     the error's prototype chain holds.
+ *   - The options are read as the encoder's own properties, never looked
+ *     up on `Object.prototype`, where the program can define a getter.
  *
  * Cycles, depth, collection size and string length are bounded as before:
  * `[circular]` for a value inside itself, `[depth limit]` past `maxDepth`
  * (default 5), `[... N more]` past `maxSize` elements (default 100), and
- * strings cut at 1000 characters.
+ * strings cut at 1000 characters. A typed array (a Node `Buffer` among
+ * them) is shown like any object, by fields named by its indices, but they
+ * are counted by its `length` rather than listed with `Object.keys`, which
+ * would make a string for every element of an array of any size; a property
+ * the program added to a typed array is therefore not shown.
  *
  * Those limits bound one value at a time, and still allow about 10^10
  * nodes in one. So the values of one event (a step's locals, a call's
@@ -145,7 +157,7 @@ export function createValueEncoder(
   /** The getter of a built-in accessor, e.g. `Map.prototype.size`. */
   function builtInGetter(
     prototype: object,
-    key: string,
+    key: PropertyKey,
   ): ((this: unknown) => unknown) | undefined {
     const descriptor = getOwnPropertyDescriptor(prototype, key);
     return descriptor !== undefined && typeof descriptor.get === "function"
@@ -205,6 +217,24 @@ export function createValueEncoder(
   const setIteratorNext = (
     getPrototypeOf(new Set().values()) as { next: () => unknown }
   ).next;
+  // %TypedArray%.prototype (https://tc39.es/ecma262/#sec-properties-of-the-%typedarrayprototype%-object),
+  // which every typed array's prototype inherits from. Its
+  // `Symbol.toStringTag` getter returns the array's type name for a typed
+  // array and `undefined` for any other value, a proxy and a `DataView`
+  // included, without throwing or running a trap; its `length` getter reads
+  // the length from the array's internal state (0 once its buffer is
+  // detached).
+  const typedArrayPrototype = getPrototypeOf(Uint8Array.prototype) as object;
+  const typedArrayTag = builtInGetter(typedArrayPrototype, Symbol.toStringTag);
+  const typedArrayLength = builtInGetter(typedArrayPrototype, "length");
+  // `DOMException.prototype.message`
+  // (https://webidl.spec.whatwg.org/#dom-domexception-message), where the
+  // platform has DOMException (browsers, Node): an accessor that reads the
+  // exception's internal state and runs no program code.
+  const domExceptionMessage =
+    typeof DOMException === "function"
+      ? builtInGetter(DOMException.prototype, "message")
+      : undefined;
 
   // ── Property reads ───────────────────────────────────────────────────
 
@@ -219,16 +249,30 @@ export function createValueEncoder(
    * getter is not called), {@link ABSENT} when there is no such property,
    * and {@link UNREADABLE} when reading the descriptor throws (a proxy's
    * trap, in a browser).
+   *
+   * An accessor whose getter is `platformGetter`, a getter of the
+   * platform's own captured at load (one that reads internal state and runs
+   * no program code), is read instead, by calling it on `receiver`; it is
+   * {@link UNREADABLE} when that throws (its brand check, for an object that
+   * only inherits the accessor).
    */
-  function ownProperty(object: object, key: PropertyKey): unknown {
+  function ownProperty(
+    object: object,
+    key: PropertyKey,
+    platformGetter?: (this: unknown) => unknown,
+    receiver?: object,
+  ): unknown {
     try {
       const descriptor = getOwnPropertyDescriptor(object, key);
       if (descriptor === undefined) return ABSENT;
       // `hasOwnProperty`, not `in`: `in` would find a `value` the program
-      // put on `Object.prototype`.
-      return apply(hasOwnProperty, descriptor, VALUE_KEY)
-        ? descriptor.value
-        : ACCESSOR;
+      // put on `Object.prototype`. The descriptor is a fresh object with
+      // its fields as own data properties, so reading them runs no code.
+      if (apply(hasOwnProperty, descriptor, VALUE_KEY)) return descriptor.value;
+      if (platformGetter !== undefined && descriptor.get === platformGetter) {
+        return apply(platformGetter, receiver, NO_ARGUMENTS);
+      }
+      return ACCESSOR;
     } catch {
       return UNREADABLE;
     }
@@ -266,12 +310,18 @@ export function createValueEncoder(
 
   /**
    * The value of property `key` of `object` or of the first object on its
-   * prototype chain that has it, read as {@link ownProperty} reads it.
+   * prototype chain that has it, read as {@link ownProperty} reads it (an
+   * accessor whose getter is `platformGetter` is read by calling it on
+   * `object`).
    */
-  function inheritedProperty(object: object, key: PropertyKey): unknown {
+  function inheritedProperty(
+    object: object,
+    key: PropertyKey,
+    platformGetter?: (this: unknown) => unknown,
+  ): unknown {
     let current: object | null = object;
     for (let i = 0; current !== null && i < MAX_PROTOTYPE_CHAIN; i++) {
-      const found = ownProperty(current, key);
+      const found = ownProperty(current, key, platformGetter, object);
       if (found !== ABSENT) return found;
       current = getPrototypeOf(current);
       if (current !== null && isAProxy(current)) return ABSENT;
@@ -510,9 +560,13 @@ export function createValueEncoder(
     return { value: text, typeKind: "Raw" };
   }
 
-  /** An error, by its `message`. */
+  /**
+   * An error, by its `message`: a data property's value, or what the
+   * platform's own `DOMException.prototype.message` getter reads; any
+   * other accessor is `[getter]`, not called.
+   */
   function encodeError(error: object): EncodedValue {
-    const message = inheritedProperty(error, "message");
+    const message = inheritedProperty(error, "message", domExceptionMessage);
     let text: string;
     if (message === ACCESSOR) text = "[getter]";
     else if (message === ABSENT || message === UNREADABLE) text = "";
@@ -602,25 +656,48 @@ export function createValueEncoder(
     return { value: elements, typeKind: "Set" };
   }
 
-  /** Any other object, by its own enumerable string-keyed properties. */
+  /**
+   * The length of `object` if it is a typed array, read through the
+   * captured `%TypedArray%.prototype` getters, or -1.
+   */
+  function typedArrayLengthOf(object: object): number {
+    if (typedArrayTag === undefined || typedArrayLength === undefined) {
+      return -1;
+    }
+    if (apply(typedArrayTag, object, NO_ARGUMENTS) === undefined) return -1;
+    return apply(typedArrayLength, object, NO_ARGUMENTS) as number;
+  }
+
+  /**
+   * Any other object, by its own enumerable string-keyed properties; a
+   * typed array by its indices, counted from its length (see the module
+   * comment).
+   */
   function encodeStruct(
     object: object,
     depth: number,
     encoding: Encoding,
   ): EncodedValue {
-    let keys: string[];
-    try {
-      keys = objectKeys(object);
-    } catch {
-      // Keys that cannot be listed (a proxy's `ownKeys` trap, in a
-      // browser): an object is there, but nothing of it can be shown.
-      return { value: "[object]", typeKind: "Raw" };
+    const length = typedArrayLengthOf(object);
+    let keys: string[] | undefined;
+    let total: number;
+    if (length >= 0) {
+      total = length;
+    } else {
+      try {
+        keys = objectKeys(object);
+      } catch {
+        // Keys that cannot be listed (a proxy's `ownKeys` trap, in a
+        // browser): an object is there, but nothing of it can be shown.
+        return { value: "[object]", typeKind: "Raw" };
+      }
+      total = keys.length;
     }
-    const total = keys.length;
     const shown = least(total, encoding.maxSize);
     const fields: Array<{ name: string; value: EncodedValue }> = [];
     for (let i = 0; i < shown; i++) {
-      const name = keys[i];
+      // An index's name is the string `Object.keys` would list for it.
+      const name = keys === undefined ? toText(i) : keys[i];
       fields[i] = {
         name,
         value: encodeProperty(object, name, depth + 1, encoding),
@@ -635,22 +712,53 @@ export function createValueEncoder(
     return { value: { fields }, typeKind: "Struct" };
   }
 
+  /**
+   * Option `key` of `options`, read as its own data property: an option the
+   * caller leaves out is not looked up on `Object.prototype`, where the
+   * program can define a getter. `undefined` when it is absent or not
+   * readable that way.
+   */
+  function option(
+    options: ValueEncodeOptions | undefined,
+    key: string,
+  ): unknown {
+    if (options === undefined || options === null) return undefined;
+    const found = ownProperty(options, key);
+    return found === ABSENT || found === ACCESSOR || found === UNREADABLE
+      ? undefined
+      : found;
+  }
+
+  /**
+   * The budget an encoding takes its nodes from: the caller's, when it is a
+   * budget (an object whose own `remaining` is a number), a fresh one of the
+   * default size when the caller gives none, and a spent one when the
+   * caller gives something else: a broken budget stops the capture rather
+   * than unbounding it.
+   */
+  function budgetOf(given: unknown): NodeBudget {
+    if (given === undefined) return createBudget();
+    if (
+      typeof given === "object" &&
+      given !== null &&
+      typeof ownProperty(given, "remaining") === "number"
+    ) {
+      return given as NodeBudget;
+    }
+    return createBudget(0);
+  }
+
   return {
     encodeValue(value: unknown, options?: ValueEncodeOptions): EncodedValue {
       try {
-        const maxDepth =
-          options !== undefined && typeof options.maxDepth === "number"
-            ? options.maxDepth
-            : DEFAULT_MAX_DEPTH;
-        const maxSize =
-          options !== undefined && typeof options.maxSize === "number"
-            ? options.maxSize
-            : DEFAULT_MAX_SIZE;
-        const budget =
-          options !== undefined && options.budget !== undefined
-            ? options.budget
-            : createBudget();
-        return encode(value, 0, { maxDepth, maxSize, budget, ancestors: [] });
+        const maxDepth = option(options, "maxDepth");
+        const maxSize = option(options, "maxSize");
+        return encode(value, 0, {
+          maxDepth: typeof maxDepth === "number" ? maxDepth : DEFAULT_MAX_DEPTH,
+          maxSize: typeof maxSize === "number" ? maxSize : DEFAULT_MAX_SIZE,
+          budget: budgetOf(option(options, "budget")),
+          ancestors: [],
+        });
       } catch {
         return { value: "[encoding error]", typeKind: "Raw" };
       }

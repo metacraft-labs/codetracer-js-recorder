@@ -407,13 +407,18 @@ Value capture runs no program code. The three share one value encoder,
 `createValueEncoder` in `packages/runtime/src/value-encoder.ts`: it reads an
 object's own properties as descriptors (an accessor is `[getter]`, its getter
 is not called), records a Proxy as `[Proxy]` where the platform can tell one
-apart (Node's `util.types.isProxy`), and calls only built-ins it captured when
-the runtime loaded, through the captured `Reflect.apply` (no `instanceof`, no
-`toString`/`toJSON`, no `Map.prototype.forEach`). The runner embeds its source
-text at generation time, so the function must refer to nothing outside its own
-body; `packages/runtime-browser/src/value-encoder.ts` is a byte-identical copy.
-Both are checked by `tests/runtime/value-encoder-copies.test.ts`; edit the
-original and copy it. The `instrument --browser` stub sends objects as
+apart (Node's `util.types.isProxy`; a browser cannot, so there a proxy's
+`getPrototypeOf`, `ownKeys` and `getOwnPropertyDescriptor` traps run, never
+its `get` trap), and calls only built-ins it captured when the runtime loaded,
+through the captured `Reflect.apply` (no `instanceof`, no `toString`/`toJSON`,
+no `Map.prototype.forEach`; the one getter it calls is the platform's own
+`DOMException.prototype.message`). It reads its options as own properties,
+and lists a typed array's indices by its length, never with `Object.keys`.
+The runner embeds its source text at generation time, so the function must
+refer to nothing outside its own body (globals aside);
+`packages/runtime-browser/src/value-encoder.ts` is a byte-identical copy. Both
+are checked by `tests/runtime/value-encoder-copies.test.ts`; edit the original
+and copy it. The `instrument --browser` stub sends objects as
 `[object]` and follows the same rules for what it does read (a function's
 name, the built-ins it encodes primitives with). Pinned by
 `tests/values/capture-runs-no-program-code.test.ts` and

@@ -87,7 +87,7 @@ describe("the value encoder's copies", () => {
           null, true, 7, 1.5, NaN, -Infinity, "x".repeat(1001), 10n,
           Symbol("s"), named, new Date(0), /a/gi, new Error("boom"),
           new Map([["k", 1]]), new Set([2]), [1, 2, 3], withGetter, cyclic,
-          { a: { b: { c: { d: { e: { f: 1 } } } } } },
+          { a: { b: { c: { d: { e: { f: 1 } } } } } }, new Uint8Array([4, 5]),
         ].map(function (value) { return encoder.encodeValue(value); });
       })()`,
       context,
@@ -191,6 +191,15 @@ describe("the value encoder's copies", () => {
                 typeKind: "Struct",
               },
             },
+          ],
+        },
+        typeKind: "Struct",
+      },
+      {
+        value: {
+          fields: [
+            { name: "0", value: { value: 4, typeKind: "Int" } },
+            { name: "1", value: { value: 5, typeKind: "Int" } },
           ],
         },
         typeKind: "Struct",

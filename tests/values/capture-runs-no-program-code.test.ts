@@ -24,9 +24,17 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { encodeValue as encodeInNode } from "@codetracer/runtime";
-import type { EncodedValue } from "@codetracer/runtime";
+import {
+  createValueEncoder as createInNode,
+  encodeValue as encodeInNode,
+} from "@codetracer/runtime";
+import type {
+  EncodedValue,
+  ValueEncodeOptions,
+  ValueEncoder,
+} from "@codetracer/runtime";
 import { encodeValue as encodeInBrowser } from "../../packages/runtime-browser/src/index.js";
+import { createValueEncoder as createInBrowser } from "../../packages/runtime-browser/src/value-encoder.js";
 import { record, traceDirOf } from "../helpers/cli.js";
 import {
   ctPrintFull,
@@ -293,9 +301,10 @@ describe("value capture runs no program code", () => {
   });
 
   it("reads a Proxy through descriptors, never its get trap, where it cannot tell one apart (the browser runtime)", () => {
-    // A browser has no `util.types.isProxy`: the descriptor reads run the
-    // proxy's `ownKeys` and `getOwnPropertyDescriptor` traps, but a getter
-    // behind the proxy is still not called, and neither is its `get` trap.
+    // A browser has no `util.types.isProxy`: the encoder reads a proxy as it
+    // reads any object, which runs the proxy's `getPrototypeOf`, `ownKeys`
+    // and `getOwnPropertyDescriptor` traps, but a getter behind the proxy is
+    // still not called, and neither is its `get` trap.
     const { calls, count } = counter();
     const target = {
       a: 1,
@@ -316,6 +325,238 @@ describe("value capture runs no program code", () => {
     ]);
     expect(calls).toEqual({});
   });
+});
+
+/** The two encoder factories: the Node runtime's and the browser's copy. */
+const FACTORIES: Array<[string, () => ValueEncoder]> = [
+  ["the runtime package", () => createInNode()],
+  ["the browser runtime", () => createInBrowser()],
+];
+
+const NONE: EncodedValue = { value: null, typeKind: "None" };
+
+/** `value` as an `Int`. */
+function int(value: number): EncodedValue {
+  return { value, typeKind: "Int" };
+}
+
+describe("state the encoder reads through the platform's own getters", () => {
+  for (const [where, encode] of ENCODERS) {
+    it(`records a DOMException by its message (${where})`, () => {
+      // `message` is an accessor of `DOMException.prototype`
+      // (https://webidl.spec.whatwg.org/#dom-domexception-message) that
+      // reads the exception's internal state: the platform's getter, which
+      // runs no program code, is called.
+      expect(encode(new DOMException("aborted", "AbortError"))).toEqual({
+        value: "aborted",
+        typeKind: "Error",
+      });
+      expect(
+        encode({ list: [new DOMException("timed out", "TimeoutError")] }),
+      ).toEqual({
+        value: {
+          fields: [
+            {
+              name: "list",
+              value: {
+                value: [{ value: "timed out", typeKind: "Error" }],
+                typeKind: "Seq",
+              },
+            },
+          ],
+        },
+        typeKind: "Struct",
+      });
+    });
+
+    it(`does not call a message getter the program defines on a DOMException (${where})`, () => {
+      const { calls, count } = counter();
+      class Defined extends DOMException {}
+      Object.defineProperty(Defined.prototype, "message", {
+        get() {
+          count("subclass getter");
+          return "defined";
+        },
+      });
+      const own = new DOMException("aborted");
+      Object.defineProperty(own, "message", {
+        get() {
+          count("own getter");
+          return "own";
+        },
+      });
+      const ERROR_GETTER = { value: "[getter]", typeKind: "Error" };
+      expect(encode(new Defined("aborted"))).toEqual(ERROR_GETTER);
+      expect(encode(own)).toEqual(ERROR_GETTER);
+      // The platform's getter replaced after the encoder captured it.
+      const original = Object.getOwnPropertyDescriptor(
+        DOMException.prototype,
+        "message",
+      )!;
+      Object.defineProperty(DOMException.prototype, "message", {
+        get() {
+          count("replaced getter");
+          return "replaced";
+        },
+        configurable: true,
+      });
+      let replaced: EncodedValue;
+      try {
+        replaced = encode(new DOMException("aborted"));
+      } finally {
+        Object.defineProperty(DOMException.prototype, "message", original);
+      }
+      expect(replaced).toEqual(ERROR_GETTER);
+      expect(calls).toEqual({});
+    });
+  }
+});
+
+describe("a typed array is read by its length, never by listing its keys", () => {
+  /**
+   * An encoder created while `Object.keys` counts its calls: the encoder
+   * captures it then, so every listing it makes later is counted.
+   */
+  function withCountedKeys(create: () => ValueEncoder): {
+    encoder: ValueEncoder;
+    listed: () => number;
+  } {
+    const keys = Object.keys;
+    let listed = 0;
+    Object.keys = ((o: object) => {
+      listed++;
+      return keys(o);
+    }) as typeof Object.keys;
+    try {
+      return { encoder: create(), listed: () => listed };
+    } finally {
+      Object.keys = keys;
+    }
+  }
+
+  for (const [where, create] of FACTORIES) {
+    it(`shows a large typed array's first elements without listing its indices (${where})`, () => {
+      const { encoder, listed } = withCountedKeys(create);
+      // `Object.keys` of it would make a million strings, for every event
+      // that captures it.
+      const large = new Uint8Array(1_000_000);
+      large[0] = 7;
+      large[99] = 9;
+      const fields = fieldsOf(encoder.encodeValue(large));
+      expect(listed(), "Object.keys calls").toBe(0);
+      expect(fields).toHaveLength(101);
+      expect(fields[0]).toEqual({ name: "0", value: int(7) });
+      expect(fields[1]).toEqual({ name: "1", value: int(0) });
+      expect(fields[99]).toEqual({ name: "99", value: int(9) });
+      expect(fields[100]).toEqual({ name: "[... 999900 more]", value: NONE });
+
+      // Control: an ordinary object is listed with the captured
+      // `Object.keys`, so the count above would have seen a listing.
+      encoder.encodeValue({ a: 1 });
+      expect(listed()).toBe(1);
+    });
+
+    it(`shows a typed array, a Buffer and a DataView as it did by their keys (${where})`, () => {
+      const { encoder, listed } = withCountedKeys(create);
+      expect(fieldsOf(encoder.encodeValue(new Int16Array([1, -2, 3])))).toEqual(
+        [
+          { name: "0", value: int(1) },
+          { name: "1", value: int(-2) },
+          { name: "2", value: int(3) },
+        ],
+      );
+      expect(
+        fieldsOf(encoder.encodeValue(new Float64Array([0.5, NaN]))),
+      ).toEqual([
+        { name: "0", value: { value: 0.5, typeKind: "Float" } },
+        { name: "1", value: { value: "NaN", typeKind: "Raw" } },
+      ]);
+      expect(fieldsOf(encoder.encodeValue(new BigInt64Array([5n])))).toEqual([
+        { name: "0", value: { value: "5", typeKind: "BigInt" } },
+      ]);
+      expect(fieldsOf(encoder.encodeValue(Buffer.from("hi")))).toEqual([
+        { name: "0", value: int(104) },
+        { name: "1", value: int(105) },
+      ]);
+      expect(listed(), "Object.keys calls").toBe(0);
+      // A DataView is a view but not a typed array: an object without
+      // fields, listed as it always was.
+      expect(
+        fieldsOf(encoder.encodeValue(new DataView(new ArrayBuffer(8)))),
+      ).toEqual([]);
+      expect(listed()).toBe(1);
+    });
+  }
+});
+
+describe("the encoder reads its options as its own", () => {
+  for (const [where, create] of FACTORIES) {
+    it(`reads no option through Object.prototype (${where})`, () => {
+      // A runtime passes `{ maxSize, budget }` for a step's locals: an
+      // option it leaves out must not be looked up on `Object.prototype`,
+      // where the program can define a getter.
+      const encoder = create();
+      // Not `counter()`: its record of calls is an ordinary object, which
+      // would find the getters installed here.
+      const called: string[] = [];
+      const names = ["maxDepth", "maxSize", "budget"] as const;
+      for (const name of names) {
+        Object.defineProperty(Object.prototype, name, {
+          get() {
+            called[called.length] = name;
+            return undefined;
+          },
+          configurable: true,
+        });
+      }
+      const encoded: EncodedValue[] = [];
+      try {
+        const nested = { a: { b: { c: { d: { e: { f: 1 } } } } } };
+        const options: ValueEncodeOptions[] = [
+          {},
+          { maxSize: 1 },
+          { budget: encoder.createBudget() },
+        ];
+        for (const o of options) encoded.push(encoder.encodeValue(nested, o));
+      } finally {
+        for (const name of names) {
+          delete (Object.prototype as Record<string, unknown>)[name];
+        }
+      }
+      expect(called, "options read through Object.prototype").toEqual([]);
+      // The defaults applied: depth 5 cuts the sixth level.
+      const depthLimit = { value: "[depth limit]", typeKind: "Raw" };
+      for (const e of encoded) {
+        expect(JSON.stringify(e)).toContain(JSON.stringify(depthLimit));
+      }
+    });
+
+    it(`control: reads the options it is given (${where})`, () => {
+      const encoder = create();
+      expect(encoder.encodeValue([1, 2, 3], { maxSize: 1 })).toEqual({
+        value: [int(1), { value: "[... 2 more]", typeKind: "Raw" }],
+        typeKind: "Seq",
+      });
+      expect(encoder.encodeValue({ a: { b: 1 } }, { maxDepth: 1 })).toEqual({
+        value: {
+          fields: [
+            { name: "a", value: { value: "[depth limit]", typeKind: "Raw" } },
+          ],
+        },
+        typeKind: "Struct",
+      });
+      const budget = encoder.createBudget(2);
+      expect(encoder.encodeValue([1, 2, 3], { budget })).toEqual({
+        value: [
+          int(1),
+          { value: "[budget]", typeKind: "NonExpanded" },
+          { value: "[budget]", typeKind: "NonExpanded" },
+        ],
+        typeKind: "Seq",
+      });
+      expect(budget.remaining).toBe(0);
+    });
+  }
 });
 
 /** A proxy handler whose every trap counts its calls and forwards them. */

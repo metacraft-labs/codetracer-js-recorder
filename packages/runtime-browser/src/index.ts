@@ -415,10 +415,11 @@ export function resolveManifest(
 //
 // It is created when this module loads, so the built-ins it reads values
 // with are captured before the page can replace them. A browser has no
-// way to tell a Proxy apart without touching it, so a proxy is read
-// through its `ownKeys` and `getOwnPropertyDescriptor` traps (never its
-// `get` trap: a property is read as a descriptor, and an accessor is
-// recorded as `[getter]` without calling it).
+// way to tell a Proxy apart without touching it, so a proxy is read as any
+// object is, which runs its handler's `getPrototypeOf` (up to 256 times,
+// along its prototype chain), `ownKeys` and `getOwnPropertyDescriptor`
+// traps (never its `get` trap: a property is read as a descriptor, and an
+// accessor is recorded as `[getter]` without calling it).
 
 const valueEncoder = createValueEncoder();
 
