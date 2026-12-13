@@ -41,8 +41,13 @@ import {
 } from "@codetracer/instrumenter";
 // The generated runner re-implements the runtime inline (it must be a
 // dependency-free CommonJS script), but the *budgets* it encodes with
-// are imported from the real runtime so the two cannot drift.
-import { DEFAULT_STEP_LOCALS_MAX_SIZE } from "@codetracer/runtime";
+// are imported from the real runtime so the two cannot drift, and so is
+// its value encoder: `createValueEncoder` is self-contained, and the
+// runner embeds its source text (see `generateRunner`).
+import {
+  DEFAULT_STEP_LOCALS_MAX_SIZE,
+  createValueEncoder,
+} from "@codetracer/runtime";
 import type {
   ManifestSlice,
   FilterOptions,
@@ -371,109 +376,29 @@ var handle = addon.startRecording({
   columnAware: ${JSON.stringify(opts.columnAware)},
 });
 
-// Deep value encoding with depth/circular/size limits
-var MAX_STRING_LENGTH = 1000;
-var DEFAULT_MAX_DEPTH = 5;
-var DEFAULT_MAX_SIZE = 100;
-// M37: breadth budget for the per-step visible-locals snapshot.  Kept in
-// sync with DEFAULT_STEP_LOCALS_MAX_SIZE in packages/runtime/src/runtime.ts
-// and resolved from the same environment variable.
-var STEP_LOCALS_MAX_SIZE = ${JSON.stringify(opts.stepLocalsMaxSize)};
+// Value encoding: the encoder of @codetracer/runtime
+// (packages/runtime/src/value-encoder.ts), its source text embedded when
+// this runner was generated. It is created here, before the program loads,
+// so the built-ins it reads values with are the original ones. It reads an
+// object's properties as descriptors (an accessor is "[getter]" and its
+// getter is not called), records a Proxy as "[Proxy]" without running its
+// traps (util.types.isProxy), and calls no method of the program.
+var __ctValueEncoder = (${createValueEncoder.toString()})({
+  isProxy: require("util").types.isProxy,
+});
 
-// \`maxSize\` is the per-collection breadth budget.  It is a parameter
-// rather than a constant because the M37 per-step visible-locals
-// snapshot re-encodes every live binding on every step: a collection a
-// loop grows would otherwise cost O(steps x size), and encoding it would
-// dominate the recording.  Step snapshots pass a tighter budget; the
-// write event that records a binding on the step it is assigned still
-// uses the full one, so the complete value stays in the trace.
-function encodeValue(value, depth, seen, maxSize) {
-  if (depth === undefined) depth = 0;
-  if (seen === undefined) seen = new WeakSet();
-  if (maxSize === undefined) maxSize = DEFAULT_MAX_SIZE;
-  try {
-    if (value === undefined) return { value: null, typeKind: "None" };
-    if (value === null) return { value: null, typeKind: "None" };
-    switch (typeof value) {
-      case "boolean": return { value: value, typeKind: "Bool" };
-      case "number":
-        if (value !== value) return { value: "NaN", typeKind: "Raw" };
-        if (!isFinite(value)) return { value: value > 0 ? "Infinity" : "-Infinity", typeKind: "Raw" };
-        // numberTypeKind() in packages/runtime/src/runtime.ts: an Int only
-        // when a safe integer and not -0, every other finite number a Float.
-        return { value: value, typeKind: Number.isSafeInteger(value) && !Object.is(value, -0) ? "Int" : "Float" };
-      case "string":
-        return { value: value.length > MAX_STRING_LENGTH ? value.slice(0, MAX_STRING_LENGTH) : value, typeKind: "String" };
-      case "bigint": return { value: value.toString(), typeKind: "BigInt" };
-      case "symbol": return { value: value.toString(), typeKind: "Raw" };
-      case "function": return { value: value.name || "anonymous", typeKind: "FunctionKind" };
-      case "object": {
-        if (seen.has(value)) return { value: "[circular]", typeKind: "Raw" };
-        if (depth >= DEFAULT_MAX_DEPTH) return { value: "[depth limit]", typeKind: "Raw" };
-        seen.add(value);
-        try {
-          if (value instanceof Date) return { value: value.toISOString(), typeKind: "Raw" };
-          if (value instanceof RegExp) return { value: value.toString(), typeKind: "Raw" };
-          if (value instanceof Error) return { value: value.message, typeKind: "Error" };
-          if (Array.isArray(value)) {
-            var total = value.length;
-            var limit = Math.min(total, maxSize);
-            var elements = [];
-            for (var i = 0; i < limit; i++) elements.push(encodeValue(value[i], depth + 1, seen, maxSize));
-            if (total > maxSize) elements.push({ value: "[... " + (total - maxSize) + " more]", typeKind: "Raw" });
-            return { value: elements, typeKind: "Seq" };
-          }
-          if (value instanceof Map) {
-            var mapTotal = value.size;
-            var mapLimit = Math.min(mapTotal, maxSize);
-            var mapEntries = [];
-            var mapCount = 0;
-            value.forEach(function(v, k) {
-              if (mapCount < mapLimit) {
-                mapEntries.push({ key: encodeValue(k, depth + 1, seen, maxSize), value: encodeValue(v, depth + 1, seen, maxSize) });
-                mapCount++;
-              }
-            });
-            if (mapTotal > maxSize) mapEntries.push({ key: { value: "[... " + (mapTotal - maxSize) + " more]", typeKind: "Raw" }, value: { value: null, typeKind: "None" } });
-            return { value: mapEntries, typeKind: "TableKind" };
-          }
-          if (value instanceof Set) {
-            var setTotal = value.size;
-            var setLimit = Math.min(setTotal, maxSize);
-            var setElements = [];
-            var setCount = 0;
-            value.forEach(function(v) {
-              if (setCount < setLimit) {
-                setElements.push(encodeValue(v, depth + 1, seen, maxSize));
-                setCount++;
-              }
-            });
-            if (setTotal > maxSize) setElements.push({ value: "[... " + (setTotal - maxSize) + " more]", typeKind: "Raw" });
-            return { value: setElements, typeKind: "Set" };
-          }
-          // Plain object
-          var keys;
-          try { keys = Object.keys(value); } catch(e) { return { value: "[object]", typeKind: "Raw" }; }
-          var objTotal = keys.length;
-          var objLimit = Math.min(objTotal, maxSize);
-          var fields = [];
-          for (var j = 0; j < objLimit; j++) {
-            var k = keys[j];
-            var v;
-            try { v = value[k]; } catch(e) { v = "[access error]"; }
-            fields.push({ name: k, value: encodeValue(v, depth + 1, seen, maxSize) });
-          }
-          if (objTotal > maxSize) fields.push({ name: "[... " + (objTotal - maxSize) + " more]", value: { value: null, typeKind: "None" } });
-          return { value: { fields: fields }, typeKind: "Struct" };
-        } finally {
-          seen.delete(value);
-        }
-      }
-      default: return { value: typeof value, typeKind: "Raw" };
-    }
-  } catch(e) {
-    return { value: "[encoding error]", typeKind: "Raw" };
-  }
+// The breadth budget of the per-step visible-locals snapshot: kept in sync
+// with DEFAULT_STEP_LOCALS_MAX_SIZE in packages/runtime/src/runtime.ts and
+// resolved from the same environment variable.  It is tighter than the
+// encoder's default because the snapshot re-encodes every live binding on
+// every step: a collection a loop grows would otherwise cost
+// O(steps x size), and encoding it would dominate the recording.  The
+// write event that records a binding on the step it is assigned still uses
+// the full budget, so the complete value stays in the trace.
+var STEP_LOCALS_OPTIONS = { maxSize: ${JSON.stringify(opts.stepLocalsMaxSize)} };
+
+function encodeValue(value, options) {
+  return __ctValueEncoder.encodeValue(value, options);
 }
 
 // Event buffer (typed arrays for performance)
@@ -602,7 +527,7 @@ globalThis.__ct = {
       if (locals !== undefined && locals.length > 0) {
         encodedLocals = new Array(locals.length);
         for (var i = 0; i < locals.length; i++) {
-          encodedLocals[i] = encodeValue(locals[i], 0, undefined, STEP_LOCALS_MAX_SIZE);
+          encodedLocals[i] = encodeValue(locals[i], STEP_LOCALS_OPTIONS);
         }
       }
       pushEvent(0, siteId, encodedLocals === undefined ? undefined : { locals: encodedLocals });

@@ -13,6 +13,10 @@
 import { describe, it, expect } from "vitest";
 import { encodeValue } from "@codetracer/runtime";
 import type { EncodedValue } from "@codetracer/runtime";
+// The browser runtime's encoder is the same code (a copy of the runtime
+// package's `value-encoder.ts`) without Node's `util.types.isProxy`: it is
+// the one that still reads a Proxy, through its descriptor traps.
+import { encodeValue as encodeInBrowser } from "../../packages/runtime-browser/src/index.js";
 
 type TableEntry = { key: EncodedValue; value: EncodedValue };
 type StructValue = { fields: Array<{ name: string; value: EncodedValue }> };
@@ -150,7 +154,8 @@ describe("test_encode_value_unreadable_values", () => {
   });
 
   it("shows an object whose keys cannot be listed as `[object]`, not as an empty object", () => {
-    // A proxy whose `ownKeys` trap throws makes `Object.keys` throw.
+    // A proxy whose `ownKeys` trap throws makes `Object.keys` throw. Only an
+    // encoder that cannot tell a proxy apart reads it: the browser's.
     const unlistable = new Proxy(
       {},
       {
@@ -160,27 +165,56 @@ describe("test_encode_value_unreadable_values", () => {
       },
     );
 
-    expect(encodeValue(unlistable)).toEqual({
+    expect(encodeInBrowser(unlistable)).toEqual({
       value: "[object]",
       typeKind: "Raw",
     });
     // Its siblings are still shown.
-    expect(encodeValue({ before: 1, inner: unlistable, after: 2 })).toEqual({
-      value: {
-        fields: [
-          { name: "before", value: { value: 1, typeKind: "Int" } },
-          { name: "inner", value: { value: "[object]", typeKind: "Raw" } },
-          { name: "after", value: { value: 2, typeKind: "Int" } },
-        ],
+    expect(encodeInBrowser({ before: 1, inner: unlistable, after: 2 })).toEqual(
+      {
+        value: {
+          fields: [
+            { name: "before", value: { value: 1, typeKind: "Int" } },
+            { name: "inner", value: { value: "[object]", typeKind: "Raw" } },
+            { name: "after", value: { value: 2, typeKind: "Int" } },
+          ],
+        },
+        typeKind: "Struct",
       },
-      typeKind: "Struct",
+    );
+    // In Node the proxy is not read at all.
+    expect(encodeValue(unlistable)).toEqual({
+      value: "[Proxy]",
+      typeKind: "Raw",
     });
   });
 
   it("marks a value whose encoding fails as an encoding error, not as `null`", () => {
-    // A proxy whose `getPrototypeOf` trap throws makes every `instanceof`
-    // test the encoder runs on it throw. The value is there, so showing it
-    // as `None` (what `null` and `undefined` are shown as) would be wrong.
+    // The value is there, so showing it as `None` (what `null` and
+    // `undefined` are shown as) would be wrong. An invalid date has no ISO
+    // form, and an object that only inherits from `Date.prototype` fails the
+    // brand check of the `toISOString` the encoder captured.
+    const invalid = new Date(Number.NaN);
+    const notADate = Object.create(Date.prototype) as object;
+    for (const encode of [encodeValue, encodeInBrowser]) {
+      expect(encode(invalid)).toEqual({
+        value: "[encoding error]",
+        typeKind: "Raw",
+      });
+      expect(encode([1, notADate, 3])).toEqual({
+        value: [
+          { value: 1, typeKind: "Int" },
+          { value: "[encoding error]", typeKind: "Raw" },
+          { value: 3, typeKind: "Int" },
+        ],
+        typeKind: "Seq",
+      });
+    }
+  });
+
+  it("marks a proxy whose traps throw as an encoding error where it reads one (the browser)", () => {
+    // A proxy whose `getPrototypeOf` trap throws: the browser encoder looks
+    // for a built-in prototype on its chain and the trap throws there.
     const opaque = new Proxy(
       {},
       {
@@ -190,15 +224,34 @@ describe("test_encode_value_unreadable_values", () => {
       },
     );
 
-    expect(encodeValue(opaque)).toEqual({
+    expect(encodeInBrowser(opaque)).toEqual({
       value: "[encoding error]",
       typeKind: "Raw",
     });
-    expect(encodeValue([1, opaque, 3])).toEqual({
+    expect(encodeInBrowser([1, opaque, 3])).toEqual({
       value: [
         { value: 1, typeKind: "Int" },
         { value: "[encoding error]", typeKind: "Raw" },
         { value: 3, typeKind: "Int" },
+      ],
+      typeKind: "Seq",
+    });
+    // A function proxy whose `getOwnPropertyDescriptor` trap throws: its
+    // name cannot be read.
+    const nameless = new Proxy(function named(): void {}, {
+      getOwnPropertyDescriptor() {
+        throw new Error("descriptors are not available");
+      },
+    });
+    expect(encodeInBrowser(nameless)).toEqual({
+      value: "[encoding error]",
+      typeKind: "Raw",
+    });
+    // In Node neither proxy is read.
+    expect(encodeValue([opaque, nameless])).toEqual({
+      value: [
+        { value: "[Proxy]", typeKind: "Raw" },
+        { value: "[Proxy]", typeKind: "Raw" },
       ],
       typeKind: "Seq",
     });

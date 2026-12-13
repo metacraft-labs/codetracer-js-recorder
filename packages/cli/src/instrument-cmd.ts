@@ -204,21 +204,53 @@ ${recorderVersionDeclaration()}
     try { socket.send(lines.join("\\n") + "\\n"); } catch (e) {}
     queue.length = 0;
   }
+  // Encoding a value runs none of the page's code: the built-ins it calls
+  // are captured here, before the page can replace them, and called
+  // through the captured Reflect.apply, and a function's name is read
+  // through its descriptor (an accessor is "[getter]"; its getter is not
+  // called). The same rules as packages/runtime/src/value-encoder.ts,
+  // which this stub does not embed: it sends an object as "[object]".
+  var apply = Reflect.apply;
+  var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  var hasOwnProperty = Object.prototype.hasOwnProperty;
+  var stringSlice = String.prototype.slice;
+  var numberIsNaN = Number.isNaN;
+  var numberIsFinite = Number.isFinite;
+  var isSafeInteger = Number.isSafeInteger;
+  var objectIs = Object.is;
+  var VALUE_KEY = ["value"];
+  var STRING_PREFIX = [0, 1000];
+  function functionName(fn) {
+    var descriptor;
+    try {
+      descriptor = getOwnPropertyDescriptor(fn, "name");
+    } catch (e) {
+      return { value: "[encoding error]", typeKind: "Raw" };
+    }
+    if (descriptor !== undefined && !apply(hasOwnProperty, descriptor, VALUE_KEY)) {
+      return { value: "[getter]", typeKind: "FunctionKind" };
+    }
+    var name = descriptor === undefined ? undefined : descriptor.value;
+    return {
+      value: typeof name === "string" && name !== "" ? name : "anonymous",
+      typeKind: "FunctionKind",
+    };
+  }
   function encodeValue(v) {
     if (v === undefined || v === null) return { value: null, typeKind: "None" };
     var t = typeof v;
     if (t === "boolean") return { value: v, typeKind: "Bool" };
     if (t === "number") {
-      if (isNaN(v)) return { value: "NaN", typeKind: "Raw" };
-      if (!isFinite(v)) return { value: v > 0 ? "Infinity" : "-Infinity", typeKind: "Raw" };
+      if (numberIsNaN(v)) return { value: "NaN", typeKind: "Raw" };
+      if (!numberIsFinite(v)) return { value: v > 0 ? "Infinity" : "-Infinity", typeKind: "Raw" };
       // numberTypeKind() in packages/runtime/src/runtime.ts: an Int only
       // when a safe integer and not -0; every other finite number a Float.
-      return { value: v, typeKind: Number.isSafeInteger(v) && !Object.is(v, -0) ? "Int" : "Float" };
+      return { value: v, typeKind: isSafeInteger(v) && !objectIs(v, -0) ? "Int" : "Float" };
     }
     if (t === "string") {
-      return { value: v.length > 1000 ? v.slice(0, 1000) : v, typeKind: "String" };
+      return { value: v.length > 1000 ? apply(stringSlice, v, STRING_PREFIX) : v, typeKind: "String" };
     }
-    if (t === "function") return { value: v.name || "anonymous", typeKind: "FunctionKind" };
+    if (t === "function") return functionName(v);
     return { value: "[object]", typeKind: "Raw" };
   }
   // The session's program and args: the page's title and no args, unless
@@ -251,7 +283,8 @@ ${recorderVersionDeclaration()}
     step: function (siteId) { enqueue({ kind: "Step", siteId: siteId }); },
     enter: function (fnId, argsLike) {
       var args = [];
-      for (var i = 0; i < argsLike.length; i++) args.push(encodeValue(argsLike[i]));
+      // Index assignment, not push: the page can replace Array.prototype.push.
+      for (var i = 0; i < argsLike.length; i++) args[i] = encodeValue(argsLike[i]);
       enqueue({ kind: "Call", fnId: fnId, args: args });
     },
     ret: function (fnId, value) {

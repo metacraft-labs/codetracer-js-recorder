@@ -2,36 +2,668 @@
  * Capturing a value must not change what the program does.
  *
  * The encoder reads an object's own properties as property descriptors: a
- * data property is recorded by its value, and an accessor property is recorded
- * without its getter being called. Calling a getter during capture runs
- * program code the program never ran, so a getter with a side effect (a
- * counter, a lazy initialiser, a proxy trap) makes the recorded run differ
- * from the unrecorded one.
+ * data property is recorded by its value, and an accessor property is
+ * recorded as `[getter]` without its getter being called. Calling a getter
+ * during capture runs program code the program never ran, so a getter with a
+ * side effect (a counter, a lazy initialiser) makes the recorded run differ
+ * from the unrecorded one. For the same reason a Proxy is recorded as
+ * `[Proxy]` without running any of its traps where the platform can tell one
+ * apart (Node's `util.types.isProxy`), no conversion method of the program is
+ * called (`toString`, `toJSON`, `valueOf`, `Symbol.toPrimitive`), and the
+ * built-ins the encoder reads with (Map and Set iteration among them) are the
+ * ones the runtime captured when it loaded, not ones the program replaced.
  *
- * `it.fails` marks the getter test as a strict expected failure: it passes
- * while the encoder still calls the getter, and vitest fails it ("Expect test
- * to fail") once the encoder stops. When that happens, drop `.fails`.
+ * Every `__ct` runtime is held to it (AGENTS.md, "There are THREE
+ * implementations of the `__ct` runtime"): the runtime package's encoder and
+ * the browser runtime's are called directly here, and the runner `record`
+ * generates is recorded end to end. The stub `instrument --browser` writes
+ * has its own tests in `tests/cli/browser-runtime-stub.test.ts`.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
-import { encodeValue } from "@codetracer/runtime";
+import { encodeValue as encodeInNode } from "@codetracer/runtime";
+import type { EncodedValue } from "@codetracer/runtime";
+import { encodeValue as encodeInBrowser } from "../../packages/runtime-browser/src/index.js";
+import { record, traceDirOf } from "../helpers/cli.js";
+import {
+  ctPrintFull,
+  findCtFile,
+  requireCtPrint,
+  type CtFullBundle,
+  type CtFullValue,
+} from "../helpers/ct-print.js";
+import { runnerEncoding } from "../cli/recorded-values.js";
+
+type Encode = (value: unknown) => EncodedValue;
+type Field = { name: string; value: EncodedValue };
+
+/** The two encoders a test can call: the Node runtime's and the browser's. */
+const ENCODERS: Array<[string, Encode]> = [
+  ["the runtime package", (value) => encodeInNode(value)],
+  ["the browser runtime", (value) => encodeInBrowser(value)],
+];
+
+/** The fields of an encoded struct. */
+function fieldsOf(encoded: EncodedValue): Field[] {
+  expect(encoded.typeKind).toBe("Struct");
+  return (encoded.value as { fields: Field[] }).fields;
+}
+
+/** Calls of the program's code, by name, while a test watches. */
+type Calls = Record<string, number>;
+
+function counter(): { calls: Calls; count: (name: string) => void } {
+  const calls: Calls = {};
+  return {
+    calls,
+    count: (name) => {
+      calls[name] = (calls[name] ?? 0) + 1;
+    },
+  };
+}
+
+const GETTER: EncodedValue = { value: "[getter]", typeKind: "Raw" };
+const PROXY: EncodedValue = { value: "[Proxy]", typeKind: "Raw" };
+
+describe("test_capture_does_not_call_a_getter", () => {
+  for (const [where, encode] of ENCODERS) {
+    it(`control: a data property is recorded by its value (${where})`, () => {
+      expect(fieldsOf(encode({ counted: 42 }))).toEqual([
+        { name: "counted", value: { value: 42, typeKind: "Int" } },
+      ]);
+    });
+
+    it(`capturing an object does not call its getter and records [getter] (${where})`, () => {
+      const { calls, count } = counter();
+      const obj = {
+        get counted(): number {
+          count("getter");
+          return 42;
+        },
+      };
+      const fields = fieldsOf(encode(obj));
+      expect(calls, "the encoder called the getter while capturing").toEqual(
+        {},
+      );
+      expect(fields).toEqual([{ name: "counted", value: GETTER }]);
+    });
+  }
+});
 
 describe("value capture runs no program code", () => {
-  it("control: a data property is captured by its value", () => {
-    const encoded = encodeValue({ counted: 42 });
-    expect(encoded.typeKind).toBe("Struct");
-    expect(JSON.stringify(encoded)).toContain("42");
+  for (const [where, encode] of ENCODERS) {
+    it(`records accessors in arrays, nested objects and an error's message as [getter] (${where})`, () => {
+      const { calls, count } = counter();
+      const array = [1, 2];
+      Object.defineProperty(array, 1, {
+        enumerable: true,
+        get() {
+          count("element getter");
+          return 2;
+        },
+      });
+      class LoudError extends Error {
+        get message(): string {
+          count("message getter");
+          return "loud";
+        }
+      }
+      function named(): void {}
+      Object.defineProperty(named, "name", {
+        get() {
+          count("name getter");
+          return "named";
+        },
+      });
+      const encoded = encode({
+        array,
+        nested: { inner: array },
+        error: new LoudError(),
+        named,
+      });
+      expect(calls).toEqual({});
+      expect(fieldsOf(encoded)).toEqual([
+        {
+          name: "array",
+          value: {
+            value: [{ value: 1, typeKind: "Int" }, GETTER],
+            typeKind: "Seq",
+          },
+        },
+        {
+          name: "nested",
+          value: {
+            value: {
+              fields: [
+                {
+                  name: "inner",
+                  value: {
+                    value: [{ value: 1, typeKind: "Int" }, GETTER],
+                    typeKind: "Seq",
+                  },
+                },
+              ],
+            },
+            typeKind: "Struct",
+          },
+        },
+        { name: "error", value: { value: "[getter]", typeKind: "Error" } },
+        {
+          name: "named",
+          value: { value: "[getter]", typeKind: "FunctionKind" },
+        },
+      ]);
+    });
+
+    it(`calls no conversion method of the program (${where})`, () => {
+      const { calls, count } = counter();
+      const converting = {
+        toString(): string {
+          count("toString");
+          return "s";
+        },
+        toJSON(): string {
+          count("toJSON");
+          return "j";
+        },
+        valueOf(): number {
+          count("valueOf");
+          return 1;
+        },
+        [Symbol.toPrimitive](): string {
+          count("Symbol.toPrimitive");
+          return "p";
+        },
+      };
+      const date = new Date(0);
+      for (const method of ["toISOString", "toString", "toJSON", "valueOf"]) {
+        Object.defineProperty(date, method, {
+          value: () => {
+            count(`date ${method}`);
+            return "x";
+          },
+        });
+      }
+      const regExp = /a+/gi;
+      for (const property of ["source", "flags", "global", "ignoreCase"]) {
+        Object.defineProperty(regExp, property, {
+          get() {
+            count(`regExp ${property}`);
+            return "x";
+          },
+        });
+      }
+      Object.defineProperty(regExp, "toString", {
+        value: () => {
+          count("regExp toString");
+          return "x";
+        },
+      });
+      const encoded = encode([
+        converting,
+        new Map([[converting, converting]]),
+        new Set([converting]),
+        date,
+        regExp,
+        10n,
+        Symbol("s"),
+      ]);
+      expect(calls).toEqual({});
+      const elements = encoded.value as EncodedValue[];
+      // The methods are own enumerable data properties, so they are fields,
+      // recorded by name; `Symbol.toPrimitive` is a symbol key, not a field.
+      const method = (name: string): Field => ({
+        name,
+        value: { value: name, typeKind: "FunctionKind" },
+      });
+      expect(fieldsOf(elements[0])).toEqual([
+        method("toString"),
+        method("toJSON"),
+        method("valueOf"),
+      ]);
+      expect(elements.slice(3)).toEqual([
+        { value: "1970-01-01T00:00:00.000Z", typeKind: "Raw" },
+        { value: "/a+/gi", typeKind: "Raw" },
+        { value: "10", typeKind: "BigInt" },
+        { value: "Symbol(s)", typeKind: "Raw" },
+      ]);
+    });
+
+    it(`reads with the built-ins it captured, not ones the program replaced (${where})`, () => {
+      const value = {
+        map: new Map<unknown, unknown>([["k", { v: 1 }]]),
+        set: new Set([7]),
+        date: new Date(0),
+        regExp: /b/y,
+        error: new Error("boom"),
+        text: "y".repeat(1500),
+        list: [1.5, [2]],
+      };
+      const expected = encode(value);
+      const { calls, count } = counter();
+      const encoded = withReplacedBuiltIns(count, () => encode(value));
+      expect(calls, "replaced built-ins the encoder called").toEqual({});
+      expect(encoded).toEqual(expected);
+      // Fixture: the replacements count calls (the encoder's own result
+      // above was made without them).
+      const fixture = new Map([[1, 2]]);
+      withReplacedBuiltIns(count, () => fixture.forEach(() => {}));
+      expect(calls).toEqual({ "Map.prototype.forEach": 1 });
+    });
+  }
+
+  it("records a Proxy as [Proxy] and runs none of its traps (the runtime package)", () => {
+    const { calls, count } = counter();
+    const handler = countingHandler(count);
+    function target(): void {}
+    const proxies = {
+      object: new Proxy({ a: 1 }, handler),
+      array: new Proxy([1, 2], handler),
+      fn: new Proxy(target, handler),
+      revoked: (() => {
+        const { proxy, revoke } = Proxy.revocable({}, handler);
+        revoke();
+        return proxy;
+      })(),
+    };
+    // An ordinary object whose prototype is a proxy is read through its own
+    // properties; the prototype's `getPrototypeOf` trap is not run.
+    const inheriting = Object.create(new Proxy({}, handler)) as object;
+    Object.defineProperty(inheriting, "own", { value: 1, enumerable: true });
+    const encoded = encodeInNode({ ...proxies, inheriting });
+    expect(calls, "the encoder ran proxy traps").toEqual({});
+    expect(fieldsOf(encoded)).toEqual([
+      { name: "object", value: PROXY },
+      { name: "array", value: PROXY },
+      { name: "fn", value: PROXY },
+      { name: "revoked", value: PROXY },
+      {
+        name: "inheriting",
+        value: {
+          value: {
+            fields: [{ name: "own", value: { value: 1, typeKind: "Int" } }],
+          },
+          typeKind: "Struct",
+        },
+      },
+    ]);
   });
 
-  it.fails("capturing an object does not call its getter", () => {
-    let calls = 0;
-    const obj = {
-      get counted(): number {
-        calls += 1;
-        return 42;
+  it("reads a Proxy through descriptors, never its get trap, where it cannot tell one apart (the browser runtime)", () => {
+    // A browser has no `util.types.isProxy`: the descriptor reads run the
+    // proxy's `ownKeys` and `getOwnPropertyDescriptor` traps, but a getter
+    // behind the proxy is still not called, and neither is its `get` trap.
+    const { calls, count } = counter();
+    const target = {
+      a: 1,
+      get b(): number {
+        count("getter");
+        return 2;
       },
     };
-    encodeValue(obj);
-    expect(calls, "the encoder called the getter while capturing").toBe(0);
+    const proxy = new Proxy(target, {
+      get(t, key, receiver) {
+        count("get trap");
+        return Reflect.get(t, key, receiver);
+      },
+    });
+    expect(fieldsOf(encodeInBrowser(proxy))).toEqual([
+      { name: "a", value: { value: 1, typeKind: "Int" } },
+      { name: "b", value: GETTER },
+    ]);
+    expect(calls).toEqual({});
+  });
+});
+
+/** A proxy handler whose every trap counts its calls and forwards them. */
+function countingHandler(count: (name: string) => void): ProxyHandler<object> {
+  const handler: ProxyHandler<object> = {};
+  const traps = [
+    "apply",
+    "construct",
+    "defineProperty",
+    "deleteProperty",
+    "get",
+    "getOwnPropertyDescriptor",
+    "getPrototypeOf",
+    "has",
+    "isExtensible",
+    "ownKeys",
+    "preventExtensions",
+    "set",
+    "setPrototypeOf",
+  ] as const;
+  for (const trap of traps) {
+    (handler as Record<string, unknown>)[trap] = (...args: unknown[]) => {
+      count(`proxy ${trap}`);
+      return (Reflect[trap] as (...a: unknown[]) => unknown)(...args);
+    };
+  }
+  return handler;
+}
+
+/**
+ * The built-ins {@link withReplacedBuiltIns} itself uses, taken before it
+ * replaces any: its setup, its wrappers and its restore must not count as
+ * calls the encoder made, or call the wrappers they install.
+ */
+const apply = Reflect.apply;
+const getOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
+const defineProperty = Reflect.defineProperty;
+const deleteProperty = Reflect.deleteProperty;
+const ordinaryHasInstance = Function.prototype[Symbol.hasInstance];
+
+/**
+ * Run `body` with the built-ins an encoder could read values with replaced
+ * by wrappers that count their calls and do what the original does, then
+ * put the originals back. Only `body` runs while they are replaced, and the
+ * helper itself calls none of the replaced ones (no `for...of`, no `push`).
+ */
+function withReplacedBuiltIns<T>(
+  count: (name: string) => void,
+  body: () => T,
+): T {
+  const restore: Array<() => void> = [];
+  /** Replace `owner[key]`, a method or an accessor's getter. */
+  function wrap(owner: object, ownerName: string, key: PropertyKey): void {
+    const descriptor = getOwnPropertyDescriptor(owner, key);
+    if (descriptor === undefined) return;
+    const name =
+      typeof key === "symbol"
+        ? `${ownerName}[${key.description}]`
+        : `${ownerName}.${key}`;
+    const replacement = { ...descriptor };
+    if (typeof descriptor.value === "function") {
+      const original = descriptor.value as (...a: unknown[]) => unknown;
+      replacement.value = function (this: unknown, ...args: unknown[]) {
+        count(name);
+        return apply(original, this, args);
+      };
+    } else if (typeof descriptor.get === "function") {
+      const original = descriptor.get;
+      replacement.get = function (this: unknown) {
+        count(name);
+        return apply(original, this, []);
+      };
+    } else {
+      return;
+    }
+    defineProperty(owner, key, replacement);
+    restore[restore.length] = () => defineProperty(owner, key, descriptor);
+  }
+  const mapIterator = Object.getPrototypeOf(new Map().entries()) as object;
+  const setIterator = Object.getPrototypeOf(new Set().values()) as object;
+  const arrayIterator = Object.getPrototypeOf([][Symbol.iterator]()) as object;
+  const replaced: Array<[object, string, PropertyKey[]]> = [
+    [
+      Map.prototype,
+      "Map.prototype",
+      [
+        "entries",
+        "forEach",
+        "keys",
+        "values",
+        "get",
+        "has",
+        "size",
+        Symbol.iterator,
+      ],
+    ],
+    [
+      Set.prototype,
+      "Set.prototype",
+      ["entries", "forEach", "keys", "values", "has", "size", Symbol.iterator],
+    ],
+    [mapIterator, "%MapIteratorPrototype%", ["next"]],
+    [setIterator, "%SetIteratorPrototype%", ["next"]],
+    [arrayIterator, "%ArrayIteratorPrototype%", ["next"]],
+    [
+      Array.prototype,
+      "Array.prototype",
+      ["push", "slice", "map", Symbol.iterator],
+    ],
+    [String.prototype, "String.prototype", ["slice", "substring", "toString"]],
+    [
+      Date.prototype,
+      "Date.prototype",
+      ["toISOString", "toString", "toJSON", "getTime"],
+    ],
+    [RegExp.prototype, "RegExp.prototype", ["toString", "source", "flags"]],
+    [WeakSet.prototype, "WeakSet.prototype", ["has", "add", "delete"]],
+    [
+      Object,
+      "Object",
+      ["keys", "entries", "getOwnPropertyDescriptor", "getPrototypeOf", "is"],
+    ],
+    [Array, "Array", ["isArray"]],
+    [Number, "Number", ["isNaN", "isFinite", "isSafeInteger"]],
+    [
+      Reflect,
+      "Reflect",
+      ["apply", "getOwnPropertyDescriptor", "getPrototypeOf", "ownKeys"],
+    ],
+  ];
+  // `instanceof` calls the constructor's `Symbol.hasInstance`.
+  const constructors = [Date, RegExp, Error, Map, Set, Array, Object];
+  try {
+    for (let c = 0; c < constructors.length; c++) {
+      const ctor = constructors[c];
+      const name = `${ctor.name}[Symbol.hasInstance]`;
+      defineProperty(ctor, Symbol.hasInstance, {
+        configurable: true,
+        value(instance: unknown): boolean {
+          count(name);
+          return apply(ordinaryHasInstance, ctor, [instance]) as boolean;
+        },
+      });
+      restore[restore.length] = () => deleteProperty(ctor, Symbol.hasInstance);
+    }
+    for (let r = 0; r < replaced.length; r++) {
+      // Indexed, not destructured: destructuring an array iterates it.
+      const keys = replaced[r][2];
+      for (let k = 0; k < keys.length; k++) {
+        wrap(replaced[r][0], replaced[r][1], keys[k]);
+      }
+    }
+    return body();
+  } finally {
+    for (let i = restore.length - 1; i >= 0; i--) restore[i]();
+  }
+}
+
+/**
+ * The runner `record` generates, recorded end to end: the program counts
+ * every call of its own code the capture could make, prints the counts,
+ * and passes each case to `probe`, wrapped in a Map where the trace would
+ * otherwise flatten it (see `tests/cli/recorded-values.ts`).
+ */
+const PROGRAM = `"use strict";
+const calls = {};
+function count(name) { calls[name] = (calls[name] || 0) + 1; }
+function probe(label, value) { return label; }
+
+const withGetter = { get counted() { count("getter"); return 42; } };
+probe("getter", new Map([["obj", withGetter]]));
+probe("data", new Map([["obj", { counted: 42 }]]));
+
+const handler = {};
+for (const trap of ["apply", "construct", "defineProperty", "deleteProperty",
+  "get", "getOwnPropertyDescriptor", "getPrototypeOf", "has", "isExtensible",
+  "ownKeys", "preventExtensions", "set", "setPrototypeOf"]) {
+  handler[trap] = function (...args) {
+    count("proxy " + trap);
+    return Reflect[trap](...args);
+  };
+}
+probe("proxy", new Proxy({ a: 1 }, handler));
+probe("proxy function", new Proxy(function f() {}, handler));
+
+const converting = {
+  toString() { count("toString"); return "s"; },
+  toJSON() { count("toJSON"); return "j"; },
+  valueOf() { count("valueOf"); return 1; },
+  [Symbol.toPrimitive]() { count("Symbol.toPrimitive"); return "p"; },
+};
+probe("conversions", new Map([[converting, converting]]));
+class LoudError extends Error {
+  get message() { count("message getter"); return "loud"; }
+}
+probe("error", new LoudError());
+
+function replace(owner, ownerName, key) {
+  const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+  const name = ownerName + "." + String(key);
+  const replacement = Object.assign({}, descriptor);
+  if (typeof descriptor.value === "function") {
+    const original = descriptor.value;
+    replacement.value = function (...args) { count(name); return Reflect.apply(original, this, args); };
+  } else {
+    const original = descriptor.get;
+    replacement.get = function () { count(name); return Reflect.apply(original, this, []); };
+  }
+  Object.defineProperty(owner, key, replacement);
+}
+const map = new Map([["k", { v: 1 }]]);
+const set = new Set([7]);
+const date = new Date(0);
+const regExp = /b/y;
+const text = "y".repeat(1500);
+const restore = [];
+for (const [owner, ownerName, keys] of [
+  [Map.prototype, "Map.prototype", ["entries", "forEach", "keys", "values", "size", Symbol.iterator]],
+  [Set.prototype, "Set.prototype", ["entries", "forEach", "keys", "values", "size", Symbol.iterator]],
+  [Object.getPrototypeOf(new Map().entries()), "%MapIteratorPrototype%", ["next"]],
+  [Object.getPrototypeOf(new Set().values()), "%SetIteratorPrototype%", ["next"]],
+  [String.prototype, "String.prototype", ["slice"]],
+  [Date.prototype, "Date.prototype", ["toISOString"]],
+  [RegExp.prototype, "RegExp.prototype", ["toString"]],
+  [WeakSet.prototype, "WeakSet.prototype", ["has", "add", "delete"]],
+]) {
+  for (const key of keys) {
+    restore.push([owner, key, Object.getOwnPropertyDescriptor(owner, key)]);
+    replace(owner, ownerName, key);
+  }
+}
+for (const ctor of [Date, RegExp, Error, Map, Set]) {
+  Object.defineProperty(ctor, Symbol.hasInstance, {
+    configurable: true,
+    value(instance) {
+      count(ctor.name + "[Symbol.hasInstance]");
+      return Function.prototype[Symbol.hasInstance].call(ctor, instance);
+    },
+  });
+}
+try {
+  probe("replaced built-ins", new Map([["all", [map, set, date, regExp, text]]]));
+} finally {
+  for (const ctor of [Date, RegExp, Error, Map, Set]) delete ctor[Symbol.hasInstance];
+  for (let i = restore.length - 1; i >= 0; i--) {
+    Object.defineProperty(restore[i][0], restore[i][1], restore[i][2]);
+  }
+}
+process.stdout.write("CALLS " + JSON.stringify(calls) + "\\n");
+`;
+
+describe("the runner record generates runs no program code while capturing", () => {
+  let tmp: string;
+  let stdout: string;
+  let bundle: CtFullBundle;
+
+  beforeAll(async () => {
+    requireCtPrint();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ct-capture-no-code-"));
+    fs.writeFileSync(path.join(tmp, "capture.js"), PROGRAM);
+    const recording = await record(["capture.js", "-o", "out"], { cwd: tmp });
+    stdout = recording.stdout;
+    bundle = ctPrintFull(findCtFile(traceDirOf(recording)));
+  });
+
+  afterAll(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  /** The value `probe(label, value)` recorded for `value`. */
+  function probed(label: string): CtFullValue {
+    for (const e of bundle.events) {
+      if (e.kind !== "call_entry" || e.function !== "probe") continue;
+      if (e.args[0]?.value.text === label) return e.args[1].value;
+    }
+    throw new Error(`no probe("${label}", ...) call was recorded`);
+  }
+
+  /** The runner's encoding of the one entry's value of a probed Map. */
+  function entryValue(label: string): unknown {
+    const entries = runnerEncoding(probed(label)) as Array<{
+      value: unknown;
+    }>;
+    expect(entries).toHaveLength(1);
+    return entries[0].value;
+  }
+
+  it("calls none of the program's code: getters, traps, conversions, replaced built-ins", () => {
+    const line = stdout.split("\n").find((l) => l.startsWith("CALLS "));
+    expect(line, stdout).toBeDefined();
+    expect(JSON.parse(line!.slice("CALLS ".length))).toEqual({});
+  });
+
+  it("control: records a data property by its value", () => {
+    expect(entryValue("data")).toEqual({
+      typeKind: "Struct",
+      value: {
+        fields: [{ name: "counted", value: { typeKind: "Int", value: 42 } }],
+      },
+    });
+  });
+
+  it("records an accessor as [getter]", () => {
+    expect(entryValue("getter")).toEqual({
+      typeKind: "Struct",
+      value: {
+        fields: [
+          { name: "counted", value: { typeKind: "Raw", value: "[getter]" } },
+        ],
+      },
+    });
+  });
+
+  it("records a Proxy as [Proxy]", () => {
+    expect(probed("proxy")).toMatchObject({ kind: "Raw", r: "[Proxy]" });
+    expect(probed("proxy function")).toMatchObject({
+      kind: "Raw",
+      r: "[Proxy]",
+    });
+  });
+
+  it("records an error whose message is a getter as [getter]", () => {
+    expect(probed("error")).toMatchObject({ kind: "Raw", r: "[getter]" });
+  });
+
+  it("records the values the replaced built-ins hold as the originals read them", () => {
+    expect(entryValue("replaced built-ins")).toEqual({
+      typeKind: "Seq",
+      value: [
+        {
+          typeKind: "TableKind",
+          value: [
+            {
+              key: { typeKind: "String", value: "k" },
+              value: {
+                typeKind: "Struct",
+                value: {
+                  fields: [{ name: "v", value: { typeKind: "Int", value: 1 } }],
+                },
+              },
+            },
+          ],
+        },
+        { typeKind: "Set", value: [{ typeKind: "Int", value: 7 }] },
+        { typeKind: "Raw", value: "1970-01-01T00:00:00.000Z" },
+        { typeKind: "Raw", value: "/b/y" },
+        { typeKind: "String", value: "y".repeat(1000) },
+      ],
+    });
   });
 });

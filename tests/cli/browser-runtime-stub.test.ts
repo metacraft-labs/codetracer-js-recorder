@@ -15,6 +15,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as vm from "node:vm";
 import { runCli } from "../helpers/cli.js";
 import {
   ctOf,
@@ -232,6 +233,69 @@ describe("stub_value_encoding", () => {
         returnValue: { value: "[object]", typeKind: "Raw" },
       },
       { kind: "Assignment", siteId: 9 },
+    ]);
+  });
+});
+
+describe("stub_value_capture_runs_no_program_code", () => {
+  // The stub reads no property of an object (it sends `[object]`), but it
+  // reads a function's name and calls built-ins to encode primitives: the
+  // name is read through its descriptor, and the built-ins are the ones the
+  // stub captured when it loaded, not ones the page replaced since.
+
+  it("reads a function's name through its descriptor, never its getter", () => {
+    const { page, sockets } = loadStub(stub);
+    let calls = 0;
+    function named(): void {}
+    Object.defineProperty(named, "name", {
+      get() {
+        calls += 1;
+        return "named";
+      },
+    });
+    const ct = ctOf(page);
+    ct.enter(1, [named]);
+    ct.flush();
+    const call = eventsSent(onlySocket(sockets)).find((e) => e.kind === "Call");
+    expect(calls, "the stub called the name getter").toBe(0);
+    expect(call?.args).toEqual([
+      { value: "[getter]", typeKind: "FunctionKind" },
+    ]);
+  });
+
+  it("calls none of the built-ins the page replaced after the stub loaded", () => {
+    const { page, sockets } = loadStub(stub);
+    // Replace, in the page's own realm, every built-in the stub could
+    // encode a primitive with, with one that counts its calls.
+    vm.runInContext(
+      `globalThis.calls = {};
+      function wrap(owner, ownerName, key) {
+        const original = owner[key];
+        owner[key] = function (...args) {
+          calls[ownerName + "." + key] = (calls[ownerName + "." + key] || 0) + 1;
+          return Reflect.apply(original, this, args);
+        };
+      }
+      wrap(String.prototype, "String.prototype", "slice");
+      wrap(Number, "Number", "isSafeInteger");
+      wrap(Number, "Number", "isNaN");
+      wrap(Number, "Number", "isFinite");
+      wrap(Object, "Object", "is");
+      wrap(globalThis, "globalThis", "isNaN");
+      wrap(globalThis, "globalThis", "isFinite");`,
+      page,
+    );
+    const ct = ctOf(page);
+    ct.enter(1, ["s".repeat(1500), 7, -0, NaN, Infinity]);
+    ct.flush();
+    const call = eventsSent(onlySocket(sockets)).find((e) => e.kind === "Call");
+    expect(page.calls, "replaced built-ins the stub called").toEqual({});
+    expect(call?.args).toEqual([
+      { value: "s".repeat(1000), typeKind: "String" },
+      { value: 7, typeKind: "Int" },
+      { value: 0, typeKind: "Float" },
+      { value: "NaN", typeKind: "Raw" },
+      { value: "Infinity", typeKind: "Raw" },
     ]);
   });
 });

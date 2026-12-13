@@ -44,6 +44,15 @@ export {
 } from "./runtime.js";
 export type { EncodeValueOptions } from "./runtime.js";
 
+// The encoder itself, for the runner `record` generates, which embeds its
+// source (`createValueEncoder.toString()`), and for its tests.
+export { createValueEncoder } from "./value-encoder.js";
+export type {
+  ValueEncoder,
+  ValueEncoderPlatform,
+  ValueEncodeOptions,
+} from "./value-encoder.js";
+
 export { installConsoleCapture, removeConsoleCapture } from "./io-capture.js";
 
 export { AsyncContextTracker } from "./async-context.js";

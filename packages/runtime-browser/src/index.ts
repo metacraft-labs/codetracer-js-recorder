@@ -26,6 +26,9 @@
  * `<script>` injection.
  */
 
+import { createValueEncoder } from "./value-encoder.js";
+import type { ValueEncodeOptions } from "./value-encoder.js";
+
 // ── JSON event vocabulary ───────────────────────────────────────────────
 //
 // These shapes mirror the canonical `TraceLowLevelEvent` enum of the
@@ -404,156 +407,30 @@ export function resolveManifest(
 
 // ── Value encoding ───────────────────────────────────────────────────────
 //
-// We re-use the same encoding rules as `@codetracer/runtime` (depth-limited,
-// circular-reference-safe).  Duplicated here so the browser bundle does
-// not have to pull in the Node runtime (which has `node:fs` imports at
-// module top-level).
+// The same encoder as `@codetracer/runtime`: `value-encoder.ts` is a
+// byte-identical copy of `packages/runtime/src/value-encoder.ts` (checked
+// by `tests/runtime/value-encoder-copies.test.ts`), kept here so the
+// browser bundle does not pull in the Node runtime (which has `node:fs`
+// imports at module top-level).
+//
+// It is created when this module loads, so the built-ins it reads values
+// with are captured before the page can replace them. A browser has no
+// way to tell a Proxy apart without touching it, so a proxy is read
+// through its `ownKeys` and `getOwnPropertyDescriptor` traps (never its
+// `get` trap: a property is read as a descriptor, and an accessor is
+// recorded as `[getter]` without calling it).
 
-const MAX_STRING_LENGTH = 1000;
-const DEFAULT_MAX_DEPTH = 5;
-const DEFAULT_MAX_SIZE = 100;
+const valueEncoder = createValueEncoder();
 
-export interface EncodeValueOptions {
-  maxDepth?: number;
-  maxSize?: number;
-}
+/** `maxDepth` (default 5) and `maxSize` (default 100) of an encoding. */
+export type EncodeValueOptions = ValueEncodeOptions;
 
+/** Encode `value` as the trace records it. Never throws. */
 export function encodeValue(
   value: unknown,
   options?: EncodeValueOptions,
 ): EncodedValue {
-  const maxDepth = options?.maxDepth ?? DEFAULT_MAX_DEPTH;
-  const maxSize = options?.maxSize ?? DEFAULT_MAX_SIZE;
-  const seen = new WeakSet<object>();
-  return encodeInner(value, 0, maxDepth, maxSize, seen);
-}
-
-function encodeInner(
-  value: unknown,
-  depth: number,
-  maxDepth: number,
-  maxSize: number,
-  seen: WeakSet<object>,
-): EncodedValue {
-  try {
-    if (value === undefined || value === null) {
-      return { value: null, typeKind: "None" };
-    }
-    switch (typeof value) {
-      case "boolean":
-        return { value, typeKind: "Bool" };
-      case "number":
-        if (Number.isNaN(value)) return { value: "NaN", typeKind: "Raw" };
-        if (!Number.isFinite(value)) {
-          return {
-            value: value > 0 ? "Infinity" : "-Infinity",
-            typeKind: "Raw",
-          };
-        }
-        // `numberTypeKind()` in packages/runtime/src/runtime.ts: an `Int`
-        // only when a safe integer and not -0 (an `Int` has no negative
-        // zero, and past 2^53 an integer is no longer exact); every other
-        // finite number is a `Float`.
-        return {
-          value,
-          typeKind:
-            Number.isSafeInteger(value) && !Object.is(value, -0)
-              ? "Int"
-              : "Float",
-        };
-      case "string": {
-        const truncated =
-          value.length > MAX_STRING_LENGTH
-            ? value.slice(0, MAX_STRING_LENGTH)
-            : value;
-        return { value: truncated, typeKind: "String" };
-      }
-      case "bigint":
-        return { value: value.toString(), typeKind: "BigInt" };
-      case "symbol":
-        return { value: value.toString(), typeKind: "Raw" };
-      case "function":
-        return {
-          value: (value as { name?: string }).name || "anonymous",
-          typeKind: "FunctionKind",
-        };
-      case "object":
-        return encodeObject(value as object, depth, maxDepth, maxSize, seen);
-      default:
-        return { value: typeof value, typeKind: "Raw" };
-    }
-  } catch {
-    return { value: "[encoding error]", typeKind: "Raw" };
-  }
-}
-
-function encodeObject(
-  obj: object,
-  depth: number,
-  maxDepth: number,
-  maxSize: number,
-  seen: WeakSet<object>,
-): EncodedValue {
-  if (seen.has(obj)) return { value: "[circular]", typeKind: "Raw" };
-  if (depth >= maxDepth) return { value: "[depth limit]", typeKind: "Raw" };
-  seen.add(obj);
-  try {
-    if (obj instanceof Date) {
-      return { value: obj.toISOString(), typeKind: "Raw" };
-    }
-    if (obj instanceof RegExp) {
-      return { value: obj.toString(), typeKind: "Raw" };
-    }
-    if (obj instanceof Error) {
-      return { value: obj.message, typeKind: "Error" };
-    }
-    if (Array.isArray(obj)) {
-      const total = obj.length;
-      const limit = Math.min(total, maxSize);
-      const elements: EncodedValue[] = [];
-      for (let i = 0; i < limit; i++) {
-        elements.push(encodeInner(obj[i], depth + 1, maxDepth, maxSize, seen));
-      }
-      if (total > maxSize) {
-        elements.push({
-          value: `[... ${total - maxSize} more]`,
-          typeKind: "Raw",
-        });
-      }
-      return { value: elements, typeKind: "Seq" };
-    }
-    let keys: string[];
-    try {
-      keys = Object.keys(obj);
-    } catch {
-      return { value: "[object]", typeKind: "Raw" };
-    }
-    const total = keys.length;
-    const limit = Math.min(total, maxSize);
-    const fields: Array<{ name: string; value: EncodedValue }> = [];
-    for (let i = 0; i < limit; i++) {
-      const key = keys[i];
-      let val: unknown;
-      try {
-        val = (obj as Record<string, unknown>)[key];
-      } catch {
-        val = "[access error]";
-      }
-      fields.push({
-        name: key,
-        value: encodeInner(val, depth + 1, maxDepth, maxSize, seen),
-      });
-    }
-    if (total > maxSize) {
-      fields.push({
-        name: `[... ${total - maxSize} more]`,
-        value: { value: null, typeKind: "None" },
-      });
-    }
-    return { value: { fields }, typeKind: "Struct" };
-  } finally {
-    seen.delete(obj);
-  }
+  return valueEncoder.encodeValue(value, options);
 }
 
 // ── Runtime ──────────────────────────────────────────────────────────────

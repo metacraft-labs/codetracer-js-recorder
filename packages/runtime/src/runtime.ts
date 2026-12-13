@@ -13,6 +13,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRequire } from "node:module";
+import { types as nodeTypes } from "node:util";
 import {
   EventBuffer,
   EVENT_STEP,
@@ -33,6 +34,8 @@ import { readConfig } from "./config.js";
 import type { RuntimeConfig } from "./config.js";
 import { installConsoleCapture, removeConsoleCapture } from "./io-capture.js";
 import { AsyncContextTracker } from "./async-context.js";
+import { createValueEncoder } from "./value-encoder.js";
+import type { ValueEncodeOptions } from "./value-encoder.js";
 import type { SpanMetadata, SpanSink, SpanStatus } from "./spans.js";
 
 // ── Correlation keys ────────────────────────────────────────────────
@@ -86,15 +89,6 @@ function stringifyNanoTimestamp(value: number | bigint | string): string {
 
 // ── Value encoding ──────────────────────────────────────────────────
 
-/** Maximum string length before truncation. */
-const MAX_STRING_LENGTH = 1000;
-
-/** Default maximum depth for nested object/array encoding. */
-const DEFAULT_MAX_DEPTH = 5;
-
-/** Default maximum number of elements/fields captured per object/array. */
-const DEFAULT_MAX_SIZE = 100;
-
 /**
  * M37: breadth budget for the per-step visible-locals snapshot.
  *
@@ -107,7 +101,7 @@ const DEFAULT_MAX_SIZE = 100;
  * they happen to hold.
  *
  * Nothing is lost from the trace as a whole: the write event for a
- * binding still records it at the full {@link DEFAULT_MAX_SIZE} budget
+ * binding still records it at the full breadth budget (100 elements)
  * on the step that assigns it, so the complete value remains in the
  * recording — the per-step snapshot is a summary of what is in scope.
  *
@@ -125,13 +119,13 @@ function readStepLocalsMaxSize(): number {
   return DEFAULT_STEP_LOCALS_MAX_SIZE;
 }
 
-/** Options for controlling deep value encoding behavior. */
-export interface EncodeValueOptions {
-  /** Maximum nesting depth before values are encoded as "[depth limit]". Default: 5. */
-  maxDepth?: number;
-  /** Maximum number of elements/fields per object/array. Default: 100. */
-  maxSize?: number;
-}
+/**
+ * Options for controlling deep value encoding behavior: `maxDepth`, the
+ * nesting depth past which a value is `[depth limit]` (default 5), and
+ * `maxSize`, the elements, entries or fields shown per container (default
+ * 100).
+ */
+export type EncodeValueOptions = ValueEncodeOptions;
 
 /**
  * The trace type of a finite JavaScript number.
@@ -146,9 +140,11 @@ export interface EncodeValueOptions {
  *   past 2^63 it does not fit the trace's 64-bit `Int` at all.
  *
  * NaN and the infinities never reach here: `encodeValue` records them as
- * `Raw`. The runner `record` emits (`generateRunner()` in
- * `packages/cli/src/record-cmd.ts`) and the browser runtimes repeat this
- * rule; keep them in step.
+ * `Raw`. The encoder every runtime records values with (`value-encoder.ts`,
+ * which the runner `record` emits embeds and `packages/runtime-browser`
+ * copies) applies this rule with built-ins it captured when it was created,
+ * and the browser stub of `instrument --browser`
+ * (`packages/cli/src/instrument-cmd.ts`) repeats it; keep them in step.
  */
 export function numberTypeKind(value: number): "Int" | "Float" {
   return Number.isSafeInteger(value) && !Object.is(value, -0) ? "Int" : "Float";
@@ -172,11 +168,23 @@ export function stringifyBatchJson(data: unknown): string {
 }
 
 /**
+ * The encoder of this runtime, created when the runtime loads so that the
+ * built-ins it reads values with are captured before the program can
+ * replace them (see `value-encoder.ts`). Node tells a Proxy apart without
+ * touching it, so a proxy is recorded as `[Proxy]` and none of its traps
+ * run.
+ */
+const valueEncoder = createValueEncoder({ isProxy: nodeTypes.isProxy });
+
+/**
  * Encode a JavaScript value into a serializable format with type annotation.
  *
  * Handles primitive types, arrays, plain objects, Map, Set, Error, RegExp,
  * Date, and functions. Supports depth limiting, circular reference detection,
- * and size limiting for safe serialization of complex values.
+ * and size limiting for safe serialization of complex values. Reads stored
+ * state only: an accessor property is `[getter]` and its getter is not
+ * called, a Proxy is `[Proxy]`, and no method of the program is called
+ * (`value-encoder.ts`).
  *
  * This function never throws and never infinite-loops.
  */
@@ -184,280 +192,7 @@ export function encodeValue(
   value: unknown,
   options?: EncodeValueOptions,
 ): EncodedValue {
-  const maxDepth = options?.maxDepth ?? DEFAULT_MAX_DEPTH;
-  const maxSize = options?.maxSize ?? DEFAULT_MAX_SIZE;
-  const seen = new WeakSet<object>();
-
-  return encodeValueInner(value, 0, maxDepth, maxSize, seen);
-}
-
-/**
- * Inner recursive encoder with depth tracking and circular reference detection.
- */
-function encodeValueInner(
-  value: unknown,
-  depth: number,
-  maxDepth: number,
-  maxSize: number,
-  seen: WeakSet<object>,
-): EncodedValue {
-  try {
-    // Primitives: null and undefined
-    if (value === undefined) {
-      return { value: null, typeKind: "None" };
-    }
-    if (value === null) {
-      return { value: null, typeKind: "None" };
-    }
-
-    switch (typeof value) {
-      case "boolean":
-        return { value, typeKind: "Bool" };
-
-      case "number":
-        if (Number.isNaN(value)) {
-          return { value: "NaN", typeKind: "Raw" };
-        }
-        if (!Number.isFinite(value)) {
-          return {
-            value: value > 0 ? "Infinity" : "-Infinity",
-            typeKind: "Raw",
-          };
-        }
-        return { value, typeKind: numberTypeKind(value) };
-
-      case "string": {
-        const truncated =
-          value.length > MAX_STRING_LENGTH
-            ? value.slice(0, MAX_STRING_LENGTH)
-            : value;
-        return { value: truncated, typeKind: "String" };
-      }
-
-      case "bigint":
-        return { value: value.toString(), typeKind: "BigInt" };
-
-      case "symbol":
-        return { value: value.toString(), typeKind: "Raw" };
-
-      case "function":
-        return {
-          value: (value as Function).name || "anonymous",
-          typeKind: "FunctionKind",
-        };
-
-      case "object":
-        return encodeObject(value as object, depth, maxDepth, maxSize, seen);
-
-      default:
-        return { value: typeof value, typeKind: "Raw" };
-    }
-  } catch {
-    // Safety net: never throw from encodeValue
-    return { value: "[encoding error]", typeKind: "Raw" };
-  }
-}
-
-/**
- * Encode an object value (arrays, plain objects, Map, Set, Error, RegExp, Date).
- */
-function encodeObject(
-  obj: object,
-  depth: number,
-  maxDepth: number,
-  maxSize: number,
-  seen: WeakSet<object>,
-): EncodedValue {
-  // Circular reference detection
-  if (seen.has(obj)) {
-    return { value: "[circular]", typeKind: "Raw" };
-  }
-
-  // Depth limit check
-  if (depth >= maxDepth) {
-    return { value: "[depth limit]", typeKind: "Raw" };
-  }
-
-  // Track this object for circular reference detection
-  seen.add(obj);
-
-  try {
-    // Date (check before plain object)
-    if (obj instanceof Date) {
-      return { value: obj.toISOString(), typeKind: "Raw" };
-    }
-
-    // RegExp (check before plain object)
-    if (obj instanceof RegExp) {
-      return { value: obj.toString(), typeKind: "Raw" };
-    }
-
-    // Error (check before plain object)
-    if (obj instanceof Error) {
-      return { value: obj.message, typeKind: "Error" };
-    }
-
-    // Array
-    if (Array.isArray(obj)) {
-      return encodeArray(obj, depth, maxDepth, maxSize, seen);
-    }
-
-    // Map
-    if (obj instanceof Map) {
-      return encodeMap(obj, depth, maxDepth, maxSize, seen);
-    }
-
-    // Set
-    if (obj instanceof Set) {
-      return encodeSet(obj, depth, maxDepth, maxSize, seen);
-    }
-
-    // Plain object (or other object types)
-    return encodeStruct(obj, depth, maxDepth, maxSize, seen);
-  } finally {
-    // Remove from seen set after encoding so the same object can appear
-    // in different branches of the object graph (just not recursively)
-    seen.delete(obj);
-  }
-}
-
-/**
- * Encode an array as Seq typeKind.
- */
-function encodeArray(
-  arr: unknown[],
-  depth: number,
-  maxDepth: number,
-  maxSize: number,
-  seen: WeakSet<object>,
-): EncodedValue {
-  const total = arr.length;
-  const limit = Math.min(total, maxSize);
-  const elements: EncodedValue[] = [];
-
-  for (let i = 0; i < limit; i++) {
-    elements.push(encodeValueInner(arr[i], depth + 1, maxDepth, maxSize, seen));
-  }
-
-  if (total > maxSize) {
-    elements.push({
-      value: `[... ${total - maxSize} more]`,
-      typeKind: "Raw",
-    });
-  }
-
-  return { value: elements, typeKind: "Seq" };
-}
-
-/**
- * Encode a Map as TableKind typeKind.
- */
-function encodeMap(
-  map: Map<unknown, unknown>,
-  depth: number,
-  maxDepth: number,
-  maxSize: number,
-  seen: WeakSet<object>,
-): EncodedValue {
-  const total = map.size;
-  const limit = Math.min(total, maxSize);
-  const entries: Array<{ key: EncodedValue; value: EncodedValue }> = [];
-
-  let count = 0;
-  for (const [key, val] of map) {
-    if (count >= limit) break;
-    entries.push({
-      key: encodeValueInner(key, depth + 1, maxDepth, maxSize, seen),
-      value: encodeValueInner(val, depth + 1, maxDepth, maxSize, seen),
-    });
-    count++;
-  }
-
-  if (total > maxSize) {
-    entries.push({
-      key: { value: `[... ${total - maxSize} more]`, typeKind: "Raw" },
-      value: { value: null, typeKind: "None" },
-    });
-  }
-
-  return { value: entries, typeKind: "TableKind" };
-}
-
-/**
- * Encode a Set as Set typeKind.
- */
-function encodeSet(
-  set: Set<unknown>,
-  depth: number,
-  maxDepth: number,
-  maxSize: number,
-  seen: WeakSet<object>,
-): EncodedValue {
-  const total = set.size;
-  const limit = Math.min(total, maxSize);
-  const elements: EncodedValue[] = [];
-
-  let count = 0;
-  for (const val of set) {
-    if (count >= limit) break;
-    elements.push(encodeValueInner(val, depth + 1, maxDepth, maxSize, seen));
-    count++;
-  }
-
-  if (total > maxSize) {
-    elements.push({
-      value: `[... ${total - maxSize} more]`,
-      typeKind: "Raw",
-    });
-  }
-
-  return { value: elements, typeKind: "Set" };
-}
-
-/**
- * Encode a plain object as Struct typeKind.
- */
-function encodeStruct(
-  obj: object,
-  depth: number,
-  maxDepth: number,
-  maxSize: number,
-  seen: WeakSet<object>,
-): EncodedValue {
-  let keys: string[];
-  try {
-    keys = Object.keys(obj);
-  } catch {
-    // Some exotic objects may throw on Object.keys
-    return { value: "[object]", typeKind: "Raw" };
-  }
-
-  const total = keys.length;
-  const limit = Math.min(total, maxSize);
-  const fields: Array<{ name: string; value: EncodedValue }> = [];
-
-  for (let i = 0; i < limit; i++) {
-    const key = keys[i];
-    let val: unknown;
-    try {
-      val = (obj as Record<string, unknown>)[key];
-    } catch {
-      val = "[access error]";
-    }
-    fields.push({
-      name: key,
-      value: encodeValueInner(val, depth + 1, maxDepth, maxSize, seen),
-    });
-  }
-
-  if (total > maxSize) {
-    fields.push({
-      name: `[... ${total - maxSize} more]`,
-      value: { value: null, typeKind: "None" },
-    });
-  }
-
-  return { value: { fields }, typeKind: "Struct" };
+  return valueEncoder.encodeValue(value, options);
 }
 
 // createRequire needs a base URL; in CJS __filename is available.
