@@ -388,7 +388,9 @@ describe("benchmark_runtime_events_per_sec", () => {
       );
 
       // encodeValue measured 0.85-1.41x the plain walk, idle and under
-      // load alike. Three times the walk's cost means it has picked up real
+      // load alike, while it read an object's properties directly; read as
+      // descriptors, so that no getter runs, 1.6-1.9x in a four-core
+      // container. Three times the walk's cost means it has picked up real
       // extra work per value, whatever the host's speed.
       expect(cost.ratio).toBeLessThan(3);
     },
