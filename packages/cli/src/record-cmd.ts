@@ -396,8 +396,9 @@ var handle = addon.startRecording({
 // object's properties as descriptors (an accessor is "[getter]" and its
 // getter is not called), records a Proxy as "[Proxy]" without running its
 // traps (util.types.isProxy), calls Node's DOMException getters only on an
-// error Node made (util.types.isNativeError), and calls no method of the
-// program.
+// error Node made (util.types.isNativeError), where Node counts its own
+// DOMExceptions among them (22.20.0 and 24.3.0 on), and calls no method of
+// the program.
 var __ctValueEncoder = (${createValueEncoder.toString()})({
   isProxy: require("util").types.isProxy,
   isNativeError: require("util").types.isNativeError,

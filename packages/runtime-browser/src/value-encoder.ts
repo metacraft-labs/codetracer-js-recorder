@@ -297,8 +297,9 @@ export function createValueEncoder(
   // 22.20.0 and 24.3.0 (https://github.com/nodejs/node/pull/58691); before
   // that, one Node makes is an ordinary object, which the test would
   // refuse, so there is no test there, as in a browser. Asked once, now,
-  // of a DOMException the platform's own constructor makes, which runs no
-  // program code.
+  // of a DOMException made by the global `DOMException` as it is when the
+  // encoder is created: the platform's own, whose constructor runs no
+  // program code, unless the program replaced it before the runtime loaded.
   const domExceptionGate =
     isNativeError !== undefined &&
     domExceptionMessage !== undefined &&
