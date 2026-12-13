@@ -435,12 +435,14 @@ writing the batch as JSON) runs inside the program too, so it also calls only
 built-ins captured at load, with literals, index assignment and string
 concatenation in place of `push`, `new Array`, `slice`, `map` and `join`; the
 captured `JSON.stringify` still finds a `toJSON` the program puts on
-`Object.prototype`. Not covered: a browser batch is handed to the socket's
-`send` as the page's `WebSocket.prototype` has it when the batch leaves (the
-boundary shim's patch passes the runtime's own socket through), and a
-correlation marker's key, which the program hands over, is written as JSON
-(its `toJSON` runs; the Node runtimes stringify it with the live
-`JSON.stringify` and `String`). Pinned by
+`Object.prototype`. An event JSON cannot write (a marker keyed by a BigInt)
+is left out of its batch, and a batch with none left is not sent. Not
+covered: a browser batch is handed to the socket's `send`, after a read of
+its `readyState`, as the page's `WebSocket.prototype` has them when the
+batch leaves (the boundary shim's patch passes the runtime's own socket
+through), and a correlation marker's key and payload, which the program
+hands over, are written as JSON (their `toJSON` runs; the Node runtimes
+stringify them with the live `JSON.stringify` and `String`). Pinned by
 `tests/values/capture-runs-no-program-code.test.ts` and
 `tests/cli/browser-runtime-stub.test.ts`.
 

@@ -170,6 +170,23 @@ describe("stub_flush", () => {
     ct.flush();
     expect(onlySocket(sockets).frames).toHaveLength(1);
   });
+
+  it("sends no frame when no event it holds can be written", () => {
+    // A BigInt key cannot be written as JSON: the marker is left out, and
+    // its batch, now empty, is not sent.
+    const { page, sockets } = loadStub(stub);
+    const socket = onlySocket(sockets);
+    const ct = ctOf(page);
+    ct.flush();
+    expect(socket.frames).toHaveLength(1);
+    ct.markCorrelation("send", "http", 10n);
+    ct.flush();
+    expect(socket.frames).toHaveLength(1);
+    ct.step(1);
+    ct.flush();
+    expect(socket.frames).toHaveLength(2);
+    expect(eventsSent(socket).slice(2)).toEqual([{ kind: "Step", siteId: 1 }]);
+  });
 });
 
 describe("stub_value_encoding", () => {

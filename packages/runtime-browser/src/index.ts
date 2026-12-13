@@ -639,12 +639,16 @@ export function createBrowserRuntime(
         // Left out.
       }
     }
-    try {
-      transport.send(lines);
-    } catch {
-      // Transport errors must not crash the host program.  We discard
-      // the batch and keep going — the daemon may have torn the socket
-      // down mid-recording.
+    // A batch whose every event was left out is not sent: there is
+    // nothing in it, and the daemon reads a frame as lines of events.
+    if (lines !== "") {
+      try {
+        transport.send(lines);
+      } catch {
+        // Transport errors must not crash the host program.  We discard
+        // the batch and keep going — the daemon may have torn the socket
+        // down mid-recording.
+      }
     }
     queue = [];
     // The batch this deadline belonged to has left; the next one arms its

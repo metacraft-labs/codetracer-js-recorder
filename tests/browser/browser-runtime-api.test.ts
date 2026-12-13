@@ -294,6 +294,25 @@ describe("the runtime's calls", () => {
     expect(kinds).not.toContain("CorrelationMarker");
   });
 
+  it("sends no frame when no event it holds can be written", () => {
+    // Its only event left out, the batch is empty: nothing is sent, and
+    // the next batch goes out as usual.
+    const transport = new MemoryTransport();
+    const runtime = createBrowserRuntime({
+      transportFactory: () => transport,
+      flushIntervalMs: 0,
+    });
+    runtime.flush();
+    const frames = transport.sent.length;
+    runtime.markCorrelation("send", "http", 10n);
+    runtime.flush();
+    expect(transport.sent).toHaveLength(frames);
+    runtime.step(1);
+    runtime.flush();
+    expect(transport.sent).toHaveLength(frames + 1);
+    expect(transport.events().map((e) => e.kind)).toContain("Step");
+  });
+
   it("installBrowserRuntime installs one runtime, however often it is called", () => {
     let built = 0;
     const options = {

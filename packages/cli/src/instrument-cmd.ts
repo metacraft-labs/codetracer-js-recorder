@@ -208,7 +208,11 @@ ${recorderVersionDeclaration()}
     for (var i = 0; i < queue.length; i++) {
       try { lines += jsonStringify(queue[i]) + "\\n"; } catch (e) {}
     }
-    try { socket.send(lines); } catch (e) {}
+    // An event JSON cannot write is left out; a batch with none left is
+    // not sent.
+    if (lines !== "") {
+      try { socket.send(lines); } catch (e) {}
+    }
     queue.length = 0;
   }
   // Encoding a value runs none of the page's code: the built-ins it calls
