@@ -295,13 +295,16 @@ describe("boundary-format batch parser", () => {
 
 describe("boundary-format batch encoder", () => {
   it("writes the envelope's fields in their documented order, whatever the object's", () => {
-    const fields = Object.entries({
-      ...ENVELOPE,
-      batch_seq: 2,
-      dropped: [[3, 4]],
+    // The documented order, reversed.
+    const reversed: BatchEnvelope = {
       final: true,
-    });
-    const reversed = Object.fromEntries(fields.reverse()) as BatchEnvelope;
+      build_hash: BUILD,
+      dropped: [[3, 4]],
+      last_seq: 2,
+      first_seq: 1,
+      batch_seq: 2,
+      session_id: SESSION,
+    };
     const frames = encodeFrames(RECORDS);
     const encoded = encodeBatch(reversed, frames);
     const envLen = new DataView(encoded.buffer).getUint32(5, true);
