@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { parseSync, printSync } from "@swc/core";
 import type { ParserConfig } from "@swc/types";
 import type { InstrumentOptions, InstrumentResult } from "./index.js";
@@ -9,6 +10,7 @@ import type { TransformContext } from "./visitor.js";
 import { computeStepLocals } from "./scopes.js";
 import {
   detectAndLoadSourceMap,
+  recordingRootOf,
   SourceMapResolver,
   composeSourceMaps,
   stripSourceMappingURL,
@@ -183,12 +185,24 @@ export function instrument(
   const recordedPath = options.recordedPath ?? filename;
 
   // Detect and load input source map (if any)
-  const inputTraceMap = detectAndLoadSourceMap(
+  const inputSourceMap = detectAndLoadSourceMap(
     code,
     filename,
     options.inputSourceMap,
   );
-  const resolver = inputTraceMap ? new SourceMapResolver(inputTraceMap) : null;
+  const inputTraceMap = inputSourceMap?.map ?? null;
+  // A mapped source is recorded by its absolute, normalised path (see
+  // `normaliseMapSource`), or, when this file is recorded relative to a
+  // root (post-bundle instrumentation), relative to the same root, so the
+  // output still does not depend on where the bundle sits.
+  const recordingRoot = recordingRootOf(filename, recordedPath);
+  const recordedSourceName = (absolute: string): string =>
+    recordingRoot === undefined
+      ? absolute
+      : path.relative(recordingRoot, absolute).split(path.sep).join("/");
+  const resolver = inputSourceMap
+    ? new SourceMapResolver(inputSourceMap, recordedSourceName)
+    : null;
 
   // Strip sourceMappingURL comment from source before parsing
   // (SWC doesn't need it and it would appear in the output)

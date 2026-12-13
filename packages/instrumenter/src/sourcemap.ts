@@ -7,6 +7,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   TraceMap,
   originalPositionFor,
@@ -37,6 +38,111 @@ export interface OriginalLocation {
 }
 
 /**
+ * An input source map, and the directory its `sources` are relative to.
+ *
+ * A source map names each source by a URL resolved against the map's own
+ * URL (https://tc39.es/ecma426/#sec-sources), so the directory is part of
+ * what a `sources` entry means: the map file's own directory for an
+ * external map, and the generated file's for a map embedded in it or
+ * handed over with it.
+ */
+export interface LoadedSourceMap {
+  map: TraceMap;
+  /** The absolute directory the map's `sources` are resolved against. */
+  directory: string;
+}
+
+/**
+ * A URL scheme (`file:`, `webpack:`, `http:`), per
+ * https://url.spec.whatwg.org/#url-scheme-string. A one-letter "scheme" is
+ * not one: it is a Windows drive letter (`C:\src\app.ts`).
+ */
+const URL_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+
+/**
+ * `reference` without its URL scheme, as a path.
+ *
+ * A `file:` URL becomes the path it names (percent-decoded, and on Windows
+ * with its drive). Any other scheme (`webpack:///./src/app.ts`) is removed
+ * and what follows it is read as a path, its leading slashes as one root
+ * (`/./src/app.ts`). A reference without a scheme is returned as it is.
+ */
+function withoutUrlScheme(reference: string): string {
+  const scheme = URL_SCHEME.exec(reference);
+  if (scheme === null || scheme[1].length === 1) return reference;
+  if (scheme[1].toLowerCase() === "file") {
+    try {
+      return fileURLToPath(reference);
+    } catch {
+      // Not a valid file URL (a host on POSIX, say): fall through and
+      // read what follows the scheme as a path, like any other scheme.
+    }
+  }
+  return reference.slice(scheme[0].length).replace(/^[\\/]+/, "/");
+}
+
+/**
+ * The absolute, normalised path of a source map's `sources` entry.
+ *
+ * In this order: a URL scheme is removed (from the entry and from the
+ * map's `sourceRoot`); the `sourceRoot` is applied, which a source map
+ * prepends to every entry (ECMA-426 §9.3.1, DecodeSourceMapSources) and
+ * which an entry that is already a rooted path does not need; the result is
+ * resolved against `mapDirectory`, the map's own directory; and it is
+ * normalised, so it has no `.` or `..` segment. An entry that climbs above
+ * the root stops there, as a URL path does.
+ *
+ * This is the path the manifest records, and the trace's `files/` holds
+ * the source's copy at that path without its root, so the copy can never
+ * land outside `files/`.
+ */
+export function normaliseMapSource(
+  source: string,
+  sourceRoot: string | undefined,
+  mapDirectory: string,
+): string {
+  const entry = withoutUrlScheme(source);
+  // An empty `sourceRoot` is the absence of one, as the source map
+  // libraries read it (`@jridgewell/trace-mapping`, `source-map`).
+  const root =
+    sourceRoot === undefined || sourceRoot === ""
+      ? ""
+      : withoutUrlScheme(sourceRoot);
+  const rooted =
+    root === "" || path.isAbsolute(entry) ? entry : path.join(root, entry);
+  return path.resolve(mapDirectory, rooted);
+}
+
+/**
+ * Where a file recorded under `recordedPath` (rather than under its own
+ * `filename`) has its root: the directory `recordedPath` is relative to.
+ *
+ * Post-bundle instrumentation records each file by its path relative to
+ * the bundle root, so the output does not depend on where the bundle
+ * sits; a mapped source is then named relative to the same root, after it
+ * is resolved and normalised. Returns `undefined`, and mapped sources are
+ * recorded by their absolute paths, when the file is recorded under its
+ * own `filename` or an absolute path, and when `recordedPath` is not a
+ * plain relative path that ends `filename` (it has no such root).
+ */
+export function recordingRootOf(
+  filename: string,
+  recordedPath: string,
+): string | undefined {
+  if (recordedPath === filename || path.isAbsolute(recordedPath)) {
+    return undefined;
+  }
+  const segments = recordedPath.split(/[\\/]/);
+  if (segments.some((s) => s === "" || s === "." || s === "..")) {
+    return undefined;
+  }
+  const file = path.resolve(filename);
+  let root = file;
+  for (let i = 0; i < segments.length; i++) root = path.dirname(root);
+  return path.join(root, ...segments) === file ? root : undefined;
+}
+
+/**
  * Detect and load a source map for a given source file.
  *
  * Detection order:
@@ -44,13 +150,21 @@ export interface OriginalLocation {
  * 2. Check for inline source map (data: URL in sourceMappingURL comment)
  * 3. Check for external source map (.map file referenced by sourceMappingURL comment)
  *
- * Returns a TraceMap instance if a source map is found, or null otherwise.
+ * Returns the map and the directory its sources are relative to (see
+ * {@link LoadedSourceMap}), or null when no map is found.
  */
 export function detectAndLoadSourceMap(
   sourceCode: string,
   filename: string,
   explicitSourceMap?: string | object,
-): TraceMap | null {
+): LoadedSourceMap | null {
+  // A map that is not a file of its own (handed over, or a data: URL)
+  // is resolved against the generated file's directory, as a browser
+  // resolves an inline map's sources against the script's URL.
+  const fileDirectory = path.dirname(path.resolve(filename));
+  const loaded = (map: TraceMap | null): LoadedSourceMap | null =>
+    map === null ? null : { map, directory: fileDirectory };
+
   // 1. Explicit source map provided
   if (explicitSourceMap) {
     try {
@@ -58,7 +172,7 @@ export function detectAndLoadSourceMap(
         typeof explicitSourceMap === "string"
           ? explicitSourceMap
           : JSON.stringify(explicitSourceMap);
-      return new TraceMap(raw, filename);
+      return loaded(new TraceMap(raw, filename));
     } catch {
       // Invalid source map; fall back to detection
     }
@@ -76,7 +190,7 @@ export function detectAndLoadSourceMap(
 
   // 2a. Inline source map (data: URL)
   if (url.startsWith("data:")) {
-    return loadInlineSourceMap(url, filename);
+    return loaded(loadInlineSourceMap(url, filename));
   }
 
   // 2b. External source map file
@@ -115,12 +229,13 @@ function loadInlineSourceMap(
 }
 
 /**
- * Load an external source map from a .map file.
+ * Load an external source map from a .map file. Its sources are relative
+ * to the map file's own directory, wherever that is.
  */
 function loadExternalSourceMap(
   mapUrl: string,
   filename: string,
-): TraceMap | null {
+): LoadedSourceMap | null {
   try {
     // Resolve the map URL relative to the source file
     const sourceDir = path.dirname(filename);
@@ -131,7 +246,10 @@ function loadExternalSourceMap(
     }
 
     const mapContent = fs.readFileSync(mapPath, "utf-8");
-    return new TraceMap(mapContent, filename);
+    return {
+      map: new TraceMap(mapContent, mapPath),
+      directory: path.dirname(mapPath),
+    };
   } catch {
     return null;
   }
@@ -144,26 +262,44 @@ function loadExternalSourceMap(
 export class SourceMapResolver {
   private traceMap: TraceMap;
   /**
-   * Map from resolved source paths (as returned by originalPositionFor)
-   * to un-resolved source paths (as stored in the raw source map).
+   * The path recorded for each entry of the map's `sources` (null where
+   * the entry is): {@link normaliseMapSource}'s, then named by `name`.
    */
-  private resolvedToUnresolved: Map<string, string>;
+  private recordedSources: (string | null)[];
+  /**
+   * Map from resolved source URLs (as returned by originalPositionFor,
+   * which resolves them its own way) to the recorded paths of the
+   * entries they came from.
+   */
+  private resolvedToRecorded: Map<string, string>;
 
-  constructor(traceMap: TraceMap) {
+  /**
+   * @param loaded The map and the directory its sources are relative to.
+   * @param name How an absolute, normalised source path is recorded: as
+   *   it is, unless the caller records files relative to a root.
+   */
+  constructor(
+    loaded: LoadedSourceMap,
+    name: (absolute: string) => string = (absolute) => absolute,
+  ) {
+    const traceMap = loaded.map;
     this.traceMap = traceMap;
+    const sourceRoot = traceMap.sourceRoot ?? undefined;
+    this.recordedSources = traceMap.sources.map((source) =>
+      source == null
+        ? null
+        : name(normaliseMapSource(source, sourceRoot, loaded.directory)),
+    );
 
-    // Build a mapping from resolved to un-resolved sources.
-    // TraceMap.sources contains un-resolved paths.
-    // TraceMap.resolvedSources contains paths resolved relative to the map file.
-    // originalPositionFor returns resolved paths.
-    this.resolvedToUnresolved = new Map();
+    // TraceMap.resolvedSources is parallel to TraceMap.sources, and
+    // originalPositionFor returns the resolved entry: index it back.
+    this.resolvedToRecorded = new Map();
     const resolved = traceMap.resolvedSources;
-    const unresolved = traceMap.sources;
     for (let i = 0; i < resolved.length; i++) {
       const r = resolved[i];
-      const u = unresolved[i];
-      if (r != null && u != null) {
-        this.resolvedToUnresolved.set(r, u);
+      const recorded = this.recordedSources[i];
+      if (r != null && recorded != null && !this.resolvedToRecorded.has(r)) {
+        this.resolvedToRecorded.set(r, recorded);
       }
     }
   }
@@ -172,9 +308,9 @@ export class SourceMapResolver {
    * Resolve a generated-code position (1-based line, 0-based col) to
    * the original source position.
    *
-   * Returns the original location or null if resolution fails.
-   * The returned source path is the un-resolved (raw) source path from
-   * the source map, not the path resolved relative to the map file.
+   * Returns the original location or null if resolution fails. The
+   * returned source is the path the trace records for it (see
+   * {@link normaliseMapSource}), never the map's raw entry.
    */
   resolve(genLine: number, genCol: number): OriginalLocation | null {
     const result = originalPositionFor(this.traceMap, {
@@ -186,23 +322,27 @@ export class SourceMapResolver {
       return null;
     }
 
-    // Map back from the resolved source path to the raw source path
-    const unresolvedSource =
-      this.resolvedToUnresolved.get(result.source) ?? result.source;
+    const recorded = this.resolvedToRecorded.get(result.source);
+    if (recorded === undefined) {
+      // Not one of the map's own entries (cannot happen: the library
+      // only returns those); keep the generated position instead of
+      // recording a path that was never resolved.
+      return null;
+    }
 
     return {
-      source: unresolvedSource,
+      source: recorded,
       line: result.line,
       col: result.column ?? 0,
     };
   }
 
   /**
-   * Get all unique original source paths referenced by this source map.
-   * Returns the un-resolved (raw) source paths.
+   * The path recorded for each entry of the map's `sources`, null where
+   * the entry is null.
    */
   get sources(): readonly (string | null)[] {
-    return this.traceMap.sources;
+    return this.recordedSources;
   }
 
   /**

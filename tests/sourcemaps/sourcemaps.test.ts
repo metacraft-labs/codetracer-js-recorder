@@ -144,15 +144,19 @@ console.log(result);
 
     const m = result.manifestSlice;
 
-    // The manifest should reference the original TS file, not the generated JS
-    expect(m.paths).toContain("src/main.ts");
+    // The manifest should reference the original TS file, not the
+    // generated JS, by its absolute path: the map's `src/main.ts` is
+    // relative to the map's directory, which for an inline map is the
+    // generated file's (`dist/`).
+    const tsPath = path.resolve("dist/src/main.ts");
+    expect(m.paths).toContain(tsPath);
 
     // The "greet" function should be registered with original line numbers
     const greetFn = m.functions.find((f) => f.name === "greet");
     expect(greetFn).toBeDefined();
 
     // greet's pathIndex should point to the original TS file
-    const tsPathIndex = m.paths.indexOf("src/main.ts");
+    const tsPathIndex = m.paths.indexOf(tsPath);
     expect(tsPathIndex).toBeGreaterThanOrEqual(0);
     expect(greetFn!.pathIndex).toBe(tsPathIndex);
 
@@ -236,14 +240,16 @@ export default add;
     const result = instrument(code, { filename: jsPath });
     const m = result.manifestSlice;
 
-    // Should reference the original TS file
-    expect(m.paths).toContain("src/math.ts");
+    // Should reference the original TS file, resolved against the
+    // directory of the .map file
+    const tsPath = path.join(tmpDir, "src", "math.ts");
+    expect(m.paths).toContain(tsPath);
 
     // The "add" function should reference the original TS
     const addFn = m.functions.find((f) => f.name === "add");
     expect(addFn).toBeDefined();
 
-    const tsPathIndex = m.paths.indexOf("src/math.ts");
+    const tsPathIndex = m.paths.indexOf(tsPath);
     expect(addFn!.pathIndex).toBe(tsPathIndex);
     // Original line for `function add` is line 2
     expect(addFn!.line).toBe(2);
@@ -271,9 +277,12 @@ export default add;
     });
     const m = result.manifestSlice;
 
-    // sourcesContent should be populated
+    // sourcesContent should be populated, under the path the manifest
+    // records for the source
     expect(m.sourcesContent).toBeDefined();
-    expect(m.sourcesContent!["src/simple.ts"]).toBe(originalTs);
+    expect(m.sourcesContent![path.resolve("dist/src/simple.ts")]).toBe(
+      originalTs,
+    );
   });
 });
 
@@ -302,12 +311,14 @@ describe("test_explicit_source_map_option", () => {
     });
     const m = result.manifestSlice;
 
-    expect(m.paths).toContain("src/multiply.ts");
+    // A map handed over with the file is relative to the file's directory
+    const tsPath = path.resolve("dist/src/multiply.ts");
+    expect(m.paths).toContain(tsPath);
 
     const mulFn = m.functions.find((f) => f.name === "multiply");
     expect(mulFn).toBeDefined();
 
-    const tsPathIndex = m.paths.indexOf("src/multiply.ts");
+    const tsPathIndex = m.paths.indexOf(tsPath);
     expect(mulFn!.pathIndex).toBe(tsPathIndex);
     expect(mulFn!.line).toBe(5);
   });
@@ -449,9 +460,11 @@ describe("test_sources_content_in_files", () => {
     });
     const m = result.manifestSlice;
 
-    // Verify sourcesContent is in the manifest slice
+    // Verify sourcesContent is in the manifest slice, under the path the
+    // manifest records for the source
+    const tsPath = path.resolve("dist/src/hello.ts");
     expect(m.sourcesContent).toBeDefined();
-    expect(m.sourcesContent!["src/hello.ts"]).toBe(originalTs);
+    expect(m.sourcesContent![tsPath]).toBe(originalTs);
 
     // Build a full manifest like the CLI does
     const manifest = {
@@ -467,7 +480,7 @@ describe("test_sources_content_in_files", () => {
 
     // The serialized manifest should have sourcesContent
     expect(parsed.sourcesContent).toBeDefined();
-    expect(parsed.sourcesContent["src/hello.ts"]).toBe(originalTs);
+    expect(parsed.sourcesContent[tsPath]).toBe(originalTs);
   });
 });
 

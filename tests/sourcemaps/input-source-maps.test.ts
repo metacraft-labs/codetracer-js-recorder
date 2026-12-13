@@ -10,6 +10,9 @@
  *   * sites resolve through the map at their column, not just their
  *     line, so two statements on one generated line keep their own
  *     original positions, on a one-line bundle's only line too;
+ *   * the manifest records a mapped source by its absolute, normalised
+ *     path: the map's entry resolved against the map's directory (for
+ *     an inline or explicit map, the generated file's);
  *   * the output source map is chained through the input map, to the
  *     same original line and column, and code the input map does not
  *     cover (a bundler's footer) maps to no original file at all.
@@ -19,6 +22,7 @@
  * itself uses.
  */
 
+import * as path from "node:path";
 import { describe, it, expect } from "vitest";
 import {
   GenMapping,
@@ -31,6 +35,12 @@ import { instrument } from "@codetracer/instrumenter";
 import type { InstrumentResult, SiteEntry } from "@codetracer/instrumenter";
 
 const ORIGINAL = "src/app.ts";
+/**
+ * The path the manifest records for {@link ORIGINAL}: the entry resolved
+ * against the directory of the generated file `/proj/dist/app.js`, whose
+ * map is inline or handed over with it.
+ */
+const RECORDED = path.resolve("/proj/dist", ORIGINAL);
 const ORIGINAL_CONTENT = `const first: number = 1;
   const second: number = 2;
 const third: number = 3;
@@ -90,7 +100,7 @@ function stepLocations(result: InstrumentResult): string[] {
     .map((s) => `${paths[s.pathIndex]}:${s.line}:${s.col}`);
 }
 
-const RESOLVED = [`${ORIGINAL}:1:0`, `${ORIGINAL}:2:2`, `${ORIGINAL}:3:0`];
+const RESOLVED = [`${RECORDED}:1:0`, `${RECORDED}:2:2`, `${RECORDED}:3:0`];
 
 describe("finding an inline source map", () => {
   const json = sourceMap();
@@ -121,7 +131,7 @@ describe("finding an inline source map", () => {
     it(`resolves sites through ${what}`, () => {
       const result = instrumentWith(comment);
       expect(stepLocations(result)).toEqual(RESOLVED);
-      expect(result.manifestSlice.sourcesContent?.[ORIGINAL]).toBe(
+      expect(result.manifestSlice.sourcesContent?.[RECORDED]).toBe(
         ORIGINAL_CONTENT,
       );
     });
@@ -140,8 +150,8 @@ describe("finding an inline source map", () => {
       { filename: "/proj/dist/app.js" },
     );
     expect(stepLocations(result)).toEqual([
-      `${ORIGINAL}:1:0`,
-      `${ORIGINAL}:2:2`,
+      `${RECORDED}:1:0`,
+      `${RECORDED}:2:2`,
     ]);
   });
 
@@ -171,9 +181,9 @@ describe("an explicit input source map", () => {
     ]);
     const result = instrumentWith(inline, { inputSourceMap: explicit });
     expect(stepLocations(result)).toEqual([
-      `${ORIGINAL}:9:0`,
-      `${ORIGINAL}:9:4`,
-      `${ORIGINAL}:9:8`,
+      `${RECORDED}:9:0`,
+      `${RECORDED}:9:4`,
+      `${RECORDED}:9:8`,
     ]);
   });
 });

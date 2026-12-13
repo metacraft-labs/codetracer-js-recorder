@@ -71,8 +71,9 @@ export interface InstrumentOptions {
    * this file, when it should differ from {@link filename}, which is
    * still what the file (and an external input source map beside it) is
    * read by. Post-bundle instrumentation passes the path relative to the
-   * bundle root, so the output is the same wherever the bundle sits.
-   * Defaults to `filename`.
+   * bundle root, so the output is the same wherever the bundle sits; a
+   * source the file's input source map names is then recorded relative to
+   * the same root. Defaults to `filename`.
    */
   recordedPath?: string;
   /**
@@ -92,6 +93,12 @@ export interface InstrumentOptions {
    * Explicitly provide an input source map (as a JSON string or parsed object).
    * If not provided, the instrumenter will attempt to detect inline or external
    * source maps from the source code.
+   *
+   * The manifest records each source the map names by its absolute,
+   * normalised path: the `sources` entry, after the map's `sourceRoot`,
+   * resolved against the map's directory (the directory of `filename` for
+   * a map given here or inline, the map file's own for an external one;
+   * https://tc39.es/ecma426/#sec-sources), with no `.` or `..` segment.
    */
   inputSourceMap?: string | object;
   /**

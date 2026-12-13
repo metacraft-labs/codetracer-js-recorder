@@ -1,0 +1,306 @@
+/**
+ * Which path a source named by an input source map is recorded under, and
+ * where the recorder puts its copy.
+ *
+ * A source map names each source by a URL relative to the map, after its
+ * `sourceRoot` (https://tc39.es/ecma426/#sec-sources, "Resolving
+ * sources"), so the raw `sources` entry is not a path anything can open:
+ * `../../outside.ts` means a different file for every directory the map
+ * could sit in. The instrumenter therefore removes a URL scheme, applies
+ * `sourceRoot`, resolves the entry against the map's own directory and
+ * normalises the result to an absolute path with no `.` or `..` segment.
+ * That is the path the manifest, and so the trace, records.
+ *
+ * The recorder copies every recorded source into the trace's `files/`, at
+ * the recorded path without its root. A recorded path is absolute and
+ * normalised, so its copy cannot land outside `files/`.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  GenMapping,
+  addMapping,
+  setSourceContent,
+  toEncodedMap,
+} from "@jridgewell/gen-mapping";
+import { instrument } from "@codetracer/instrumenter";
+import type { InstrumentResult, ManifestSlice } from "@codetracer/instrumenter";
+import { record, traceDirOf } from "../helpers/cli.js";
+import {
+  requireCtPrint,
+  ctPrintJson,
+  findCtFile,
+  type CtPrintBundle,
+} from "../helpers/ct-print.js";
+import { listTree, writeTree } from "../helpers/tree.js";
+
+/** The generated file: three statements, one per line. */
+const GENERATED = "var a = 1;\nvar b = a + 1;\nvar c = b + 1;\n";
+
+/** What the map says the original source holds. */
+const ORIGINAL_CONTENT =
+  "const a: number = 1;\nconst b: number = a + 1;\nconst c: number = b + 1;\n";
+
+interface MapOptions {
+  /** The `sources` entry naming the original. */
+  source: string;
+  sourceRoot?: string;
+  /** Embed {@link ORIGINAL_CONTENT} as the source's `sourcesContent`. */
+  withContent?: boolean;
+}
+
+/** A V3 source map sending line N of {@link GENERATED} to line N of `source`. */
+function sourceMap(options: MapOptions): string {
+  const gen = new GenMapping({ file: "app.js" });
+  for (let line = 1; line <= 3; line++) {
+    addMapping(gen, {
+      generated: { line, column: 0 },
+      source: options.source,
+      original: { line, column: 0 },
+    });
+  }
+  if (options.withContent ?? true) {
+    setSourceContent(gen, options.source, ORIGINAL_CONTENT);
+  }
+  const map: Record<string, unknown> = { ...toEncodedMap(gen) };
+  if (options.sourceRoot !== undefined) map.sourceRoot = options.sourceRoot;
+  return JSON.stringify(map);
+}
+
+/** {@link GENERATED} with `map` inline, as a bundler writes it. */
+function withInlineMap(map: string): string {
+  const base64 = Buffer.from(map).toString("base64");
+  return `${GENERATED}//# sourceMappingURL=data:application/json;base64,${base64}\n`;
+}
+
+/** The step sites' paths, in id order. */
+function stepPaths(slice: ManifestSlice): string[] {
+  return slice.sites
+    .filter((s) => s.kind === "step")
+    .map((s) => slice.paths[s.pathIndex]);
+}
+
+/** Every path a slice records, the generated file's included. */
+function expectAbsoluteAndNormalised(slice: ManifestSlice): void {
+  for (const p of slice.paths) {
+    expect(path.isAbsolute(p), p).toBe(true);
+    expect(path.normalize(p), p).toBe(p);
+    expect(p.split(/[\\/]/), p).not.toContain("..");
+  }
+}
+
+describe("source map sources are recorded as absolute, normalised paths", () => {
+  // A directory deep enough that `../..` from it stays below the root.
+  const DIST = path.resolve("/work/proj/dist");
+  const FILE = path.join(DIST, "app.js");
+
+  function instrumentMapped(options: MapOptions): InstrumentResult {
+    return instrument(withInlineMap(sourceMap(options)), { filename: FILE });
+  }
+
+  it("resolves a parent-relative source against the map's directory", () => {
+    const result = instrumentMapped({ source: "../../outside.ts" });
+    const expected = path.resolve(DIST, "../../outside.ts");
+    expect(expected).toBe(path.resolve("/work/outside.ts"));
+
+    expect(result.manifestSlice.paths).toEqual([FILE, expected]);
+    expect(stepPaths(result.manifestSlice)).toEqual([
+      expected,
+      expected,
+      expected,
+    ]);
+    // The embedded content and the line table are kept under the path
+    // the trace records, which is the key the recorder copies it by.
+    expect(result.manifestSlice.sourcesContent).toEqual({
+      [expected]: ORIGINAL_CONTENT,
+    });
+    expect(Object.keys(result.manifestSlice.lineLengths ?? {})).toContain(
+      expected,
+    );
+    expectAbsoluteAndNormalised(result.manifestSlice);
+  });
+
+  it("resolves a source inside the map's directory to its absolute path", () => {
+    const result = instrumentMapped({ source: "src/x.ts" });
+    const expected = path.join(DIST, "src", "x.ts");
+    expect(stepPaths(result.manifestSlice)).toEqual([
+      expected,
+      expected,
+      expected,
+    ]);
+    expectAbsoluteAndNormalised(result.manifestSlice);
+  });
+
+  it("removes `.` and `..` segments inside a source", () => {
+    const result = instrumentMapped({ source: "./lib/../src/./y.ts" });
+    expect(stepPaths(result.manifestSlice)[0]).toBe(
+      path.join(DIST, "src", "y.ts"),
+    );
+    expectAbsoluteAndNormalised(result.manifestSlice);
+  });
+
+  it("applies a relative sourceRoot before resolving against the map's directory", () => {
+    const result = instrumentMapped({ source: "app.ts", sourceRoot: "../src" });
+    expect(stepPaths(result.manifestSlice)[0]).toBe(
+      path.resolve(DIST, "../src/app.ts"),
+    );
+    expectAbsoluteAndNormalised(result.manifestSlice);
+  });
+
+  it("applies an absolute sourceRoot", () => {
+    const root = path.resolve("/srv/sources");
+    const result = instrumentMapped({
+      source: "app.ts",
+      sourceRoot: `${root}/`,
+    });
+    expect(stepPaths(result.manifestSlice)[0]).toBe(path.join(root, "app.ts"));
+  });
+
+  it("records a file: URL source as the path it names", () => {
+    const original = path.resolve("/work/proj/src/with space.ts");
+    const result = instrumentMapped({
+      source: pathToFileURL(original).href,
+    });
+    expect(stepPaths(result.manifestSlice)[0]).toBe(original);
+    expect(result.manifestSlice.sourcesContent).toEqual({
+      [original]: ORIGINAL_CONTENT,
+    });
+  });
+
+  it("records a source behind another URL scheme by what follows the scheme", () => {
+    // `webpack:///./src/app.ts` without its scheme is `///./src/app.ts`, a
+    // rooted path: `/src/app.ts`.
+    const result = instrumentMapped({ source: "webpack:///./src/app.ts" });
+    expect(stepPaths(result.manifestSlice)[0]).toBe(
+      path.resolve("/src/app.ts"),
+    );
+    expectAbsoluteAndNormalised(result.manifestSlice);
+  });
+
+  it("resolves an external map's sources against the map's directory, not the file's", () => {
+    const tmp = fs.realpathSync.native(
+      fs.mkdtempSync(path.join(os.tmpdir(), "ct-map-dir-")),
+    );
+    try {
+      // The map sits two directories away from the file it describes.
+      const map = sourceMap({ source: "../src/app.ts", withContent: false });
+      writeTree(tmp, { "maps/deep/app.js.map": map });
+      const file = path.join(tmp, "dist", "app.js");
+      const code = `${GENERATED}//# sourceMappingURL=../maps/deep/app.js.map\n`;
+      const result = instrument(code, { filename: file });
+      // Against the map's directory: maps/src/app.ts. Against the file's
+      // (the wrong base) it would have been src/app.ts.
+      expect(stepPaths(result.manifestSlice)[0]).toBe(
+        path.join(tmp, "maps", "src", "app.ts"),
+      );
+      expectAbsoluteAndNormalised(result.manifestSlice);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("names a mapped source relative to the bundle root when the file is recorded relative to it", () => {
+    // Post-bundle instrumentation records every file by its path relative
+    // to the bundle root, so the output does not depend on where the
+    // bundle sits. A mapped source is resolved and normalised the same
+    // way, then named relative to that root too.
+    for (const bundle of ["/a/bundle", "/elsewhere/b/bundle"]) {
+      const root = path.resolve(bundle);
+      const result = instrument(
+        withInlineMap(sourceMap({ source: "../../src/a.ts" })),
+        {
+          filename: path.join(root, "assets", "app.js"),
+          recordedPath: "assets/app.js",
+        },
+      );
+      expect(result.manifestSlice.paths).toEqual([
+        "assets/app.js",
+        "../src/a.ts",
+      ]);
+      expect(Object.keys(result.manifestSlice.sourcesContent ?? {})).toEqual([
+        "../src/a.ts",
+      ]);
+    }
+  });
+});
+
+/** `p` without its root: what follows `/`, or a drive and its separator. */
+function withoutRoot(p: string): string {
+  return p.replace(/^[a-zA-Z]:/, "").replace(/^[\\/]+/, "");
+}
+
+describe("test_source_map_parent_path_stays_in_files", () => {
+  let tmp: string;
+  beforeEach(() => {
+    // Resolved: on macOS the temp directory is a link, and the CLI
+    // reports the real path.
+    tmp = fs.realpathSync.native(
+      fs.mkdtempSync(path.join(os.tmpdir(), "ct-map-files-")),
+    );
+  });
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  /**
+   * Record `proj/dist/app.js`, whose inline map names `source`, from
+   * `proj/`, and return the trace directory and the path the trace
+   * records for the original.
+   */
+  async function recordMapped(
+    source: string,
+  ): Promise<{ traceDir: string; recorded: string }> {
+    const proj = path.join(tmp, "proj");
+    writeTree(proj, {
+      "dist/app.js": withInlineMap(sourceMap({ source })),
+    });
+    const traceDir = traceDirOf(
+      await record(["dist/app.js", "--out-dir", "out"], { cwd: proj }),
+    );
+    requireCtPrint();
+    const bundle = ctPrintJson(findCtFile(traceDir)) as CtPrintBundle;
+    const base = path.basename(source);
+    const recorded = (bundle.paths ?? []).filter(
+      (p) => path.basename(p) === base,
+    );
+    expect(recorded, `the trace records ${source}`).toHaveLength(1);
+    return { traceDir, recorded: recorded[0] };
+  }
+
+  /** Every file named `name` under the scratch directory, relative to it. */
+  function filesNamed(name: string): string[] {
+    return listTree(tmp).filter((p) => path.posix.basename(p) === name);
+  }
+
+  it("copies a source named ../../outside.ts into files/ and writes nothing outside files/", async () => {
+    const { traceDir, recorded } = await recordMapped("../../outside.ts");
+    // The trace records the source at the path the map names relative to
+    // its own directory, proj/dist: two levels up is the scratch root.
+    expect(recorded).toBe(path.join(tmp, "outside.ts"));
+
+    // Its copy is in files/, at that path without its root ...
+    const copy = path.join(traceDir, "files", withoutRoot(recorded));
+    expect(fs.readFileSync(copy, "utf-8")).toBe(ORIGINAL_CONTENT);
+    // ... and is the only file of that name the recording wrote: nothing
+    // landed beside the trace, in out/, or anywhere else outside files/.
+    expect(filesNamed("outside.ts")).toEqual([
+      path.relative(tmp, copy).split(path.sep).join("/"),
+    ]);
+  });
+
+  it("control: a source named src/x.ts lands in files/ at its recorded path", async () => {
+    // Holds before and after paths were normalised: a source below the
+    // map's directory was always copied inside files/, at the path the
+    // trace records for it without that path's root.
+    const { traceDir, recorded } = await recordMapped("src/x.ts");
+    const copy = path.join(traceDir, "files", withoutRoot(recorded));
+    expect(fs.readFileSync(copy, "utf-8")).toBe(ORIGINAL_CONTENT);
+    expect(filesNamed("x.ts")).toEqual([
+      path.relative(tmp, copy).split(path.sep).join("/"),
+    ]);
+  });
+});
