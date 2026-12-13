@@ -318,6 +318,59 @@ describe("source map sources are recorded as absolute, normalised paths", () => 
     }
   });
 
+  /**
+   * The name a bundle rooted at `root` records for `../src/a.ts`, the one
+   * entry of a map file at `mapPath`, which `js/app.js` names by `mapUrl`.
+   */
+  function nameWithMapFileAt(
+    root: string,
+    mapUrl: string,
+    mapPath: string,
+  ): string {
+    fs.mkdirSync(path.dirname(mapPath), { recursive: true });
+    fs.writeFileSync(mapPath, sourceMap({ source: "../src/a.ts" }));
+    const result = instrument(`${GENERATED}//# sourceMappingURL=${mapUrl}\n`, {
+      filename: path.join(root, "js", "app.js"),
+      recordedPath: "js/app.js",
+    });
+    const names = stepPaths(result.manifestSlice);
+    expect(new Set(names).size, names.join(", ")).toBe(1);
+    return names[0];
+  }
+
+  it("names a relative entry of a map found by an absolute URL by its absolute path, wherever the bundle sits", () => {
+    // A map named by an absolute path stays where it is when the bundle
+    // moves, and so do the files its relative entries name.
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ct-map-url-"));
+    try {
+      const mapPath = path.join(tmp, "srv", "maps", "app.js.map");
+      const names = BUNDLES.map((bundle) =>
+        nameWithMapFileAt(path.resolve(bundle), mapPath, mapPath),
+      );
+      const absolute = path.join(tmp, "srv", "src", "a.ts");
+      expect(names).toEqual([absolute, absolute]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("control: a map found by a relative URL moves with the bundle, its entries named relative to the root", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ct-map-url-"));
+    try {
+      const names = ["b", "x/y/z/w/b"].map((bundle) => {
+        const root = path.join(tmp, bundle);
+        return nameWithMapFileAt(
+          root,
+          "../maps/app.js.map",
+          path.join(root, "maps", "app.js.map"),
+        );
+      });
+      expect(names).toEqual(["src/a.ts", "src/a.ts"]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("reads a backslash in a source and in sourceRoot as a separator", () => {
     // A source map names sources by URLs, and a URL parser reads `\` as
     // `/` in the path of a special URL (https://url.spec.whatwg.org/#path-state),

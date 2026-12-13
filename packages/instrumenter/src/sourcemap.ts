@@ -50,6 +50,14 @@ export interface LoadedSourceMap {
   map: TraceMap;
   /** The absolute directory the map's `sources` are resolved against. */
   directory: string;
+  /**
+   * Whether {@link directory} is found from the generated file's own
+   * directory, so that it moves with the file: an inline or handed-over
+   * map, or a map file named by a relative URL. A map file named by an
+   * absolute path stays where it is when the file moves, and so do the
+   * files its relative entries name (see {@link SourceMapResolver}).
+   */
+  movesWithFile: boolean;
 }
 
 /**
@@ -233,7 +241,9 @@ export function detectAndLoadSourceMap(
   // resolves an inline map's sources against the script's URL.
   const fileDirectory = path.dirname(path.resolve(filename));
   const loaded = (map: TraceMap | null): LoadedSourceMap | null =>
-    map === null ? null : { map, directory: fileDirectory };
+    map === null
+      ? null
+      : { map, directory: fileDirectory, movesWithFile: true };
 
   // 1. Explicit source map provided
   if (explicitSourceMap) {
@@ -300,7 +310,9 @@ function loadInlineSourceMap(
 
 /**
  * Load an external source map from a .map file. Its sources are relative
- * to the map file's own directory, wherever that is.
+ * to the map file's own directory, wherever that is. A relative `mapUrl`
+ * is resolved against the generated file's directory, so the map moves
+ * with the file; an absolute one is a file of its own, which does not.
  */
 function loadExternalSourceMap(
   mapUrl: string,
@@ -319,6 +331,7 @@ function loadExternalSourceMap(
     return {
       map: new TraceMap(mapContent, mapPath),
       directory: path.dirname(mapPath),
+      movesWithFile: !path.isAbsolute(mapUrl),
     };
   } catch {
     return null;
@@ -347,21 +360,21 @@ export class SourceMapResolver {
    * @param loaded The map and the directory its sources are relative to.
    * @param recordingRoot The root the instrumented file is recorded
    *   relative to ({@link recordingRootOf}), if it is: its sources are then
-   *   named relative to it too, unless the map roots them.
+   *   named relative to it too, unless the map roots them or stays where
+   *   it is when the file moves ({@link LoadedSourceMap.movesWithFile}),
+   *   which names them by their absolute paths.
    */
   constructor(loaded: LoadedSourceMap, recordingRoot?: string) {
     const traceMap = loaded.map;
     this.traceMap = traceMap;
     const sourceRoot = traceMap.sourceRoot ?? undefined;
+    // A map that stays where it is names the same files wherever the
+    // bundle sits: named from the root, they would differ by its depth.
+    const root = loaded.movesWithFile ? recordingRoot : undefined;
     this.recordedSources = traceMap.sources.map((source) =>
       source == null
         ? null
-        : recordedMapSource(
-            source,
-            sourceRoot,
-            loaded.directory,
-            recordingRoot,
-          ),
+        : recordedMapSource(source, sourceRoot, loaded.directory, root),
     );
 
     // TraceMap.resolvedSources is parallel to TraceMap.sources, and
