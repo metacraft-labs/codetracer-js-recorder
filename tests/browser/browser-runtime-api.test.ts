@@ -313,6 +313,35 @@ describe("the runtime's calls", () => {
     expect(transport.events().map((e) => e.kind)).toContain("Step");
   });
 
+  it("leaves out an event JSON writes as nothing, as when the page's toJSON answers undefined", () => {
+    // The captured JSON.stringify still calls a `toJSON` the page puts on
+    // Object.prototype; one that answers undefined makes it return
+    // undefined, which is no line of an event.
+    const transport = new MemoryTransport();
+    const runtime = createBrowserRuntime({
+      transportFactory: () => transport,
+      flushIntervalMs: 0,
+    });
+    runtime.flush();
+    const frames = transport.sent.length;
+    Object.defineProperty(Object.prototype, "toJSON", {
+      value: () => undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      runtime.step(1);
+      runtime.flush();
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).toJSON;
+    }
+    expect(transport.sent).toHaveLength(frames);
+    runtime.step(2);
+    runtime.flush();
+    expect(transport.sent).toHaveLength(frames + 1);
+    expect(transport.events().slice(-1)).toEqual([{ kind: "Step", siteId: 2 }]);
+  });
+
   it("installBrowserRuntime installs one runtime, however often it is called", () => {
     let built = 0;
     const options = {

@@ -435,8 +435,9 @@ writing the batch as JSON) runs inside the program too, so it also calls only
 built-ins captured at load, with literals, index assignment and string
 concatenation in place of `push`, `new Array`, `slice`, `map` and `join`; the
 captured `JSON.stringify` still finds a `toJSON` the program puts on
-`Object.prototype`. An event JSON cannot write (a marker keyed by a BigInt)
-is left out of its batch, and a batch with none left is not sent. Not
+`Object.prototype`. An event JSON cannot write (a marker keyed by a BigInt),
+or writes as nothing (such a `toJSON` answering `undefined`), is left out of
+its browser batch, and a batch with none left is not sent. Not
 covered: a browser batch is handed to the socket's `send`, after a read of
 its `readyState`, as the page's `WebSocket.prototype` has them when the
 batch leaves (the boundary shim's patch passes the runtime's own socket

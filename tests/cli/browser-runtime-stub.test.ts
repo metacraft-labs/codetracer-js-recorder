@@ -187,6 +187,32 @@ describe("stub_flush", () => {
     expect(socket.frames).toHaveLength(2);
     expect(eventsSent(socket).slice(2)).toEqual([{ kind: "Step", siteId: 1 }]);
   });
+
+  it("leaves out an event JSON writes as nothing, as when the page's toJSON answers undefined", () => {
+    // The JSON.stringify the stub captured still calls a `toJSON` the page
+    // puts on Object.prototype; one that answers undefined makes it return
+    // undefined, which is no line of an event.
+    const { page, sockets } = loadStub(stub);
+    const socket = onlySocket(sockets);
+    const ct = ctOf(page);
+    ct.flush();
+    expect(socket.frames).toHaveLength(1);
+    vm.runInContext(
+      "Object.prototype.toJSON = function () { return undefined; };",
+      page,
+    );
+    try {
+      ct.step(1);
+      ct.flush();
+    } finally {
+      vm.runInContext("delete Object.prototype.toJSON;", page);
+    }
+    expect(socket.frames).toHaveLength(1);
+    ct.step(2);
+    ct.flush();
+    expect(socket.frames).toHaveLength(2);
+    expect(eventsSent(socket).slice(2)).toEqual([{ kind: "Step", siteId: 2 }]);
+  });
 });
 
 describe("stub_value_encoding", () => {

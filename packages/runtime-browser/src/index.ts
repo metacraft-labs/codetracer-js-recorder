@@ -632,9 +632,12 @@ export function createBrowserRuntime(
       // An event JSON cannot write (a marker whose key is a BigInt or
       // holds a cycle) is left out, as the `instrument --browser` stub
       // leaves it: thrown, it would keep the queue from ever draining, and
-      // every later flush would throw into the page's code.
+      // every later flush would throw into the page's code. So is one it
+      // writes as nothing: `undefined`, which a `toJSON` the page puts on
+      // `Object.prototype` can answer, is no line of an event.
       try {
-        lines += jsonStringify(queue[i]) + "\n";
+        const line = jsonStringify(queue[i]) as string | undefined;
+        if (typeof line === "string") lines += line + "\n";
       } catch {
         // Left out.
       }

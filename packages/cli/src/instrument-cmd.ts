@@ -206,10 +206,14 @@ ${recorderVersionDeclaration()}
     if (queue.length === 0) return;
     var lines = "";
     for (var i = 0; i < queue.length; i++) {
-      try { lines += jsonStringify(queue[i]) + "\\n"; } catch (e) {}
+      try {
+        var line = jsonStringify(queue[i]);
+        if (typeof line === "string") lines += line + "\\n";
+      } catch (e) {}
     }
-    // An event JSON cannot write is left out; a batch with none left is
-    // not sent.
+    // An event JSON cannot write, or writes as nothing (undefined, which a
+    // toJSON the page puts on Object.prototype can answer), is left out; a
+    // batch with none left is not sent.
     if (lines !== "") {
       try { socket.send(lines); } catch (e) {}
     }
