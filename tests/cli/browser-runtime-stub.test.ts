@@ -385,6 +385,45 @@ describe("stub_event_capture_stops_at_its_budget", () => {
 });
 
 describe("stub_correlation_marker", () => {
+  it("runs no setter the page put on Object.prototype", () => {
+    const { page, sockets } = loadStub(stub);
+    const ct = ctOf(page);
+    vm.runInContext(
+      `var ran = [];
+      ["payload", "showText"].forEach(function (name) {
+        Object.defineProperty(Object.prototype, name, {
+          set: function () { ran[ran.length] = name; },
+          configurable: true,
+        });
+      });`,
+      page,
+    );
+    try {
+      ct.markCorrelation("send", "http", "req-1", { id: 1 }, "body");
+    } finally {
+      vm.runInContext(
+        "delete Object.prototype.payload; delete Object.prototype.showText;",
+        page,
+      );
+    }
+    ct.flush();
+    expect(JSON.parse(JSON.stringify(page.ran))).toEqual([]);
+    expect(
+      eventsSent(onlySocket(sockets)).filter(
+        (e) => e.kind === "CorrelationMarker",
+      ),
+    ).toEqual([
+      {
+        kind: "CorrelationMarker",
+        direction: "send",
+        boundary: "http",
+        key: "req-1",
+        payload: { id: 1 },
+        showText: "body",
+      },
+    ]);
+  });
+
   it("sends the payload and the binding to show when given", () => {
     const { page, sockets } = loadStub(stub);
     const ct = ctOf(page);

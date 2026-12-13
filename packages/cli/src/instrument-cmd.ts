@@ -310,15 +310,21 @@ ${recorderVersionDeclaration()}
     },
     write: function (siteId) { enqueue({ kind: "Assignment", siteId: siteId }); },
     markCorrelation: function (direction, boundary, key, payload, showText) {
-      var evt = { kind: "CorrelationMarker", direction: direction, boundary: boundary, key: key };
-      if (payload !== undefined) evt.payload = payload;
       // showText names the binding a cross-process origin chain resumes
       // its walk on in the sending recording; dropping it leaves the
       // marker visible with its history unreachable.  The daemon's
       // CorrelationMarker message already carries it (see
-      // packages/runtime-browser/src/index.ts).
-      if (showText !== undefined) evt.showText = showText;
-      enqueue(evt);
+      // packages/runtime-browser/src/index.ts).  One literal: its
+      // properties are defined, not assigned, so no setter the page put
+      // on Object.prototype runs; JSON leaves out the undefined ones.
+      enqueue({
+        kind: "CorrelationMarker",
+        direction: direction,
+        boundary: boundary,
+        key: key,
+        payload: payload,
+        showText: showText
+      });
     },
     // Accepted and dropped: span coverage is written into corrmark.ns by
     // the CTFS writer at close, and this stub has no writer — it speaks

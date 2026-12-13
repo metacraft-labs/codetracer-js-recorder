@@ -235,6 +235,65 @@ describe("the runtime's calls", () => {
     ]);
   });
 
+  it("a correlation marker runs no setter the page put on Object.prototype", () => {
+    const transport = new MemoryTransport();
+    const runtime = createBrowserRuntime({
+      transportFactory: () => transport,
+      flushIntervalMs: 0,
+    });
+    const names = ["payload", "showText"];
+    const ran: string[] = [];
+    for (const name of names) {
+      Object.defineProperty(Object.prototype, name, {
+        set() {
+          ran[ran.length] = name;
+        },
+        configurable: true,
+      });
+    }
+    try {
+      runtime.markCorrelation("send", "http", "k1", { id: 7 }, "order 7");
+    } finally {
+      for (const name of names) {
+        delete (Object.prototype as Record<string, unknown>)[name];
+      }
+    }
+    runtime.flush();
+    expect(ran).toEqual([]);
+    expect(
+      transport.events().filter((e) => e.kind === "CorrelationMarker"),
+    ).toEqual([
+      {
+        kind: "CorrelationMarker",
+        direction: "send",
+        boundary: "http",
+        key: "k1",
+        payload: { id: 7 },
+        showText: "order 7",
+      },
+    ]);
+  });
+
+  it("an event JSON cannot write is left out, and the page's later calls do not throw", () => {
+    // A marker's key is the page's value: a BigInt (or a cycle) cannot be
+    // written as JSON. That must cost the marker, not every later flush.
+    const transport = new MemoryTransport();
+    const runtime = createBrowserRuntime({
+      transportFactory: () => transport,
+      flushIntervalMs: 0,
+      flushThreshold: 4,
+    });
+    runtime.flush();
+    runtime.markCorrelation("send", "http", 10n);
+    expect(() => {
+      for (let i = 0; i < 12; i++) runtime.step(i);
+      runtime.flush();
+    }).not.toThrow();
+    const kinds = transport.events().map((e) => e.kind);
+    expect(kinds.filter((k) => k === "Step")).toHaveLength(12);
+    expect(kinds).not.toContain("CorrelationMarker");
+  });
+
   it("installBrowserRuntime installs one runtime, however often it is called", () => {
     let built = 0;
     const options = {

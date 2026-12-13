@@ -629,7 +629,15 @@ export function createBrowserRuntime(
     // `map`ped and `join`ed, which the page can replace.
     let lines = "";
     for (let i = 0; i < queue.length; i++) {
-      lines += jsonStringify(queue[i]) + "\n";
+      // An event JSON cannot write (a marker whose key is a BigInt or
+      // holds a cycle) is left out, as the `instrument --browser` stub
+      // leaves it: thrown, it would keep the queue from ever draining, and
+      // every later flush would throw into the page's code.
+      try {
+        lines += jsonStringify(queue[i]) + "\n";
+      } catch {
+        // Left out.
+      }
     }
     try {
       transport.send(lines);
@@ -746,14 +754,17 @@ export function createBrowserRuntime(
       payload?: unknown,
       showText?: string,
     ): void {
+      // One literal: its properties are defined, not assigned, so no setter
+      // the page put on `Object.prototype` runs; JSON leaves out a payload
+      // or a text that is undefined, as when they were left off.
       const evt: CorrelationMarkerEvent = {
         kind: "CorrelationMarker",
         direction,
         boundary,
         key,
+        payload,
+        showText,
       };
-      if (payload !== undefined) evt.payload = payload;
-      if (showText !== undefined) evt.showText = showText;
       enqueue(evt);
     },
     markSpanCoverage(
