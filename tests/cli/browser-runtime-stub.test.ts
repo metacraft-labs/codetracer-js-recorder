@@ -300,6 +300,49 @@ describe("stub_value_capture_runs_no_program_code", () => {
   });
 });
 
+describe("stub_event_capture_stops_at_its_budget", () => {
+  // The stub encodes each value as one node (an object is `[object]`), so
+  // the node budget of an event (10 000, as in the other runtimes) bounds
+  // how many of a call's arguments it encodes; the rest are `[budget]`,
+  // tagged NonExpanded, and are not read.
+
+  it("encodes a call's arguments up to the budget and marks the rest [budget]", () => {
+    const { page, sockets } = loadStub(stub);
+    let reads = 0;
+    const args: unknown[] = new Array(10_002).fill(1);
+    Object.defineProperty(args, 10_001, {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return 1;
+      },
+    });
+    const ct = ctOf(page);
+    ct.enter(1, args);
+    ct.flush();
+    const call = eventsSent(onlySocket(sockets)).find((e) => e.kind === "Call");
+    const sent = call?.args as Array<{ value: unknown; typeKind: string }>;
+    expect(sent).toHaveLength(10_002);
+    expect(sent[9_999]).toEqual({ value: 1, typeKind: "Int" });
+    expect(sent.slice(10_000)).toEqual([
+      { value: "[budget]", typeKind: "NonExpanded" },
+      { value: "[budget]", typeKind: "NonExpanded" },
+    ]);
+    expect(reads, "the stub read an argument past the budget").toBe(0);
+  });
+
+  it("control: a call with exactly the budget's worth of arguments is encoded whole", () => {
+    const { page, sockets } = loadStub(stub);
+    const ct = ctOf(page);
+    ct.enter(1, new Array(10_000).fill(2));
+    ct.flush();
+    const call = eventsSent(onlySocket(sockets)).find((e) => e.kind === "Call");
+    const sent = call?.args as Array<{ value: unknown; typeKind: string }>;
+    expect(sent).toHaveLength(10_000);
+    expect(sent.every((a) => a.typeKind === "Int")).toBe(true);
+  });
+});
+
 describe("stub_correlation_marker", () => {
   it("sends the payload and the binding to show when given", () => {
     const { page, sockets } = loadStub(stub);

@@ -690,15 +690,17 @@ export function createBrowserRuntime(
       enqueue({ kind: "Step", siteId });
     },
     enter(fnId: number, argsLike: IArguments | unknown[]): void {
-      const arr: unknown[] = [];
-      for (let i = 0; i < (argsLike as ArrayLike<unknown>).length; i++) {
-        arr.push((argsLike as ArrayLike<unknown>)[i]);
+      // The call is one event: its arguments share one node budget. Index
+      // assignment, not `push` or `map`: the page can replace them.
+      const options: EncodeValueOptions = {
+        budget: valueEncoder.createBudget(),
+      };
+      const list = argsLike as ArrayLike<unknown>;
+      const args: EncodedValue[] = [];
+      for (let i = 0; i < list.length; i++) {
+        args[i] = encodeValue(list[i], options);
       }
-      enqueue({
-        kind: "Call",
-        fnId,
-        args: arr.map((a) => encodeValue(a)),
-      });
+      enqueue({ kind: "Call", fnId, args });
     },
     ret(fnId: number, value?: unknown): unknown {
       enqueue({

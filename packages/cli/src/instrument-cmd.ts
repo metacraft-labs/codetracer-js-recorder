@@ -37,6 +37,9 @@ import {
   sortedFilesUnder,
 } from "@codetracer/instrumenter";
 import type { ManifestSlice, FilterOptions } from "@codetracer/instrumenter";
+// The node budget of one event, baked into the browser stub so it cannot
+// drift from the runtimes' (see `buildBrowserRuntimeStub`).
+import { DEFAULT_EVENT_NODE_BUDGET } from "@codetracer/runtime";
 
 /**
  * Collect all instrumentable files under a directory, as paths relative
@@ -220,6 +223,11 @@ ${recorderVersionDeclaration()}
   var objectIs = Object.is;
   var VALUE_KEY = ["value"];
   var STRING_PREFIX = [0, 1000];
+  // The nodes one event may encode, as in the other runtimes
+  // (DEFAULT_EVENT_NODE_BUDGET in packages/runtime/src/runtime.ts). This
+  // stub encodes a value as one node, so it bounds a call's arguments:
+  // those past the budget are not read.
+  var EVENT_NODE_BUDGET = ${JSON.stringify(DEFAULT_EVENT_NODE_BUDGET)};
   function functionName(fn) {
     var descriptor;
     try {
@@ -284,7 +292,11 @@ ${recorderVersionDeclaration()}
     enter: function (fnId, argsLike) {
       var args = [];
       // Index assignment, not push: the page can replace Array.prototype.push.
-      for (var i = 0; i < argsLike.length; i++) args[i] = encodeValue(argsLike[i]);
+      for (var i = 0; i < argsLike.length; i++) {
+        args[i] = i < EVENT_NODE_BUDGET
+          ? encodeValue(argsLike[i])
+          : { value: "[budget]", typeKind: "NonExpanded" };
+      }
       enqueue({ kind: "Call", fnId: fnId, args: args });
     },
     ret: function (fnId, value) {

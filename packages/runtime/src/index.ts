@@ -41,6 +41,7 @@ export {
   numberTypeKind,
   stringifyBatchJson,
   DEFAULT_STEP_LOCALS_MAX_SIZE,
+  DEFAULT_EVENT_NODE_BUDGET,
 } from "./runtime.js";
 export type { EncodeValueOptions } from "./runtime.js";
 
@@ -48,6 +49,7 @@ export type { EncodeValueOptions } from "./runtime.js";
 // source (`createValueEncoder.toString()`), and for its tests.
 export { createValueEncoder } from "./value-encoder.js";
 export type {
+  NodeBudget,
   ValueEncoder,
   ValueEncoderPlatform,
   ValueEncodeOptions,

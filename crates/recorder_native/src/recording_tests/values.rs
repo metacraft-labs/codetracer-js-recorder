@@ -409,6 +409,88 @@ fn a_function_value_is_recorded_as_the_declared_function_type() {
     );
 }
 
+/// A value the runtime did not encode -- one past its event's node budget,
+/// which the runtime sends as `Raw "[budget]"` tagged `NonExpanded` -- is
+/// recorded as that text under a `NonExpanded` type wherever a value is
+/// recorded: a step's local, an assigned value, a call's argument and its
+/// return value. The type is registered when the first such value is
+/// recorded, so a recording that stays within its budgets declares the same
+/// types as before (`a_recording_declares_the_javascript_types_up_front`).
+/// The type follows the tag, not the text: a `raw` value that reads
+/// `[budget]` stays `raw`.
+#[test]
+fn a_value_past_the_budget_is_recorded_as_the_non_expanded_type() {
+    let recording = Recording::start(
+        "budget-values",
+        json!({
+            "formatVersion": 1,
+            "paths": ["/src/main.js"],
+            "functions": [
+                {"name": "consume", "pathIndex": 0, "line": 4, "col": 0, "params": ["first", "rest"]}
+            ],
+            "sites": [
+                {"kind": "step", "pathIndex": 0, "line": 1, "col": 0, "vars": ["kept", "dropped", "text"]},
+                {"kind": "write", "pathIndex": 0, "line": 2, "col": 0, "target": "copy",
+                 "rvalueKind": "Simple", "rvalueSource": "dropped"}
+            ]
+        }),
+    );
+    let budget = || encoded("NonExpanded", json!("[budget]"));
+    recording.append(
+        Batch::new()
+            .step(
+                0,
+                &[
+                    encoded("Int", json!(1)),
+                    budget(),
+                    encoded("Raw", json!("[budget]")),
+                ],
+            )
+            .assign(1, budget())
+            .enter(0, &[encoded("Int", json!(2)), budget()])
+            .ret(0, Some(budget())),
+    );
+    let trace = recording.finish();
+
+    assert_eq!(
+        trace.values_at(1),
+        vec![
+            named("kept", "number", "Int(1)"),
+            named("dropped", "non-expanded", "Raw(\"[budget]\")"),
+            named("text", "raw", "Raw(\"[budget]\")"),
+            named("copy", "non-expanded", "Raw(\"[budget]\")"),
+        ],
+        "a step's locals, then the value assigned at that step",
+    );
+    let calls = trace.calls();
+    assert_eq!(calls.len(), 1, "one call: {calls:?}");
+    let call = &calls[0];
+    assert_eq!(
+        (call.args.clone(), call.arg_types.clone()),
+        (
+            vec![
+                ("first".to_string(), "Int(2)".to_string()),
+                ("rest".to_string(), "Raw(\"[budget]\")".to_string()),
+            ],
+            vec!["number".to_string(), "non-expanded".to_string()],
+        ),
+        "the arguments, as the call records them",
+    );
+    assert_eq!(
+        (call.returned.as_str(), call.returned_type.as_str()),
+        ("Raw(\"[budget]\")", "non-expanded"),
+        "the return value",
+    );
+    let mut types = javascript_types();
+    types.push(("NonExpanded".to_string(), "non-expanded".to_string()));
+    types.sort();
+    assert_eq!(
+        trace.types(),
+        types,
+        "the declared types and, once, the non-expanded one",
+    );
+}
+
 /// A call to a function id the manifest does not declare, and a step at a
 /// site whose file the manifest does not list, are recorded at
 /// `<unknown>`, which is registered once, after the manifest's files.

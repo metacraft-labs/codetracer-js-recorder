@@ -355,6 +355,11 @@ enum TypeKind {
     Raw = 15,
     FunctionKind = 22,
     None = 27,
+    /// A value the runtime did not encode: what an event's values hold past
+    /// its node budget (`Raw "[budget]"`). Recorded as `Raw` text under a
+    /// type of its own kind, registered on first use only, so a recording
+    /// that stays within its budgets declares the same types as before.
+    NonExpanded = 31,
 }
 
 impl Serialize for TypeKind {
@@ -365,6 +370,11 @@ impl Serialize for TypeKind {
         serializer.serialize_u8(*self as u8)
     }
 }
+
+/// The `lang_type` of the non-expanded type: a value the runtime did not
+/// read has no JavaScript type, so the name says what the value is instead,
+/// lowercase like the JavaScript names (`typeof`'s).
+const NON_EXPANDED_LANG_TYPE: &str = "non-expanded";
 
 impl TypeKind {
     fn from_str(s: &str) -> Self {
@@ -377,6 +387,7 @@ impl TypeKind {
             "Struct" => TypeKind::Struct,
             "FunctionKind" => TypeKind::FunctionKind,
             "None" => TypeKind::None,
+            "NonExpanded" => TypeKind::NonExpanded,
             _ => TypeKind::Raw,
         }
     }
@@ -652,6 +663,7 @@ impl TypeRegistry {
                 TypeKind::FunctionKind => "function",
                 TypeKind::Raw => "raw",
                 TypeKind::None => "undefined",
+                TypeKind::NonExpanded => NON_EXPANDED_LANG_TYPE,
             };
             let event = TraceEvent::Type(TypeRecord {
                 kind,
@@ -1065,7 +1077,10 @@ fn encoded_to_value_record(
             ValueRecord::Raw { r: text, type_id }
         }
         TypeKind::None => ValueRecord::None { type_id },
-        TypeKind::Raw => {
+        // A value the runtime did not encode keeps its marker text
+        // (`[budget]`); its `type_id`, the non-expanded type, is what
+        // `local_value_to_upstream` records it as.
+        TypeKind::Raw | TypeKind::NonExpanded => {
             let r = match &ev.value {
                 serde_json::Value::String(s) => s.clone(),
                 serde_json::Value::Null => "<null>".to_string(),
@@ -1852,6 +1867,7 @@ fn local_type_kind_to_upstream(k: TypeKind) -> codetracer_trace_types::TypeKind 
         TypeKind::Raw => codetracer_trace_types::TypeKind::Raw,
         TypeKind::FunctionKind => codetracer_trace_types::TypeKind::FunctionKind,
         TypeKind::None => codetracer_trace_types::TypeKind::None,
+        TypeKind::NonExpanded => codetracer_trace_types::TypeKind::NonExpanded,
     }
 }
 
@@ -1930,6 +1946,11 @@ fn local_value_to_upstream(
             // type the recording declares (`new_recorder_state`).
             let tid = if types.id_of(TypeKind::FunctionKind) == Some(*type_id) {
                 writer.ensure_type_id(codetracer_trace_types::TypeKind::FunctionKind, "function")
+            } else if types.id_of(TypeKind::NonExpanded) == Some(*type_id) {
+                writer.ensure_type_id(
+                    codetracer_trace_types::TypeKind::NonExpanded,
+                    NON_EXPANDED_LANG_TYPE,
+                )
             } else {
                 writer.ensure_type_id(codetracer_trace_types::TypeKind::Raw, "raw")
             };

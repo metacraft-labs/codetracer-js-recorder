@@ -419,6 +419,14 @@ name, the built-ins it encodes primitives with). Pinned by
 `tests/values/capture-runs-no-program-code.test.ts` and
 `tests/cli/browser-runtime-stub.test.ts`.
 
+One event's values share a node budget (`createBudget`, default 10 000,
+`DEFAULT_EVENT_NODE_BUDGET`): a runtime creates one per event (a step's
+locals, a call's arguments) and passes it to each `encodeValue` of that
+event. Every node encoded takes one, and each value or element past it is
+`Raw "[budget]"` tagged `NonExpanded`, not read; the native addon records it
+under a `NonExpanded` type, registered only when one occurs. Pinned by
+`tests/values/event-budget.test.ts`.
+
 ## Manifest ids are minted in the MERGED numbering, never per file
 
 `__ct.step(siteId)` / `__ct.write(siteId)` / `__ct.enter(fnId)` / `__ct.ret(fnId)`

@@ -395,7 +395,7 @@ var __ctValueEncoder = (${createValueEncoder.toString()})({
 // O(steps x size), and encoding it would dominate the recording.  The
 // write event that records a binding on the step it is assigned still uses
 // the full budget, so the complete value stays in the trace.
-var STEP_LOCALS_OPTIONS = { maxSize: ${JSON.stringify(opts.stepLocalsMaxSize)} };
+var STEP_LOCALS_MAX_SIZE = ${JSON.stringify(opts.stepLocalsMaxSize)};
 
 function encodeValue(value, options) {
   return __ctValueEncoder.encodeValue(value, options);
@@ -525,9 +525,11 @@ globalThis.__ct = {
       checkAsyncContext();
       var encodedLocals;
       if (locals !== undefined && locals.length > 0) {
+        // The step is one event: its locals share one node budget.
+        var options = { maxSize: STEP_LOCALS_MAX_SIZE, budget: __ctValueEncoder.createBudget() };
         encodedLocals = new Array(locals.length);
         for (var i = 0; i < locals.length; i++) {
-          encodedLocals[i] = encodeValue(locals[i], STEP_LOCALS_OPTIONS);
+          encodedLocals[i] = encodeValue(locals[i], options);
         }
       }
       pushEvent(0, siteId, encodedLocals === undefined ? undefined : { locals: encodedLocals });
@@ -536,9 +538,13 @@ globalThis.__ct = {
   enter: function(fnId, argsLike) {
     try {
       checkAsyncContext();
+      // The call is one event: its arguments share one node budget.
+      // Index assignment, not push: the program can replace
+      // Array.prototype.push.
+      var options = { budget: __ctValueEncoder.createBudget() };
       var encodedArgs = [];
       for (var i = 0; i < argsLike.length; i++) {
-        encodedArgs.push(encodeValue(argsLike[i]));
+        encodedArgs[i] = encodeValue(argsLike[i], options);
       }
       pushEvent(1, fnId, { args: encodedArgs });
     } catch(e) {}

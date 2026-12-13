@@ -30,6 +30,15 @@
  * (default 5), `[... N more]` past `maxSize` elements (default 100), and
  * strings cut at 1000 characters.
  *
+ * Those limits bound one value at a time, and still allow about 10^10
+ * nodes in one. So the values of one event (a step's locals, a call's
+ * arguments, a return value, an assigned value) also share a node budget
+ * (`createBudget`, default 10 000): every node encoded takes one from it (a
+ * scalar, a container, an element or field, a marker such as `[getter]` or
+ * `[... N more]`), and each value or element the budget does not reach is
+ * `Raw "[budget]"` tagged `NonExpanded`, without being read, so a reader
+ * sees where the capture stopped.
+ *
  * What is not guarded: a built-in replaced before the encoder was created,
  * and a setter the program defines for an array index on `Array.prototype`
  * or `Object.prototype`, which the encoder's writes into its own result
@@ -62,18 +71,35 @@ export interface ValueEncoderPlatform {
   isProxy?: (value: object) => boolean;
 }
 
+/** The nodes one event may still encode, across all of its values. */
+export interface NodeBudget {
+  /** Nodes left: each node encoded takes one. */
+  remaining: number;
+}
+
 /** Limits of one encoding. */
 export interface ValueEncodeOptions {
   /** Nesting depth past which a value is `[depth limit]`. Default: 5. */
   maxDepth?: number;
   /** Elements, entries or fields shown per container. Default: 100. */
   maxSize?: number;
+  /**
+   * The budget of the event the value belongs to: pass the same one for
+   * each of the event's values. Default: a budget of its own, of the
+   * default size.
+   */
+  budget?: NodeBudget;
 }
 
 /** An encoder, with the platform and the built-ins captured at creation. */
 export interface ValueEncoder {
   /** Encode `value`. Never throws and never calls the program's code. */
   encodeValue(value: unknown, options?: ValueEncodeOptions): EncodedValue;
+  /**
+   * A budget for one event: `nodes` nodes (default 10 000) across all of
+   * its values.
+   */
+  createBudget(nodes?: number): NodeBudget;
 }
 
 /**
@@ -86,6 +112,7 @@ export function createValueEncoder(
   const MAX_STRING_LENGTH = 1000;
   const DEFAULT_MAX_DEPTH = 5;
   const DEFAULT_MAX_SIZE = 100;
+  const DEFAULT_NODE_BUDGET = 10000;
   /**
    * How far up a prototype chain the encoder looks for a built-in
    * prototype. Engines refuse cyclic chains, but a proxy's
@@ -258,6 +285,8 @@ export function createValueEncoder(
   interface Encoding {
     maxDepth: number;
     maxSize: number;
+    /** The event's budget, shared with the event's other values. */
+    budget: NodeBudget;
     /**
      * The containers being encoded, by depth: `ancestors[d]` is the one at
      * depth `d` on the path to the current value, so a value that is one of
@@ -269,6 +298,53 @@ export function createValueEncoder(
   /** The smaller of two counts. */
   function least(a: number, b: number): number {
     return a < b ? a : b;
+  }
+
+  /** A budget of `nodes` nodes, or of the default size. */
+  function createBudget(nodes?: number): NodeBudget {
+    return {
+      remaining:
+        typeof nodes === "number" && nodes >= 0 ? nodes : DEFAULT_NODE_BUDGET,
+    };
+  }
+
+  /**
+   * Whether the event's budget is spent. Written so that a budget whose
+   * count is not a number is spent too: a broken budget stops the capture
+   * rather than unbounding it.
+   */
+  function spent(encoding: Encoding): boolean {
+    return !(encoding.budget.remaining > 0);
+  }
+
+  /** What a value or element the budget does not reach is encoded as. */
+  function pastBudget(): EncodedValue {
+    return { value: "[budget]", typeKind: "NonExpanded" };
+  }
+
+  /**
+   * `marker`, a node a container adds itself (`[... N more]`, the `None`
+   * of a field or entry it does not show), taken from the budget like any
+   * other node.
+   */
+  function counted(marker: EncodedValue, encoding: Encoding): EncodedValue {
+    if (spent(encoding)) return pastBudget();
+    encoding.budget.remaining--;
+    return marker;
+  }
+
+  /**
+   * Encode `object`'s own property `key`, read only when the budget is not
+   * spent: past it, nothing more of the value is read.
+   */
+  function encodeProperty(
+    object: object,
+    key: PropertyKey,
+    depth: number,
+    encoding: Encoding,
+  ): EncodedValue {
+    if (spent(encoding)) return pastBudget();
+    return encode(ownProperty(object, key), depth, encoding);
   }
 
   /** `text` cut at {@link MAX_STRING_LENGTH} characters. */
@@ -288,6 +364,8 @@ export function createValueEncoder(
     depth: number,
     encoding: Encoding,
   ): EncodedValue {
+    if (spent(encoding)) return pastBudget();
+    encoding.budget.remaining--;
     try {
       if (value === ACCESSOR) return { value: "[getter]", typeKind: "Raw" };
       if (value === UNREADABLE) {
@@ -408,10 +486,13 @@ export function createValueEncoder(
     const shown = least(total, encoding.maxSize);
     const elements: EncodedValue[] = [];
     for (let i = 0; i < shown; i++) {
-      elements[i] = encode(ownProperty(array, i), depth + 1, encoding);
+      elements[i] = encodeProperty(array, i, depth + 1, encoding);
     }
     if (total > shown) {
-      elements[shown] = { value: more(total - shown), typeKind: "Raw" };
+      elements[shown] = counted(
+        { value: more(total - shown), typeKind: "Raw" },
+        encoding,
+      );
     }
     return { value: elements, typeKind: "Seq" };
   }
@@ -458,6 +539,12 @@ export function createValueEncoder(
     const iterator = apply(mapEntries, map, NO_ARGUMENTS) as object;
     let n = 0;
     while (n < shown) {
+      if (spent(encoding)) {
+        // The entries the budget does not reach are not read.
+        entries[n] = { key: pastBudget(), value: pastBudget() };
+        n++;
+        continue;
+      }
       // A fresh `{ value, done }` whose value is a fresh `[key, value]`
       // array: both are read through their own data properties.
       const step = apply(mapIteratorNext, iterator, NO_ARGUMENTS) as {
@@ -474,8 +561,8 @@ export function createValueEncoder(
     }
     if (total > shown) {
       entries[n] = {
-        key: { value: more(total - shown), typeKind: "Raw" },
-        value: { value: null, typeKind: "None" },
+        key: counted({ value: more(total - shown), typeKind: "Raw" }, encoding),
+        value: counted({ value: null, typeKind: "None" }, encoding),
       };
     }
     return { value: entries, typeKind: "TableKind" };
@@ -492,6 +579,12 @@ export function createValueEncoder(
     const iterator = apply(setValues, set, NO_ARGUMENTS) as object;
     let n = 0;
     while (n < shown) {
+      if (spent(encoding)) {
+        // The elements the budget does not reach are not read.
+        elements[n] = pastBudget();
+        n++;
+        continue;
+      }
       const step = apply(setIteratorNext, iterator, NO_ARGUMENTS) as {
         value: unknown;
         done: boolean;
@@ -501,7 +594,10 @@ export function createValueEncoder(
       n++;
     }
     if (total > shown) {
-      elements[n] = { value: more(total - shown), typeKind: "Raw" };
+      elements[n] = counted(
+        { value: more(total - shown), typeKind: "Raw" },
+        encoding,
+      );
     }
     return { value: elements, typeKind: "Set" };
   }
@@ -527,13 +623,13 @@ export function createValueEncoder(
       const name = keys[i];
       fields[i] = {
         name,
-        value: encode(ownProperty(object, name), depth + 1, encoding),
+        value: encodeProperty(object, name, depth + 1, encoding),
       };
     }
     if (total > shown) {
       fields[shown] = {
         name: more(total - shown),
-        value: { value: null, typeKind: "None" },
+        value: counted({ value: null, typeKind: "None" }, encoding),
       };
     }
     return { value: { fields }, typeKind: "Struct" };
@@ -550,10 +646,15 @@ export function createValueEncoder(
           options !== undefined && typeof options.maxSize === "number"
             ? options.maxSize
             : DEFAULT_MAX_SIZE;
-        return encode(value, 0, { maxDepth, maxSize, ancestors: [] });
+        const budget =
+          options !== undefined && options.budget !== undefined
+            ? options.budget
+            : createBudget();
+        return encode(value, 0, { maxDepth, maxSize, budget, ancestors: [] });
       } catch {
         return { value: "[encoding error]", typeKind: "Raw" };
       }
     },
+    createBudget,
   };
 }

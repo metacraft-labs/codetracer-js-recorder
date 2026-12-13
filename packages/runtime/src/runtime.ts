@@ -177,6 +177,15 @@ export function stringifyBatchJson(data: unknown): string {
 const valueEncoder = createValueEncoder({ isProxy: nodeTypes.isProxy });
 
 /**
+ * The nodes one event may encode across all of its values: the default
+ * budget of the encoder (`createBudget` in `value-encoder.ts`), read from
+ * it so that what is told about it (the `instrument --browser` stub, which
+ * bakes it in) cannot drift from it.
+ */
+export const DEFAULT_EVENT_NODE_BUDGET: number =
+  valueEncoder.createBudget().remaining;
+
+/**
  * Encode a JavaScript value into a serializable format with type annotation.
  *
  * Handles primitive types, arrays, plain objects, Map, Set, Error, RegExp,
@@ -623,9 +632,14 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         // a single step unbounded.
         let encoded: EncodedValue[] | undefined;
         if (locals !== undefined && locals.length > 0) {
+          // The step is one event: its locals share one node budget.
+          const options: EncodeValueOptions = {
+            maxSize: stepLocalsEncodeOptions.maxSize,
+            budget: valueEncoder.createBudget(),
+          };
           encoded = new Array(locals.length);
           for (let i = 0; i < locals.length; i++) {
-            encoded[i] = encodeValue(locals[i], stepLocalsEncodeOptions);
+            encoded[i] = encodeValue(locals[i], options);
           }
         }
         buffer.push(
@@ -641,10 +655,15 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
     enter(fnId: number, argsLike: IArguments): void {
       try {
         asyncTracker.checkContext(buffer);
-        // Capture argument values in the side channel
+        // Capture argument values in the side channel. The call is one
+        // event: its arguments share one node budget. Index assignment,
+        // not `push`: the program can replace `Array.prototype.push`.
+        const options: EncodeValueOptions = {
+          budget: valueEncoder.createBudget(),
+        };
         const encodedArgs: EncodedValue[] = [];
         for (let i = 0; i < argsLike.length; i++) {
-          encodedArgs.push(encodeValue(argsLike[i]));
+          encodedArgs[i] = encodeValue(argsLike[i], options);
         }
         buffer.push(EVENT_ENTER, fnId, { value: { args: encodedArgs } });
       } catch {
