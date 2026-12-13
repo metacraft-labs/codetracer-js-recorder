@@ -738,8 +738,16 @@ function withReplacedBuiltIns<T>(
     [
       Object,
       "Object",
-      ["keys", "entries", "getOwnPropertyDescriptor", "getPrototypeOf", "is"],
+      [
+        "keys",
+        "entries",
+        "getOwnPropertyDescriptor",
+        "getPrototypeOf",
+        "is",
+        "hasOwn",
+      ],
     ],
+    [ArrayBuffer, "ArrayBuffer", ["isView"]],
     [Array, "Array", ["isArray"]],
     [Number, "Number", ["isNaN", "isFinite", "isSafeInteger"]],
     [

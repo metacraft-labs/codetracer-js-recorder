@@ -20,8 +20,18 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { createRuntime, encodeValue } from "@codetracer/runtime";
-import type { EncodedValue, EventBatch } from "@codetracer/runtime";
+import {
+  createRuntime,
+  createValueEncoder as createInNode,
+  encodeValue,
+} from "@codetracer/runtime";
+import type {
+  EncodedValue,
+  EventBatch,
+  NodeBudget,
+  ValueEncoder,
+} from "@codetracer/runtime";
+import { createValueEncoder as createInBrowser } from "../../packages/runtime-browser/src/value-encoder.js";
 import {
   type BrowserEvent,
   type BrowserTransport,
@@ -322,6 +332,106 @@ function single(a) { return 0; }
 consume(budgetSized(), budgetSized(), budgetSized(), budgetSized(), budgetSized());
 single(budgetSized());
 `;
+
+describe("the event path's entry encodes with the event's budget alone", () => {
+  // The runtimes' step, call, return and assignment events encode their
+  // values with `encodeEventValue`, which takes the event's budget and
+  // size limit as arguments: no options object is read per value.
+  const ENCODERS: Array<[string, () => ValueEncoder]> = [
+    ["the runtime package", () => createInNode()],
+    ["the browser runtime", () => createInBrowser()],
+  ];
+  const int = (value: number): EncodedValue => ({ value, typeKind: "Int" });
+  for (const [where, create] of ENCODERS) {
+    it(`shares one budget across an event's values (${where})`, () => {
+      const encoder = create();
+      const budget = encoder.createBudget(3);
+      expect(encoder.encodeEventValue([1, 2], budget)).toEqual({
+        value: [int(1), int(2)],
+        typeKind: "Seq",
+      });
+      expect(budget.remaining).toBe(0);
+      expect(encoder.encodeEventValue(3, budget)).toEqual(PAST_BUDGET);
+    });
+
+    it(`shows as many elements as the size limit it is given (${where})`, () => {
+      const encoder = create();
+      expect(encoder.encodeEventValue([1, 2, 3], undefined, 1)).toEqual({
+        value: [int(1), { value: "[... 2 more]", typeKind: "Raw" }],
+        typeKind: "Seq",
+      });
+      // The default depth: the sixth level is cut.
+      expect(
+        JSON.stringify(
+          encoder.encodeEventValue({ a: { b: { c: { d: { e: { f: 1 } } } } } }),
+        ),
+      ).toContain(JSON.stringify({ value: "[depth limit]", typeKind: "Raw" }));
+    });
+
+    it(`takes a budget of the default size when the event gives none (${where})`, () => {
+      const encoder = create();
+      const counted = census(encoder.encodeEventValue([budgetSized(), 1]));
+      expect(counted.nodes).toBe(BUDGET);
+      expect(counted.pastBudget).toBeGreaterThan(0);
+      expect(census(encoder.encodeEventValue(budgetSized()))).toEqual({
+        nodes: BUDGET,
+        pastBudget: 0,
+      });
+    });
+
+    it(`treats a budget that is not an object as spent (${where})`, () => {
+      const encoder = create();
+      for (const broken of [5, null, "10"]) {
+        expect(
+          encoder.encodeEventValue(1, broken as unknown as NodeBudget),
+        ).toEqual(PAST_BUDGET);
+      }
+    });
+
+    it(`looks nothing up on Object.prototype (${where})`, () => {
+      const encoder = create();
+      const called: string[] = [];
+      const names = ["maxDepth", "maxSize", "budget", "remaining"] as const;
+      for (const name of names) {
+        Object.defineProperty(Object.prototype, name, {
+          get() {
+            called[called.length] = name;
+            return undefined;
+          },
+          configurable: true,
+        });
+      }
+      let encoded: EncodedValue;
+      try {
+        encoded = encoder.encodeEventValue(
+          { a: [1, 2], b: { c: 3 } },
+          encoder.createBudget(),
+          1,
+        );
+      } finally {
+        for (const name of names) {
+          delete (Object.prototype as Record<string, unknown>)[name];
+        }
+      }
+      expect(called).toEqual([]);
+      expect(encoded).toEqual({
+        value: {
+          fields: [
+            {
+              name: "a",
+              value: {
+                value: [int(1), { value: "[... 1 more]", typeKind: "Raw" }],
+                typeKind: "Seq",
+              },
+            },
+            { name: "[... 1 more]", value: { value: null, typeKind: "None" } },
+          ],
+        },
+        typeKind: "Struct",
+      });
+    });
+  }
+});
 
 describe("test_event_capture_stops_at_its_budget: the runner record generates", () => {
   let tmp: string;

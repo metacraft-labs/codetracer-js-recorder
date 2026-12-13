@@ -410,10 +410,14 @@ is not called), records a Proxy as `[Proxy]` where the platform can tell one
 apart (Node's `util.types.isProxy`; a browser cannot, so there a proxy's
 `getPrototypeOf`, `ownKeys` and `getOwnPropertyDescriptor` traps run, never
 its `get` trap), and calls only built-ins it captured when the runtime loaded,
-through the captured `Reflect.apply` (no `instanceof`, no `toString`/`toJSON`,
+a method through the captured `Reflect.apply`, a static function (`Object.keys`,
+`Object.hasOwn`) as captured (no `instanceof`, no `toString`/`toJSON`,
 no `Map.prototype.forEach`; the one getter it calls is the platform's own
 `DOMException.prototype.message`). It reads its options as own properties,
 and lists a typed array's indices by its length, never with `Object.keys`.
+It runs on every value of every event, so it is held to the speed of a plain
+walk by `tests/benchmarks/benchmarks.test.ts`: the runtimes' event paths call
+`encodeEventValue(value, budget, maxSize)`, which reads no options object.
 The runner embeds its source text at generation time, so the function must
 refer to nothing outside its own body (globals aside);
 `packages/runtime-browser/src/value-encoder.ts` is a byte-identical copy. Both
@@ -432,7 +436,7 @@ captured `JSON.stringify` still finds a `toJSON` the program puts on
 
 One event's values share a node budget (`createBudget`, default 10 000,
 `DEFAULT_EVENT_NODE_BUDGET`): a runtime creates one per event (a step's
-locals, a call's arguments) and passes it to each `encodeValue` of that
+locals, a call's arguments) and passes it to each `encodeEventValue` of that
 event. Every node encoded takes one, and each value or element past it is
 `Raw "[budget]"` tagged `NonExpanded`, not read; the native addon records it
 under a `NonExpanded` type, registered only when one occurs. Pinned by

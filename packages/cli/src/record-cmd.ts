@@ -410,10 +410,6 @@ var __ctValueEncoder = (${createValueEncoder.toString()})({
 // the full budget, so the complete value stays in the trace.
 var STEP_LOCALS_MAX_SIZE = ${JSON.stringify(opts.stepLocalsMaxSize)};
 
-function encodeValue(value, options) {
-  return __ctValueEncoder.encodeValue(value, options);
-}
-
 // Event buffer (typed arrays for performance)
 var BUFFER_CAPACITY = 4096;
 var eventKinds = new Uint8Array(BUFFER_CAPACITY);
@@ -563,11 +559,11 @@ globalThis.__ct = {
       var encodedLocals;
       if (locals !== undefined && locals.length > 0) {
         // The step is one event: its locals share one node budget.
-        var options = { maxSize: STEP_LOCALS_MAX_SIZE, budget: __ctValueEncoder.createBudget() };
+        var budget = __ctValueEncoder.createBudget();
         // A literal, not new Array(n): the program can replace Array.
         encodedLocals = [];
         for (var i = 0; i < locals.length; i++) {
-          encodedLocals[i] = encodeValue(locals[i], options);
+          encodedLocals[i] = __ctValueEncoder.encodeEventValue(locals[i], budget, STEP_LOCALS_MAX_SIZE);
         }
       }
       pushEvent(0, siteId, encodedLocals === undefined ? undefined : { locals: encodedLocals });
@@ -579,10 +575,10 @@ globalThis.__ct = {
       // The call is one event: its arguments share one node budget.
       // Index assignment, not push: the program can replace
       // Array.prototype.push.
-      var options = { budget: __ctValueEncoder.createBudget() };
+      var budget = __ctValueEncoder.createBudget();
       var encodedArgs = [];
       for (var i = 0; i < argsLike.length; i++) {
-        encodedArgs[i] = encodeValue(argsLike[i], options);
+        encodedArgs[i] = __ctValueEncoder.encodeEventValue(argsLike[i], budget);
       }
       pushEvent(1, fnId, { args: encodedArgs });
     } catch(e) {}
@@ -590,7 +586,7 @@ globalThis.__ct = {
   ret: function(fnId, value) {
     try {
       checkAsyncContext();
-      pushEvent(2, fnId, { returnValue: encodeValue(value) });
+      pushEvent(2, fnId, { returnValue: __ctValueEncoder.encodeEventValue(value) });
     } catch(e) {}
     return value;
   },
@@ -604,7 +600,7 @@ globalThis.__ct = {
   write: function(siteId, value) {
     try {
       checkAsyncContext();
-      pushEvent(7, siteId, { assignmentValue: encodeValue(value) });
+      pushEvent(7, siteId, { assignmentValue: __ctValueEncoder.encodeEventValue(value) });
     } catch(e) {}
   },
   // RS-M9: web-request span boundaries.  Called by framework middleware

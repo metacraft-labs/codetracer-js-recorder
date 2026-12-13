@@ -709,13 +709,11 @@ export function createBrowserRuntime(
     enter(fnId: number, argsLike: IArguments | unknown[]): void {
       // The call is one event: its arguments share one node budget. Index
       // assignment, not `push` or `map`: the page can replace them.
-      const options: EncodeValueOptions = {
-        budget: valueEncoder.createBudget(),
-      };
+      const budget = valueEncoder.createBudget();
       const list = argsLike as ArrayLike<unknown>;
       const args: EncodedValue[] = [];
       for (let i = 0; i < list.length; i++) {
-        args[i] = encodeValue(list[i], options);
+        args[i] = valueEncoder.encodeEventValue(list[i], budget);
       }
       enqueue({ kind: "Call", fnId, args });
     },
@@ -723,15 +721,23 @@ export function createBrowserRuntime(
       enqueue({
         kind: "Return",
         fnId,
-        returnValue: encodeValue(value),
+        returnValue: valueEncoder.encodeEventValue(value),
       });
       return value;
     },
     write(siteId: number, value?: unknown): void {
-      enqueue({ kind: "Assignment", siteId, value: encodeValue(value) });
+      enqueue({
+        kind: "Assignment",
+        siteId,
+        value: valueEncoder.encodeEventValue(value),
+      });
     },
     value(name: string, value: unknown): void {
-      enqueue({ kind: "Value", name, value: encodeValue(value) });
+      enqueue({
+        kind: "Value",
+        name,
+        value: valueEncoder.encodeEventValue(value),
+      });
     },
     markCorrelation(
       direction: "send" | "recv",

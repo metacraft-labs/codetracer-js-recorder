@@ -23,7 +23,9 @@
  *     replaced. Every built-in the encoder uses (`Map` and `Set` iteration,
  *     `Date.prototype.toISOString`, `String.prototype.slice`, ...) is
  *     captured when the encoder is created, which the runtimes do when they
- *     load, and is called through the captured `Reflect.apply`. A built-in
+ *     load: a method is called through the captured `Reflect.apply`, a
+ *     static function (`Object.keys`, `Object.hasOwn`, `ArrayBuffer.isView`,
+ *     ...) is called as the captured function. A built-in
  *     object is told apart by its prototype chain and by the brand check of
  *     the captured method it is then read with, never by `instanceof`, which
  *     calls the constructor's `Symbol.hasInstance`. The one getter it calls
@@ -31,7 +33,10 @@
  *     `DOMException.prototype.message`, and only where it is the accessor
  *     the error's prototype chain holds.
  *   - The options are read as the encoder's own properties, never looked
- *     up on `Object.prototype`, where the program can define a getter.
+ *     up on `Object.prototype`, where the program can define a getter. The
+ *     runtimes' event paths pass none: `encodeEventValue` takes the
+ *     event's budget and size limit as arguments, so a value costs its
+ *     encoding and nothing more.
  *
  * Cycles, depth, collection size and string length are bounded as before:
  * `[circular]` for a value inside itself, `[depth limit]` past `maxDepth`
@@ -108,6 +113,20 @@ export interface ValueEncoder {
   /** Encode `value`. Never throws and never calls the program's code. */
   encodeValue(value: unknown, options?: ValueEncodeOptions): EncodedValue;
   /**
+   * Encode `value` as one of an event's values: `budget` is the event's,
+   * made by {@link createBudget} and passed for each of its values (a
+   * budget of its own, of the default size, when absent), and `maxSize`
+   * the elements shown per container (the default when absent); the depth
+   * limit is the default. The runtimes' event paths call this, not
+   * {@link encodeValue}: it reads no options object, so a value costs
+   * only its encoding. Never throws and never calls the program's code.
+   */
+  encodeEventValue(
+    value: unknown,
+    budget?: NodeBudget,
+    maxSize?: number,
+  ): EncodedValue;
+  /**
    * A budget for one event: `nodes` nodes (default 10 000) across all of
    * its values.
    */
@@ -137,6 +156,18 @@ export function createValueEncoder(
   const getOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
   const getPrototypeOf = Reflect.getPrototypeOf;
   const hasOwnProperty = Object.prototype.hasOwnProperty;
+  // Every property the encoder reads is checked with this, so it is the
+  // static `Object.hasOwn` (ES2022), a plain call the engine optimises,
+  // where the engine has it; else the same check through
+  // `hasOwnProperty`.
+  const hasOwn: (object: object, key: PropertyKey) => boolean =
+    typeof Object.hasOwn === "function"
+      ? Object.hasOwn
+      : (object, key) => apply(hasOwnProperty, object, [key]) as boolean;
+  // Whether a value has an `ArrayBuffer` view's internal slot
+  // (https://tc39.es/ecma262/#sec-arraybuffer.isview): a typed array or a
+  // `DataView`. It reads no property and runs no proxy trap.
+  const isView = ArrayBuffer.isView;
   const objectKeys = Object.keys;
   const isArray = Array.isArray;
   const toText = String;
@@ -151,7 +182,6 @@ export function createValueEncoder(
       : undefined;
   // Argument lists for `apply`, made once: the encoder never changes them.
   const NO_ARGUMENTS: never[] = [];
-  const VALUE_KEY = ["value"];
   const STRING_PREFIX = [0, MAX_STRING_LENGTH];
 
   /** The getter of a built-in accessor, e.g. `Map.prototype.size`. */
@@ -265,10 +295,10 @@ export function createValueEncoder(
     try {
       const descriptor = getOwnPropertyDescriptor(object, key);
       if (descriptor === undefined) return ABSENT;
-      // `hasOwnProperty`, not `in`: `in` would find a `value` the program
+      // An own `value`, not `in`: `in` would find a `value` the program
       // put on `Object.prototype`. The descriptor is a fresh object with
       // its fields as own data properties, so reading them runs no code.
-      if (apply(hasOwnProperty, descriptor, VALUE_KEY)) return descriptor.value;
+      if (hasOwn(descriptor, "value")) return descriptor.value;
       if (platformGetter !== undefined && descriptor.get === platformGetter) {
         return apply(platformGetter, receiver, NO_ARGUMENTS);
       }
@@ -661,7 +691,14 @@ export function createValueEncoder(
    * captured `%TypedArray%.prototype` getters, or -1.
    */
   function typedArrayLengthOf(object: object): number {
-    if (typedArrayTag === undefined || typedArrayLength === undefined) {
+    // `isView` first: it costs an object that is no view (nearly every
+    // object encoded) no call through `apply`; a `DataView` is a view but
+    // has no typed array's tag.
+    if (
+      typedArrayTag === undefined ||
+      typedArrayLength === undefined ||
+      !isView(object)
+    ) {
       return -1;
     }
     if (apply(typedArrayTag, object, NO_ARGUMENTS) === undefined) return -1;
@@ -757,6 +794,31 @@ export function createValueEncoder(
           maxDepth: typeof maxDepth === "number" ? maxDepth : DEFAULT_MAX_DEPTH,
           maxSize: typeof maxSize === "number" ? maxSize : DEFAULT_MAX_SIZE,
           budget: budgetOf(option(options, "budget")),
+          ancestors: [],
+        });
+      } catch {
+        return { value: "[encoding error]", typeKind: "Raw" };
+      }
+    },
+    encodeEventValue(
+      value: unknown,
+      budget?: NodeBudget,
+      maxSize?: number,
+    ): EncodedValue {
+      try {
+        return encode(value, 0, {
+          maxDepth: DEFAULT_MAX_DEPTH,
+          maxSize: typeof maxSize === "number" ? maxSize : DEFAULT_MAX_SIZE,
+          // A budget that is not an object (no runtime passes one) is
+          // spent: a broken budget stops the capture rather than
+          // unbounding it, and a primitive's `remaining` would be looked
+          // up on its prototype.
+          budget:
+            budget === undefined
+              ? createBudget()
+              : typeof budget === "object" && budget !== null
+                ? budget
+                : createBudget(0),
           ancestors: [],
         });
       } catch {

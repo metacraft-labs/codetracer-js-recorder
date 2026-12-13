@@ -545,9 +545,7 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
   const buffer = new EventBuffer(opts.bufferCapacity ?? 4096);
   // Resolved once per runtime: the budget must not change between steps
   // or the same binding would encode to different shapes over time.
-  const stepLocalsEncodeOptions: EncodeValueOptions = {
-    maxSize: readStepLocalsMaxSize(),
-  };
+  const stepLocalsMaxSize = readStepLocalsMaxSize();
 
   if (opts.onFlush) {
     buffer.onFlush = opts.onFlush;
@@ -644,15 +642,16 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         let encoded: EncodedValue[] | undefined;
         if (locals !== undefined && locals.length > 0) {
           // The step is one event: its locals share one node budget.
-          const options: EncodeValueOptions = {
-            maxSize: stepLocalsEncodeOptions.maxSize,
-            budget: valueEncoder.createBudget(),
-          };
+          const budget = valueEncoder.createBudget();
           // Index assignment into a literal, not `new Array(n)`: the
           // program can replace the global `Array`.
           encoded = [];
           for (let i = 0; i < locals.length; i++) {
-            encoded[i] = encodeValue(locals[i], options);
+            encoded[i] = valueEncoder.encodeEventValue(
+              locals[i],
+              budget,
+              stepLocalsMaxSize,
+            );
           }
         }
         buffer.push(
@@ -671,12 +670,10 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         // Capture argument values in the side channel. The call is one
         // event: its arguments share one node budget. Index assignment,
         // not `push`: the program can replace `Array.prototype.push`.
-        const options: EncodeValueOptions = {
-          budget: valueEncoder.createBudget(),
-        };
+        const budget = valueEncoder.createBudget();
         const encodedArgs: EncodedValue[] = [];
         for (let i = 0; i < argsLike.length; i++) {
-          encodedArgs[i] = encodeValue(argsLike[i], options);
+          encodedArgs[i] = valueEncoder.encodeEventValue(argsLike[i], budget);
         }
         buffer.push(EVENT_ENTER, fnId, { value: { args: encodedArgs } });
       } catch {
@@ -689,7 +686,7 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         asyncTracker.checkContext(buffer);
         // Capture return value in the side channel
         buffer.push(EVENT_RET, fnId, {
-          value: { returnValue: encodeValue(value) },
+          value: { returnValue: valueEncoder.encodeEventValue(value) },
         });
       } catch {
         // Never crash the user's program
@@ -709,7 +706,7 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       try {
         asyncTracker.checkContext(buffer);
         buffer.push(EVENT_ASSIGNMENT, siteId, {
-          value: { assignmentValue: encodeValue(value) },
+          value: { assignmentValue: valueEncoder.encodeEventValue(value) },
         });
       } catch {
         // Never crash the user's program
