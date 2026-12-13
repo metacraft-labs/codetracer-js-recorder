@@ -2058,8 +2058,9 @@ function transformClassMethod(cm: ClassMethod, ctx: TransformContext): void {
  * 3. Insert step calls before each executable statement
  * 4. Append implicit __ct.ret(fnId) where control can fall off the end
  *
- * A body with a `try…finally` of its own is instrumented differently in
- * steps 2 and 4: see {@link wrapForFinally}.
+ * The top-level statements of the body that hold a `try…finally` of its
+ * own are rewritten differently in step 2 and wrapped: see
+ * {@link wrapForFinally}.
  */
 /**
  * Build the `__ct.step` call for a statement, registering its site and
@@ -2103,16 +2104,27 @@ function instrumentFunctionBody(
   }
 
   // Whether control can fall off the end, decided on the body as written:
-  // the wrapper below adds statements to `finally` blocks that would make a
-  // `finally` that returns look as if it completed normally.
+  // keepPendingAcrossFinally adds statements to `finally` blocks that would
+  // make a `finally` that returns look as if it completed normally.
   const fallsOffEnd = completesNormally(stmts);
   // A `finally` runs after the `return` it follows has evaluated its value,
-  // and may replace or discard that value, so a body with one reports its
-  // exit once, from a wrapper (wrapForFinally).
-  const pending = hasOwnTryFinally(stmts) ? PENDING_RETURN : undefined;
+  // and may replace or discard that value, so each top-level statement that
+  // holds a `try…finally` of this function reports the exit of a return
+  // inside it once, from a wrapper (wrapForFinally).
+  const wrapped = new Set(stmts.filter((stmt) => hasOwnTryFinally([stmt])));
+  const emit = (stmt: Statement): Statement =>
+    wrapped.has(stmt) ? wrapForFinally(stmt, fnId, PENDING_RETURN) : stmt;
 
-  // Rewrite return statements
-  rewriteReturns(stmts, fnId, ctx, pending);
+  // Rewrite return statements, in source order (the manifest's return sites
+  // are numbered in it)
+  for (const stmt of stmts) {
+    rewriteReturns(
+      [stmt],
+      fnId,
+      ctx,
+      wrapped.has(stmt) ? PENDING_RETURN : undefined,
+    );
+  }
 
   // Now insert step calls before each executable statement
   const withSteps: Statement[] = [];
@@ -2120,7 +2132,7 @@ function instrumentFunctionBody(
 
   // Add directive prologues first (no step before them)
   for (let i = 0; i < dirCount; i++) {
-    withSteps.push(stmts[i]);
+    withSteps.push(emit(stmts[i]));
   }
 
   // M16a: emit one __ct.write call per named parameter immediately
@@ -2161,7 +2173,7 @@ function instrumentFunctionBody(
         if (isExecutableStatement(stmts[i])) {
           withSteps.push(mkStepCallForStmt(stmts[i], ctx));
         }
-        withSteps.push(stmts[i]);
+        withSteps.push(emit(stmts[i]));
         for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
           withSteps.push(mkWriteCall(site.siteId, site.target));
         }
@@ -2176,7 +2188,7 @@ function instrumentFunctionBody(
         if (isExecutableStatement(stmts[i])) {
           withSteps.push(mkStepCallForStmt(stmts[i], ctx));
         }
-        withSteps.push(stmts[i]);
+        withSteps.push(emit(stmts[i]));
         for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
           withSteps.push(mkWriteCall(site.siteId, site.target));
         }
@@ -2189,7 +2201,7 @@ function instrumentFunctionBody(
         if (isExecutableStatement(stmts[i])) {
           withSteps.push(mkStepCallForStmt(stmts[i], ctx));
         }
-        withSteps.push(stmts[i]);
+        withSteps.push(emit(stmts[i]));
         for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
           withSteps.push(mkWriteCall(site.siteId, site.target));
         }
@@ -2204,7 +2216,7 @@ function instrumentFunctionBody(
       if (isExecutableStatement(stmts[i])) {
         withSteps.push(mkStepCallForStmt(stmts[i], ctx));
       }
-      withSteps.push(stmts[i]);
+      withSteps.push(emit(stmts[i]));
       for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
         withSteps.push(mkWriteCall(site.siteId, site.target));
       }
@@ -2222,23 +2234,28 @@ function instrumentFunctionBody(
       resolved.line,
       resolved.col,
     );
-    withSteps.push(
-      mkExprStmt(pending ? mkPendingMark(pending) : mkRetExpr(fnId)),
-    );
+    withSteps.push(mkExprStmt(mkRetExpr(fnId)));
   }
 
-  // Replace body stmts
-  body.stmts = pending
-    ? wrapForFinally(withSteps, dirCount, fnId, pending)
-    : withSteps;
+  // Replace body stmts, declaring the wrappers' locals (PENDING_RETURN)
+  // first, before any statement that may use them
+  body.stmts =
+    wrapped.size > 0
+      ? [
+          ...withSteps.slice(0, dirCount),
+          mkPendingDecl(PENDING_RETURN),
+          ...withSteps.slice(dirCount),
+        ]
+      : withSteps;
 }
 
 // ---------- functions with a try…finally: one exit, from a wrapper ----------
 
 /**
- * The names of the two locals through which a function wrapped by
- * {@link wrapForFinally} carries the value it is returning to its one
- * `__ct.ret`, and of the copies a `finally` of the function keeps of them.
+ * The names of the two locals through which a return inside a statement
+ * wrapped by {@link wrapForFinally} carries the value it is returning to
+ * the wrapper's `__ct.ret`, and of the copies a `finally` of the function
+ * keeps of them.
  * They begin with `__ct`, the prefix the instrumentation reserves.
  */
 interface PendingReturn {
@@ -2253,9 +2270,10 @@ interface PendingReturn {
 }
 
 /**
- * The same names serve every wrapped function: a nested function's own
- * declarations shadow its enclosing function's, and no `return` is ever
- * rewritten inside a function nested in the one it belongs to. The saved
+ * The same names serve every function with wrapped statements: a nested
+ * function's own declarations shadow its enclosing function's, and no
+ * `return` is ever rewritten inside a function nested in the one it
+ * belongs to. The saved
  * copies are block-scoped to the `finally` that declares them, so nested
  * `finally` blocks shadow them in the same way.
  */
@@ -2344,7 +2362,8 @@ function mkLexicalDecl(
 }
 
 /**
- * The argument a `return` of a wrapped function returns instead of `value`
+ * The argument a `return` inside a wrapped statement returns instead of
+ * `value`
  * (`undefined` for a bare `return`): `(pending = value, returning = true,
  * pending)`. The value is evaluated before the return is marked, so a
  * `return` whose expression throws marks nothing.
@@ -2367,20 +2386,8 @@ function mkPendingReturn(p: PendingReturn, value?: Expression): Expression {
 }
 
 /**
- * What a wrapped function runs where control falls off its end:
- * `(pending = void 0, returning = true)`. The value is reset because a
- * return a `finally` discarded with `break` or `continue` leaves its value
- * behind.
- */
-function mkPendingMark(p: PendingReturn): Expression {
-  return mkSequence([
-    mkAssign(p.value, mkUndefined()),
-    mkAssign(p.returning, mkBooleanLiteral(true)),
-  ]);
-}
-
-/**
- * Make a `finally` of a wrapped function keep the return in progress when
+ * Make a `finally` inside a wrapped statement keep the return in progress
+ * when
  * it was entered, if any:
  *
  *     finally {
@@ -2425,15 +2432,25 @@ function keepPendingAcrossFinally(
 }
 
 /**
- * Wrap an instrumented function body (`stmts`, whose first `dirCount`
- * statements are its directive prologue) so that its one `__ct.ret` runs
- * after every `finally` of the function has:
+ * `let pending, returning = false;`: the locals of {@link wrapForFinally}'s
+ * wrappers, declared once at the top of the function body, after its
+ * directive prologue.
+ */
+function mkPendingDecl(p: PendingReturn): Statement {
+  return mkLexicalDecl("let", [
+    [p.value, null],
+    [p.returning, mkBooleanLiteral(false)],
+  ]);
+}
+
+/**
+ * Wrap one top-level statement of a function body that holds a
+ * `try…finally` of the function (already instrumented, its returns
+ * rewritten by mkPendingReturn) so that a return inside it reports the
+ * call's exit once, after every `finally` it leaves through has run:
  *
- *     "use strict";
- *     function declared() {}   // the body's own function declarations
- *     let pending, returning = false;
  *     try {
- *       …the rest of the body, its returns rewritten by mkPendingReturn…
+ *       …the statement…
  *     } finally {
  *       if (returning) __ct.ret(fnId, pending);
  *     }
@@ -2443,40 +2460,37 @@ function keepPendingAcrossFinally(
  * leaves through run. A `finally` that returns then reports a second exit
  * of the same call, and one that discards the return (`break`, `continue`)
  * reports an exit the call never made. The trace format records exactly one
- * return per call. Here the returns only store their value, the function's
- * `finally` blocks keep it (keepPendingAcrossFinally), and the wrapper's
- * `finally`, which runs last, reports the value the call actually returns.
+ * return per call. Inside the statement the returns only store their value,
+ * its `finally` blocks keep it (keepPendingAcrossFinally), and the
+ * wrapper's `finally`, which runs last, reports the value the call actually
+ * returns. When the statement completes normally no return is in progress
+ * (a `finally` that discarded one left `returning` cleared), and the body
+ * goes on to its next statement. Returns outside the wrapped statements,
+ * and falling off the end of the body, report the exit directly, as in a
+ * function without a `try…finally`.
  *
  * A call that an exception leaves has no return in progress and reports no
  * exit, as before.
  *
- * The body's top-level function declarations stay outside the block, in
- * their order, right after the directive prologue. In a block a function
- * declaration is a lexical declaration
- * (https://tc39.es/ecma262/#sec-block-static-semantics-early-errors), so a
- * `var` of the same name anywhere in the function, or, in strict code, a
- * second declaration of the same name, would make the wrapped function a
- * SyntaxError; at the top of a function body both are allowed
- * (https://tc39.es/ecma262/#sec-function-definitions-static-semantics-early-errors).
- * Function declarations are instantiated when the call starts, before any
- * statement of the body runs
- * (https://tc39.es/ecma262/#sec-functiondeclarationinstantiation), so where
- * they stand among the body's statements is not observable; their own
- * bodies were instrumented before the wrap, and the step of the line each
- * stood on stays where it was. The body's remaining declarations (`let`,
- * `const`, `class`) move into the block, where every reference to them is
- * too: at the top of a function body none of them may share a name with a
- * `var` or a function declaration of that body in the first place.
+ * Only such a statement is wrapped, never the whole body, and no
+ * declaration moves. The statement holds a `try`, so it is not a
+ * declaration, and every declaration inside it is already in a block of
+ * its own: putting it in one more block changes no binding. The body's own
+ * declarations (`var`, function declarations, `let`, `const`, `class`)
+ * stay at its top level, where the language scopes them
+ * (https://tc39.es/ecma262/#sec-functiondeclarationinstantiation). Moving
+ * them would not be safe: in a block a function declaration is a lexical
+ * declaration, which a `var` of the same name, or in strict code a second
+ * declaration of the same name, turns into a SyntaxError
+ * (https://tc39.es/ecma262/#sec-block-static-semantics-early-errors), and a
+ * function declaration moved out of the block that holds the body's `let`,
+ * `const` and `class` would no longer see them.
  */
 function wrapForFinally(
-  stmts: Statement[],
-  dirCount: number,
+  stmt: Statement,
   fnId: number,
   p: PendingReturn,
-): Statement[] {
-  const body = stmts.slice(dirCount);
-  const declarations = body.filter((s) => s.type === "FunctionDeclaration");
-  const rest = body.filter((s) => s.type !== "FunctionDeclaration");
+): Statement {
   const report: Statement = {
     type: "IfStatement",
     span: DUMMY_SPAN,
@@ -2484,22 +2498,13 @@ function wrapForFinally(
     consequent: mkExprStmt(mkRetExpr(fnId, mkIdentifier(p.value))),
     alternate: null,
   } as unknown as Statement;
-  const wrapper: Statement = {
+  return {
     type: "TryStatement",
     span: DUMMY_SPAN,
-    block: mkBlock(rest),
+    block: mkBlock([stmt]),
     handler: null,
     finalizer: mkBlock([report]),
   } as unknown as Statement;
-  return [
-    ...stmts.slice(0, dirCount),
-    ...declarations,
-    mkLexicalDecl("let", [
-      [p.value, null],
-      [p.returning, mkBooleanLiteral(false)],
-    ]),
-    wrapper,
-  ];
 }
 
 /** Whether a function body has a `try…finally` of its own. */
@@ -2522,9 +2527,10 @@ function finalizerOf(stmt: Statement): BlockStatement | undefined {
 /**
  * Rewrite the return statements of a function body (not those of the
  * functions nested in it): each reports the call's exit with
- * `__ct.ret(fnId, expr)`, or, in a function wrapped by
+ * `__ct.ret(fnId, expr)`, or, in a statement wrapped by
  * {@link wrapForFinally} (`pending` given), stores its value for the
- * wrapper, whose `finally` blocks then keep it (keepPendingAcrossFinally).
+ * wrapper, and the statement's `finally` blocks keep it
+ * (keepPendingAcrossFinally).
  */
 function rewriteReturns(
   stmts: Statement[],

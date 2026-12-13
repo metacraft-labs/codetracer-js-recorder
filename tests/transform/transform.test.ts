@@ -439,10 +439,13 @@ function f() {
 `,
       completion: 2,
     },
-    // The body's top-level function declarations stay outside the wrapper's
-    // `try`: in a block they would be lexical declarations, which a `var` of
-    // the same name anywhere in the function, or a second declaration of the
-    // same name in strict code, turns into a SyntaxError.
+    // The wrapper moves no declaration: the body's top-level declarations
+    // keep their scope. In a block a function declaration would be a
+    // lexical declaration, which a `var` of the same name anywhere in the
+    // function, or a second declaration of the same name in strict code,
+    // turns into a SyntaxError; and a function declaration moved out of the
+    // block that holds the body's `let`, `const` and `class` would no
+    // longer see them.
     {
       name: "a var and a function declaration of the same name",
       original: `
@@ -515,6 +518,84 @@ function f() {
 `,
       completion: 30,
       nested: { h: [10, 20, 30] },
+    },
+    {
+      name: "a function parameter and a function declaration of the same name",
+      original: `
+function f(g) {
+  try {
+    return g();
+  } finally {
+    void 0;
+  }
+  function g() {
+    return "fn";
+  }
+}
+`,
+      entry: "f(1)",
+      completion: "fn",
+    },
+    {
+      name: "a function declaration that reads a top-level const",
+      original: `
+function f() {
+  try {
+    void 0;
+  } finally {
+    void 0;
+  }
+  const K = 1;
+  function g() {
+    return K;
+  }
+  return g();
+}
+`,
+      completion: 1,
+      nested: { g: [1] },
+    },
+    {
+      name: "a function declaration that reads a top-level const an outer const shadows",
+      original: `
+const K = "outer";
+function f() {
+  try {
+    void 0;
+  } finally {
+    void 0;
+  }
+  const K = 1;
+  function g() {
+    return K;
+  }
+  return g();
+}
+`,
+      completion: 1,
+      nested: { g: [1] },
+    },
+    {
+      name: "a function declaration that uses a top-level class",
+      original: `
+function f() {
+  class C {
+    v() {
+      return 7;
+    }
+  }
+  function mk() {
+    return new C();
+  }
+  try {
+    return mk().v();
+  } finally {
+    void 0;
+  }
+}
+`,
+      completion: 7,
+      nested: { v: [7] },
     },
   ];
   for (const c of finallyCases) {
