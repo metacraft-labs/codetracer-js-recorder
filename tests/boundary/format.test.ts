@@ -14,8 +14,7 @@
 
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -26,7 +25,6 @@ import {
   HOLE_TOKEN,
   RECORD_SCHEMA,
   type BoundaryRecord,
-  type Json,
   decodeLog,
   encodeBatch,
   encodeFrame,
@@ -36,31 +34,12 @@ import {
   recordToJson,
 } from "../../packages/boundary-format/src/index.js";
 
-const VECTORS = join(dirname(fileURLToPath(import.meta.url)), "vectors");
-
-interface ManifestEntry {
-  name: string;
-  class: "valid" | "truncation" | "refusal";
-  bytes: string;
-  expected: string;
-  base?: string;
-}
-
-interface Vector extends ManifestEntry {
-  data: Uint8Array;
-  want: { termination?: string; records?: Json[]; error?: string };
-}
-
-function loadVectors(): Vector[] {
-  const manifest = JSON.parse(
-    readFileSync(join(VECTORS, "manifest.json"), "utf8"),
-  ) as { vectors: ManifestEntry[] };
-  return manifest.vectors.map((entry) => ({
-    ...entry,
-    data: new Uint8Array(readFileSync(join(VECTORS, entry.bytes))),
-    want: JSON.parse(readFileSync(join(VECTORS, entry.expected), "utf8")),
-  }));
-}
+import {
+  VECTORS,
+  type SharedVector,
+  sharedBatchVectors,
+  sharedVectors,
+} from "./format-fixtures.js";
 
 /** JSON with every object's keys sorted, for comparing values. */
 function canonicalJson(v: unknown): string {
@@ -78,7 +57,7 @@ function canonicalJson(v: unknown): string {
 }
 
 /** What decoding `v` gives, as the expectation files spell it. */
-function observe(data: Uint8Array): Vector["want"] {
+function observe(data: Uint8Array): SharedVector["want"] {
   try {
     const log = decodeLog(data);
     return {
@@ -93,7 +72,7 @@ function observe(data: Uint8Array): Vector["want"] {
 
 describe("@codetracer/boundary-format", () => {
   it("jsbound_ts_codec_agrees_with_rust_vectors", () => {
-    const vectors = loadVectors();
+    const vectors = sharedVectors();
     const failures: string[] = [];
     const kindsSeen = new Set<string>();
     const errorsSeen = new Set<string>();
@@ -166,7 +145,7 @@ describe("@codetracer/boundary-format", () => {
     // (`libs/jsbound/tests/vectors.rs`). Both decoders are compared with the
     // same committed expectation files, so agreeing with them is agreeing
     // with each other.
-    const vectors = loadVectors();
+    const vectors = sharedVectors();
     // Vacuity guard, before anything is decoded: by the `record` names of
     // the expectation files, the valid vectors carry every record kind of
     // the schema, `Declassify` included.
@@ -180,7 +159,7 @@ describe("@codetracer/boundary-format", () => {
     expect(RECORD_SCHEMA.find((d) => d.tag === 0x54)?.name).toBe("Declassify");
     expect(RECORD_SCHEMA.some((d) => (d.tag as number) === 0x55)).toBe(false);
 
-    const byName = (name: string): Vector => {
+    const byName = (name: string): SharedVector => {
       const v = vectors.find((x) => x.name === name);
       expect(v, name).toBeDefined();
       return v!;
@@ -256,7 +235,7 @@ describe("@codetracer/boundary-format", () => {
     expect(u8Fields).toHaveLength(27);
     // The shared vectors step past both ends of every set: the refusal
     // vectors name each field.
-    const refusals = loadVectors()
+    const refusals = sharedVectors()
       .filter((v) => v.want.error === "UnknownEnumValue")
       .map((v) => v.name);
     for (const [record, fields] of Object.entries(ENUM_VALUE_SETS)) {
@@ -290,7 +269,7 @@ describe("@codetracer/boundary-format", () => {
   });
 
   it("every cut of the session vector is classified, never complete", () => {
-    const session = loadVectors().find((v) => v.name === "session")!;
+    const session = sharedVectors().find((v) => v.name === "session")!;
     const full = decodeLog(session.data);
     expect(full.termination).toBe("Complete");
     const boundaries = new Set([5, ...full.offsets.slice(1)]);
@@ -312,23 +291,12 @@ describe("@codetracer/boundary-format", () => {
     // was built from. Valid ones must parse to the same envelope and
     // records and, when canonical, `encodeBatch` must give the bytes back;
     // refusals must be refused with the same error name.
-    const manifest = JSON.parse(
-      readFileSync(join(VECTORS, "batches.json"), "utf8"),
-    ) as { vectors: ManifestEntry[] };
     const failures: string[] = [];
     const errorsSeen = new Set<string>();
     let valid = 0;
     let nonCanonical = 0;
-    for (const v of manifest.vectors) {
-      const bytes = new Uint8Array(readFileSync(join(VECTORS, v.bytes)));
-      const want = JSON.parse(
-        readFileSync(join(VECTORS, v.expected), "utf8"),
-      ) as {
-        envelope?: Json;
-        records?: Json[];
-        canonical?: boolean;
-        error?: string;
-      };
+    for (const v of sharedBatchVectors()) {
+      const { data: bytes, want } = v;
       let got;
       try {
         got = parseBatch(bytes);
