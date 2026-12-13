@@ -116,14 +116,178 @@ impl Trace {
 
 /// The `files/` path a source at `absolute` is copied to: its absolute path
 /// without the root (a POSIX `/`, or a Windows drive and separator), as
-/// `relativise_for_files_dir` strips it. Only the path's named components
-/// are kept, so the same helper works for a host path on every platform.
+/// `files_dir_entry` places it. Only the path's named components are kept,
+/// so the same helper works for a host path on every platform.
 fn copied(trace: &Trace, absolute: &Path) -> PathBuf {
     let relative: PathBuf = absolute
         .components()
         .filter(|part| matches!(part, std::path::Component::Normal(_)))
         .collect();
     trace.files().join(relative)
+}
+
+/// Every file under `dir`, as `/`-separated paths relative to it, sorted.
+fn files_under(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // `symlink_metadata`: a link is listed, never followed.
+            let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            if is_dir {
+                walk(root, &path, out);
+            } else {
+                let relative = path.strip_prefix(root).expect("under the root");
+                let parts: Vec<String> = relative
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                out.push(parts.join("/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// A recorded path that still carries a `..` component is copied under its
+/// file name alone, inside `files/`. The instrumenter records absolute,
+/// normalised paths, but the manifest is data: joined to `files/` as it
+/// stands, such a path would write the copy beside the trace or above it.
+/// A `\` separates components too, as it does where the trace is unpacked
+/// on Windows.
+#[test]
+fn a_path_that_climbs_is_copied_under_its_file_name_inside_files() {
+    let scratch = Scratch::new("climbing");
+    let root = scratch.path().to_path_buf();
+    let (relative, absolute, windows) = (
+        "../../outside.js",
+        "/src/../../../above.js",
+        "..\\..\\windows.js",
+    );
+    let manifest = json!({
+        "formatVersion": 1,
+        "paths": [relative, absolute, windows],
+        "functions": [],
+        "sites": [{"kind": "step", "pathIndex": 0, "line": 1, "col": 0}],
+        "sourcesContent": {
+            relative: "outside();\n",
+            absolute: "above();\n",
+            windows: "windows();\n"
+        }
+    });
+    let recording = Recording::start_in(scratch, manifest, true);
+    recording.append(Batch::new().step(0, &[]));
+    let trace = recording.finish();
+
+    let files = trace.files();
+    let read = |name: &str| fs::read_to_string(files.join(name)).ok();
+    assert_eq!(read("outside.js").as_deref(), Some("outside();\n"));
+    assert_eq!(read("above.js").as_deref(), Some("above();\n"));
+    assert_eq!(read("windows.js").as_deref(), Some("windows();\n"));
+    // Nothing else was written: not beside the trace, not above it.
+    let trace_dir = files
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .expect("files/ is in the trace directory")
+        .to_string_lossy()
+        .into_owned();
+    let sources: Vec<String> = files_under(&root)
+        .into_iter()
+        .filter(|path| path.ends_with(".js"))
+        .collect();
+    assert_eq!(
+        sources,
+        ["above.js", "outside.js", "windows.js"]
+            .map(|name| format!("{trace_dir}/files/{name}"))
+            .to_vec()
+    );
+}
+
+/// A relative recorded path does not say what it is relative to, so its copy
+/// comes from `sourcesContent` or not at all: the recorder never reads it
+/// from its working directory (here the crate's, which has a `Cargo.toml`
+/// that is not the recorded program's).
+#[test]
+fn a_relative_path_is_never_read_from_the_working_directory() {
+    assert!(
+        Path::new("Cargo.toml").is_file(),
+        "fixture: the tests run in the crate's directory"
+    );
+    let manifest = json!({
+        "formatVersion": 1,
+        "paths": ["Cargo.toml", "rel/embedded.js"],
+        "functions": [],
+        "sites": [{"kind": "step", "pathIndex": 0, "line": 1, "col": 0}],
+        "sourcesContent": {"rel/embedded.js": "embedded();\n"}
+    });
+    let recording = Recording::start("relative", manifest);
+    recording.append(Batch::new().step(0, &[]));
+    let trace = recording.finish();
+
+    assert_eq!(files_under(&trace.files()), ["rel/embedded.js"]);
+    assert_eq!(
+        fs::read_to_string(trace.files().join("rel").join("embedded.js"))
+            .expect("the embedded source is copied"),
+        "embedded();\n"
+    );
+}
+
+/// Only a regular file is read from disk. A FIFO the manifest names is not
+/// opened: opening one waits for a writer, so stopping the recording would
+/// hang. A directory and a device are not copied either.
+#[cfg(unix)]
+#[test]
+fn only_a_regular_file_is_read_from_disk() {
+    use std::time::{Duration, Instant};
+
+    let scratch = Scratch::new("special-files");
+    let fifo = scratch.path().join("pipe.js");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo {}", fifo.display());
+    let directory = scratch.path().join("directory.js");
+    fs::create_dir_all(&directory).expect("create the directory");
+    let manifest = json!({
+        "formatVersion": 1,
+        "paths": [fifo, directory, "/dev/null"],
+        "functions": [],
+        "sites": [{"kind": "step", "pathIndex": 0, "line": 1, "col": 0}]
+    });
+
+    // Should the recorder open the FIFO after all, give it a writer after a
+    // while, so that the test fails on the time it took instead of hanging.
+    // Opening a FIFO for reading and writing does not wait (on Linux and
+    // macOS), so the watchdog itself never blocks.
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let writer_end = fifo.clone();
+    let watchdog = std::thread::spawn(move || {
+        if finished.recv_timeout(Duration::from_secs(10)).is_err() {
+            let _ = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&writer_end);
+        }
+    });
+    let started = Instant::now();
+    let recording = Recording::start_in(scratch, manifest, true);
+    recording.append(Batch::new().step(0, &[]));
+    let trace = recording.finish();
+    let took = started.elapsed();
+    let _ = done.send(());
+    watchdog.join().expect("the watchdog ends");
+
+    assert!(
+        took < Duration::from_secs(10),
+        "stopping the recording waited on the FIFO for {took:?}"
+    );
+    assert_eq!(files_under(&trace.files()), Vec::<String>::new());
 }
 
 /// Each source the manifest lists is copied under the trace's `files/`

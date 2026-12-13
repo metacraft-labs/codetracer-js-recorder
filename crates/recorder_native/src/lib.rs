@@ -2608,80 +2608,240 @@ pub fn flush_and_stop(handle: u32) -> Result<String> {
             format!("Failed to create files directory: {e}"),
         )
     })?;
-
-    for source_path in &state.manifest.paths {
-        let dest = files_dir.join(relativise_for_files_dir(source_path));
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-
-        // First check sourcesContent from the manifest (from source maps),
-        // then fall back to reading from the filesystem.
-        if let Some(content) = state.manifest.sources_content.get(source_path) {
-            let _ = fs::write(&dest, content);
-        } else {
-            let src = Path::new(source_path);
-            if src.exists() {
-                let _ = fs::copy(src, &dest);
-            }
-        }
-    }
-
-    // P6.2 → canonical CTFS migration: materialise extra files
-    // (autoformat formatted source + its V3 sourcemap sibling) into
-    // the trace's files/ directory ONLY for entries that did NOT
-    // migrate into the canonical `srcviews.dat` stream.
-    //
-    // The autoformat pair (`<name>.fmt.js` + `<name>.fmt.js.map`) is
-    // now served from `srcviews.dat` by the replay-server (commit
-    // `483c9f7e`); writing it again under `<trace>/files/` would
-    // duplicate the formatted view bytes on disk and confuse newer
-    // readers that already discover it through CTFS.  Entries that
-    // failed the canonical registration (logged above) fall through
-    // here so the trace still carries the view in the legacy P6.2
-    // location.
-    //
-    // We deliberately allow `extra_files` to overwrite a `paths`
-    // entry: when the autoformat pass replaced the original source
-    // with the formatted view, both keys point at the same virtual
-    // path and the manifest's `extra_files` value is authoritative.
-    for (virtual_path, content) in &state.manifest.extra_files {
-        if consumed_extra_files.contains(virtual_path) {
-            continue;
-        }
-        let dest = files_dir.join(relativise_for_files_dir(virtual_path));
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&dest, content);
-    }
+    copy_sources_into_files_dir(&state.manifest, &files_dir, &consumed_extra_files);
 
     Ok(state.trace_dir.to_string_lossy().to_string())
 }
 
-/// Project an absolute source-side path onto a path safe to join under
-/// `<trace>/files/`.
+/// Materialise the recording's sources under `<trace>/files/`.
 ///
-/// Strips leading '/' from POSIX absolute paths and the leading
-/// `X:[\\/]` drive prefix from Windows absolute paths so that
-/// `files_dir.join(relative)` lands at the correct sub-tree rather
-/// than replacing `files_dir` outright.
+/// Each `manifest.paths` entry is written where [`files_dir_entry`] places
+/// it: from `manifest.sourcesContent` when the manifest carries its content
+/// (a source map embedded it, which keeps the copy reproducible), and
+/// otherwise read from disk. Only an absolute recorded path is read: a
+/// relative one does not say what it is relative to, so it is never read
+/// from the recorder's working directory, which may hold an unrelated file
+/// of that name. Only a regular file is read, never a directory, a device
+/// or a FIFO (opening a FIFO would block the recorder until something
+/// writes to it).
 ///
-/// Dropping only the drive letter (e.g. `"D:\path"` → `":\path"`)
-/// would leave an invalid Windows path component, which makes the
-/// subsequent write silently fail — drop the whole 2-char `X:`
-/// prefix instead.
-fn relativise_for_files_dir(absolute: &str) -> &str {
-    let trimmed = absolute.strip_prefix('/').unwrap_or(absolute);
-    trimmed
-        .get(2..)
-        .filter(|_| trimmed.as_bytes().get(1) == Some(&b':'))
-        .map(|s| {
-            s.strip_prefix('\\')
-                .or_else(|| s.strip_prefix('/'))
-                .unwrap_or(s)
-        })
-        .unwrap_or(trimmed)
+/// P6.2 → canonical CTFS migration: then each `manifest.extraFiles` entry
+/// (the autoformat pass's formatted source and its V3 source map) is
+/// written the same way, ONLY when it did NOT migrate into the canonical
+/// `srcviews.dat` stream (`consumed`). The replay-server serves the pair
+/// from `srcviews.dat` (commit `483c9f7e`); writing it again under
+/// `<trace>/files/` would duplicate the formatted view's bytes on disk and
+/// confuse newer readers that discover it through CTFS. An entry that
+/// failed the canonical registration (logged by `write_binary_trace`)
+/// falls through to here, so the trace still carries the view in the
+/// legacy P6.2 location. An extra file may overwrite a `paths` entry's
+/// copy: when the autoformat pass replaced the original source with the
+/// formatted view, both name the same virtual path, and the manifest's
+/// `extraFiles` value is authoritative.
+///
+/// Copying is best effort, as it always was: a source that cannot be read
+/// or written is left out, and the trace stays usable without it.
+fn copy_sources_into_files_dir(
+    manifest: &Manifest,
+    files_dir: &Path,
+    consumed: &std::collections::HashSet<String>,
+) {
+    for source_path in &manifest.paths {
+        let Some(entry) = files_dir_entry(source_path) else {
+            continue;
+        };
+        let dest = files_dir.join(entry);
+        if let Some(content) = manifest.sources_content.get(source_path) {
+            write_into_files_dir(&dest, content.as_bytes());
+            continue;
+        }
+        let src = Path::new(source_path);
+        // `metadata` follows a symbolic link, so a link to a regular file
+        // is copied, and does not open the file, so a FIFO is not waited on.
+        let is_regular_file = fs::metadata(src).map(|m| m.is_file()).unwrap_or(false);
+        if src.is_absolute() && is_regular_file {
+            if let Some(parent) = dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(src, &dest);
+        }
+    }
+
+    for (virtual_path, content) in &manifest.extra_files {
+        if consumed.contains(virtual_path) {
+            continue;
+        }
+        if let Some(entry) = files_dir_entry(virtual_path) {
+            write_into_files_dir(&files_dir.join(entry), content.as_bytes());
+        }
+    }
+}
+
+/// Write `content` at `dest` under `files/`, creating its directories.
+/// Best effort, like the rest of the copy (see
+/// [`copy_sources_into_files_dir`]).
+fn write_into_files_dir(dest: &Path, content: &[u8]) {
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(dest, content);
+}
+
+/// Where the copy of a recorded path goes, relative to `<trace>/files/`, or
+/// `None` when the path gets no copy.
+///
+/// The copy sits at the recorded path without its root: its leading
+/// separators, and a Windows drive (`C:`) with the separators after it.
+/// `.` components and empty ones (`a//b`) are dropped.
+///
+/// The instrumenter records absolute, normalised paths, so the copy of a
+/// path it recorded cannot land outside `files/`. The manifest is data all
+/// the same, so a path that still carries a `..` component, or any other
+/// component that is not a plain name (a drive or a prefix in its middle,
+/// which `join` would read as a new root on Windows), is placed under its
+/// file name alone: the rule `ct` applies when it unpacks a container.
+/// Both `/` and `\` separate components here, on every platform, because a
+/// trace recorded on one platform may be unpacked on the other.
+///
+/// A path that names no file (empty, a root alone, or one ending in `..`)
+/// gets no copy.
+fn files_dir_entry(recorded: &str) -> Option<PathBuf> {
+    let is_separator = |c: char| c == '/' || c == '\\';
+    let mut entry = PathBuf::new();
+    for component in strip_root(recorded).split(is_separator) {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if !is_plain_name(component) {
+            // The file name alone, if the path ends in one.
+            let name = recorded.rsplit(is_separator).next().unwrap_or("");
+            return is_plain_name(name).then(|| PathBuf::from(name));
+        }
+        entry.push(component);
+    }
+    (!entry.as_os_str().is_empty()).then_some(entry)
+}
+
+/// `path` without its root: its leading separators, then a Windows drive
+/// (`C:`) and the separators that follow it.
+fn strip_root(path: &str) -> &str {
+    let is_separator = |c: char| c == '/' || c == '\\';
+    let trimmed = path.trim_start_matches(is_separator);
+    // Dropping only the letter (`D:\path` → `:\path`) would leave an
+    // invalid Windows component, and the write would silently fail.
+    match trimmed.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+            trimmed[2..].trim_start_matches(is_separator)
+        }
+        _ => trimmed,
+    }
+}
+
+/// Whether `component` is exactly one plain name on this platform: not
+/// `.` or `..`, not empty, and nothing `Path::join` would treat as a root
+/// (a separator, or on Windows a drive or a prefix such as `C:`), so that
+/// joining it to a directory stays inside that directory.
+fn is_plain_name(component: &str) -> bool {
+    let mut components = Path::new(component).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+/// Where `files_dir_entry` places a recorded path's copy. The recordings
+/// that copy through it are in `recording_tests/container.rs`.
+#[cfg(test)]
+mod files_dir_entry_tests {
+    use super::*;
+
+    fn entry(parts: &[&str]) -> Option<PathBuf> {
+        Some(parts.iter().collect())
+    }
+
+    #[test]
+    fn an_absolute_path_is_placed_without_its_root() {
+        assert_eq!(
+            files_dir_entry("/home/u/proj/src/app.ts"),
+            entry(&["home", "u", "proj", "src", "app.ts"])
+        );
+        // A Windows path loses its drive and the separator after it.
+        assert_eq!(
+            files_dir_entry("C:\\proj\\src\\app.ts"),
+            entry(&["proj", "src", "app.ts"])
+        );
+        assert_eq!(
+            files_dir_entry("/C:/proj/app.ts"),
+            entry(&["proj", "app.ts"])
+        );
+        // Every leading separator is root: `//etc/x` joined as `/etc/x`
+        // would replace `files/` instead of landing in it.
+        assert_eq!(files_dir_entry("//etc/x.ts"), entry(&["etc", "x.ts"]));
+        assert_eq!(
+            files_dir_entry("\\\\server\\share\\x.ts"),
+            entry(&["server", "share", "x.ts"])
+        );
+        // `.` and empty components are dropped.
+        assert_eq!(files_dir_entry("/a/./b//c.ts"), entry(&["a", "b", "c.ts"]));
+    }
+
+    #[test]
+    fn a_relative_path_is_placed_as_it_is() {
+        assert_eq!(files_dir_entry("src/app.ts"), entry(&["src", "app.ts"]));
+        assert_eq!(files_dir_entry("./src/app.ts"), entry(&["src", "app.ts"]));
+    }
+
+    #[test]
+    fn a_path_with_a_dot_dot_component_is_placed_under_its_file_name() {
+        for path in [
+            "../../outside.ts",
+            "/proj/../../outside.ts",
+            "src/../outside.ts",
+            "..\\..\\outside.ts",
+            "/a/b\\..\\..\\..\\outside.ts",
+            "C:\\proj\\..\\..\\outside.ts",
+        ] {
+            assert_eq!(files_dir_entry(path), entry(&["outside.ts"]), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_names_no_file_gets_no_copy() {
+        for path in [
+            "", "/", "\\", ".", "..", "/a/..", "../", "C:", "C:\\", "/./",
+        ] {
+            assert_eq!(files_dir_entry(path), None, "{path:?}");
+        }
+    }
+
+    /// Whatever the manifest holds, the copy lands inside `files/`.
+    #[test]
+    fn every_entry_stays_inside_files() {
+        let files = Path::new("/trace/files");
+        for path in [
+            "../../outside.ts",
+            "//etc/passwd",
+            "/../../../etc/passwd",
+            "\\\\?\\C:\\x.ts",
+            "C:..\\x.ts",
+            "a/C:/b.ts",
+            "a/C:x.ts",
+            "/a/../../b/../../c.ts",
+            "....//x.ts",
+        ] {
+            if let Some(entry) = files_dir_entry(path) {
+                let dest = files.join(&entry);
+                assert!(
+                    dest.starts_with(files)
+                        && dest
+                            .components()
+                            .all(|c| !matches!(c, std::path::Component::ParentDir)),
+                    "{path:?} -> {}",
+                    dest.display()
+                );
+            }
+        }
+    }
 }
 
 /// What a recording's `paths.dat` says about each file: in a column-aware

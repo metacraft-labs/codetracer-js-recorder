@@ -13,7 +13,10 @@
  *
  * The recorder copies every recorded source into the trace's `files/`, at
  * the recorded path without its root. A recorded path is absolute and
- * normalised, so its copy cannot land outside `files/`.
+ * normalised, so its copy cannot land outside `files/`; a path that still
+ * carries a `..` (a manifest written by something else) is copied under its
+ * file name alone, and a relative path is never read from the recorder's
+ * working directory.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
@@ -29,6 +32,8 @@ import {
 } from "@jridgewell/gen-mapping";
 import { instrument } from "@codetracer/instrumenter";
 import type { InstrumentResult, ManifestSlice } from "@codetracer/instrumenter";
+import { createRuntime, startRecording } from "@codetracer/runtime";
+import type { TraceManifest } from "@codetracer/runtime";
 import { record, traceDirOf } from "../helpers/cli.js";
 import {
   requireCtPrint,
@@ -37,6 +42,11 @@ import {
   type CtPrintBundle,
 } from "../helpers/ct-print.js";
 import { listTree, writeTree } from "../helpers/tree.js";
+
+const ADDON_PATH = path.resolve(
+  __dirname,
+  "../../crates/recorder_native/index.node",
+);
 
 /** The generated file: three statements, one per line. */
 const GENERATED = "var a = 1;\nvar b = a + 1;\nvar c = b + 1;\n";
@@ -302,5 +312,89 @@ describe("test_source_map_parent_path_stays_in_files", () => {
     expect(filesNamed("x.ts")).toEqual([
       path.relative(tmp, copy).split(path.sep).join("/"),
     ]);
+  });
+});
+
+describe("the recorder copies only into files/", () => {
+  let tmp: string;
+  let cwd: string;
+  beforeEach(() => {
+    tmp = fs.realpathSync.native(
+      fs.mkdtempSync(path.join(os.tmpdir(), "ct-files-dir-")),
+    );
+    cwd = process.cwd();
+  });
+  afterEach(() => {
+    process.chdir(cwd);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  /** Record an empty run of `manifest` into `<tmp>/out` and return the trace. */
+  function recordManifest(manifest: TraceManifest): string {
+    const manifestPath = path.join(tmp, "codetracer.manifest.json");
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    const runtime = createRuntime({
+      bufferCapacity: 64,
+      skipProcessHooks: true,
+    });
+    runtime.init(manifestPath);
+    const session = startRecording({
+      runtime,
+      addonPath: ADDON_PATH,
+      outDir: path.join(tmp, "out"),
+      program: "app.js",
+      args: [],
+      skipProcessHooks: true,
+    });
+    return session.stop();
+  }
+
+  function manifestOf(
+    paths: string[],
+    sourcesContent: Record<string, string>,
+  ): TraceManifest {
+    return {
+      formatVersion: 1,
+      paths,
+      functions: [{ name: "<module>", pathIndex: 0, line: 1, col: 0 }],
+      sites: [{ kind: "step", pathIndex: 0, line: 1, col: 0 }],
+      sourcesContent,
+    } as TraceManifest;
+  }
+
+  it("copies a recorded path that still carries `..` under its file name", () => {
+    const traceDir = recordManifest(
+      manifestOf(["../../outside.ts"], { "../../outside.ts": "escaped();\n" }),
+    );
+    expect(
+      fs.readFileSync(path.join(traceDir, "files", "outside.ts"), "utf-8"),
+    ).toBe("escaped();\n");
+    expect(listTree(tmp).filter((p) => p.endsWith("outside.ts"))).toEqual([
+      path.relative(tmp, path.join(traceDir, "files", "outside.ts")),
+    ]);
+  });
+
+  it("does not read a relative recorded path from the working directory", () => {
+    // The file exists relative to the recorder's working directory, but a
+    // relative recorded path names no file the recorder can know, so
+    // nothing is copied for it.
+    writeTree(tmp, { "rel/only.ts": "not the recorded program\n" });
+    process.chdir(tmp);
+    const traceDir = recordManifest(manifestOf(["rel/only.ts"], {}));
+    expect(fs.existsSync(path.join(traceDir, "files", "rel", "only.ts"))).toBe(
+      false,
+    );
+  });
+
+  it("control: an absolute recorded path is read from disk and copied without its root", () => {
+    const source = path.join(tmp, "src", "main.ts");
+    writeTree(tmp, { "src/main.ts": "main();\n" });
+    const traceDir = recordManifest(manifestOf([source], {}));
+    expect(
+      fs.readFileSync(
+        path.join(traceDir, "files", withoutRoot(source)),
+        "utf-8",
+      ),
+    ).toBe("main();\n");
   });
 });
