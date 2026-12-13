@@ -661,6 +661,11 @@ impl TypeRegistry {
             (id, Some(event))
         }
     }
+
+    /// The type id `kind` is registered under, or `None` before it is.
+    fn id_of(&self, kind: TypeKind) -> Option<usize> {
+        self.map.get(&(kind as u8)).copied()
+    }
 }
 
 /// Tracks registered variable names so we emit VariableName events and
@@ -838,7 +843,9 @@ struct RecorderState {
     spans: Vec<PendingSpan>,
 }
 
-// Global handle counter
+// Global handle counter.  A handle names a recording in this process's
+// calls (`append_events`, `flush_and_stop`, ...); it is not the number of
+// the recording's `trace-<n>` directory, which `create_trace_dir` picks.
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 
 // We use a simple global mutex-protected HashMap for handle management.
@@ -1047,6 +1054,9 @@ fn encoded_to_value_record(
                 type_id,
             }
         }
+        // A function is recorded by its name.  The trace format has no
+        // function value, so it is `Raw` text; its `type_id`, the declared
+        // `function` type, is what `local_value_to_upstream` records it as.
         TypeKind::FunctionKind => {
             let text = match &ev.value {
                 serde_json::Value::String(s) => s.clone(),
@@ -1132,6 +1142,83 @@ fn new_recorder_state(
     }
 }
 
+/// Create the directory a new recording is written to, `<out_dir>/trace-<n>`,
+/// numbered one past the highest `trace-<n>` already in `out_dir`.
+///
+/// Each recording has a directory of its own (the README's
+/// `<out-dir>/trace-<N>/`): one that reused an earlier recording's
+/// directory would write its container over the earlier one.  The number
+/// cannot be the recorder handle, which counts only this process's
+/// recordings: every `record` run is a new process, whose first handle is 1.
+/// Numbering past the highest entry, not into the first gap, keeps the
+/// numbers in the order the recordings were made when an earlier one has
+/// been deleted.  `create_dir` fails when the name is taken (an atomic
+/// `mkdir`: https://doc.rust-lang.org/std/fs/fn.create_dir.html,
+/// https://pubs.opengroup.org/onlinepubs/9799919799/functions/mkdir.html),
+/// so two recorders that start at once in the same output directory each
+/// claim a number of their own.
+fn create_trace_dir(out_dir: &Path) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(out_dir)
+        .map_err(|e| io_context(e, "cannot create the output directory", out_dir))?;
+    // An empty `out_dir` is the working directory, where `join` below puts
+    // the trace directory, so that is the directory to look in.
+    let listed = if out_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        out_dir
+    };
+    // The scan only picks where the search starts. A listing that fails (an
+    // output directory the recorder may write into but not list, such as a
+    // drop box) or ends early at an entry it cannot read (std stops a
+    // listing at its first error) starts it lower, never at a taken name:
+    // `create_dir` below never takes a name that exists, and moves on.
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(listed) {
+        for entry in entries {
+            match entry {
+                Ok(entry) => names.push(entry.file_name()),
+                Err(_) => break,
+            }
+        }
+    }
+    let mut n = highest_trace_number(&names);
+    loop {
+        n = n.checked_add(1).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "no trace-<n> number is left above the highest in {}",
+                out_dir.display()
+            ))
+        })?;
+        let trace_dir = out_dir.join(format!("trace-{n}"));
+        match fs::create_dir(&trace_dir) {
+            Ok(()) => return Ok(trace_dir),
+            // Another recorder claimed this number after the scan, or the
+            // scan did not see it.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io_context(e, "cannot create", &trace_dir)),
+        }
+    }
+}
+
+/// The highest `n` among `names` of the form `trace-<n>`, directories and
+/// files alike (either takes the name), or 0 when there is none.
+fn highest_trace_number(names: &[std::ffi::OsString]) -> u64 {
+    names
+        .iter()
+        .filter_map(|name| {
+            name.to_str()
+                .and_then(|name| name.strip_prefix("trace-"))
+                .and_then(|number| number.parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// `e`, of the same kind, with what failed and where in front of its message.
+fn io_context(e: std::io::Error, failed: &str, path: &Path) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{failed} {}: {e}", path.display()))
+}
+
 #[napi]
 pub fn start_recording(opts: JsObject) -> Result<u32> {
     // Extract fields from the options object
@@ -1185,16 +1272,11 @@ pub fn start_recording(opts: JsObject) -> Result<u32> {
     // Allocate a handle
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
 
-    // Create trace directory
-    let trace_dir = Path::new(&out_dir).join(format!("trace-{handle}"));
-    fs::create_dir_all(&trace_dir).map_err(|e| {
+    // Create this recording's own trace directory
+    let trace_dir = create_trace_dir(Path::new(&out_dir)).map_err(|e| {
         Error::new(
             Status::GenericFailure,
-            format!(
-                "Failed to create trace directory {}: {}",
-                trace_dir.display(),
-                e
-            ),
+            format!("Failed to create a trace directory in {out_dir}: {e}"),
         )
     })?;
 
@@ -1775,8 +1857,13 @@ fn local_type_kind_to_upstream(k: TypeKind) -> codetracer_trace_types::TypeKind 
 
 /// Convert a local `ValueRecord` to an upstream `codetracer_trace_types::ValueRecord`,
 /// using the `NimTraceWriter` to allocate type IDs on the fly.
+///
+/// `types` is the registry the local value's `type_id` comes from: `Raw` is
+/// the one local variant more than one kind is recorded as, and only its
+/// `type_id` tells which.
 fn local_value_to_upstream(
     local: &ValueRecord,
+    types: &TypeRegistry,
     writer: &mut NimTraceWriter,
 ) -> codetracer_trace_types::ValueRecord {
     match local {
@@ -1837,8 +1924,15 @@ fn local_value_to_upstream(
                 type_id: tid,
             }
         }
-        ValueRecord::Raw { r, type_id: _ } => {
-            let tid = writer.ensure_type_id(codetracer_trace_types::TypeKind::Raw, "raw");
+        ValueRecord::Raw { r, type_id } => {
+            // A function is `Raw` text like a value the addon does not
+            // model (`encoded_to_value_record`), but it keeps the `function`
+            // type the recording declares (`new_recorder_state`).
+            let tid = if types.id_of(TypeKind::FunctionKind) == Some(*type_id) {
+                writer.ensure_type_id(codetracer_trace_types::TypeKind::FunctionKind, "function")
+            } else {
+                writer.ensure_type_id(codetracer_trace_types::TypeKind::Raw, "raw")
+            };
             codetracer_trace_types::ValueRecord::Raw {
                 r: r.clone(),
                 type_id: tid,
@@ -2163,7 +2257,7 @@ fn write_binary_trace(
                         .find(|(_, &id)| id == a.variable_id)
                         .map(|(name, _)| name.clone())
                         .unwrap_or_else(|| format!("_param{}", a.variable_id));
-                    let v = local_value_to_upstream(&a.value, &mut writer);
+                    let v = local_value_to_upstream(&a.value, &state.type_registry, &mut writer);
                     // `arg` registers the variable on the current step AND
                     // stages it for the upcoming call record's args field.
                     writer.arg(&var_name, v);
@@ -2174,7 +2268,8 @@ fn write_binary_trace(
                 writer.register_call(fid, Vec::new());
             }
             TraceEvent::Return(rr) => {
-                let v = local_value_to_upstream(&rr.return_value, &mut writer);
+                let v =
+                    local_value_to_upstream(&rr.return_value, &state.type_registry, &mut writer);
                 writer.register_return(v);
             }
             TraceEvent::Value(fvr) => {
@@ -2191,7 +2286,7 @@ fn write_binary_trace(
                     .find(|(_, &id)| id == fvr.variable_id)
                     .map(|(name, _)| name.clone())
                     .unwrap_or_else(|| format!("var_{}", fvr.variable_id));
-                let v = local_value_to_upstream(&fvr.value, &mut writer);
+                let v = local_value_to_upstream(&fvr.value, &state.type_registry, &mut writer);
                 writer.register_variable_with_full_value(&var_name, v);
             }
             TraceEvent::Assignment(ar) => {
@@ -2896,3 +2991,149 @@ mod number_value_tests {
         }
     }
 }
+
+/// `create_trace_dir`: each recording claims a `trace-<n>` directory of its
+/// own, numbered past every `trace-<n>` already in its output directory.
+#[cfg(test)]
+mod trace_dir_tests {
+    use super::*;
+
+    /// A fresh directory under the system temp dir for one test.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ct-js-trace-dir-{name}-{}-{}",
+            std::process::id(),
+            wall_clock_ns()
+        ));
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn creates_the_output_directory_and_numbers_from_one() {
+        let root = scratch_dir("fresh");
+        let out = root.join("nested").join("out");
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-1"));
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-2"));
+        assert!(out.join("trace-1").is_dir() && out.join("trace-2").is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn numbers_past_every_trace_entry_and_takes_none_of_them() {
+        let out = scratch_dir("existing");
+        fs::create_dir(out.join("trace-1")).unwrap();
+        fs::create_dir(out.join("trace-3")).unwrap();
+        // A file of that name counts too, and is left as it is.
+        fs::write(out.join("trace-4"), b"not a recording").unwrap();
+        // Names that are not `trace-<n>` do not count.
+        for name in ["trace-x", "trace-", "traces-9", "9"] {
+            fs::create_dir(out.join(name)).unwrap();
+        }
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-5"));
+        assert_eq!(fs::read(out.join("trace-4")).unwrap(), b"not a recording");
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn counts_a_file_and_leaves_gaps_below_the_highest() {
+        // Every entry has a gap above it, so no later `create_dir` retry can
+        // make up for a scan that missed one; the highest is a file.
+        let out = scratch_dir("gaps");
+        fs::create_dir(out.join("trace-1")).unwrap();
+        fs::create_dir(out.join("trace-3")).unwrap();
+        fs::write(out.join("trace-7"), b"not a recording").unwrap();
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-8"));
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn takes_the_highest_number_wherever_it_is_listed() {
+        let names = |list: &[&str]| -> Vec<std::ffi::OsString> {
+            list.iter().map(std::ffi::OsString::from).collect()
+        };
+        for order in [
+            ["trace-7", "trace-2", "trace-x", "trace-3"],
+            ["trace-2", "trace-7", "trace-x", "trace-3"],
+            ["trace-2", "trace-3", "trace-x", "trace-7"],
+        ] {
+            assert_eq!(highest_trace_number(&names(&order)), 7, "{order:?}");
+        }
+        assert_eq!(
+            highest_trace_number(&names(&["9", "trace-", "traces-4"])),
+            0
+        );
+    }
+
+    #[test]
+    fn gives_recorders_that_start_at_once_a_directory_each() {
+        const RECORDERS: usize = 8;
+        for round in 0..50 {
+            let out = scratch_dir(&format!("race-{round}"));
+            let start = std::sync::Arc::new(std::sync::Barrier::new(RECORDERS));
+            let claimed: Vec<PathBuf> = (0..RECORDERS)
+                .map(|_| {
+                    let (out, start) = (out.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        create_trace_dir(&out).expect("a trace directory")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|recorder| recorder.join().expect("the recorder thread"))
+                .collect();
+            let mut got: Vec<PathBuf> = claimed.clone();
+            got.sort();
+            got.dedup();
+            assert_eq!(got.len(), RECORDERS, "round {round}: {claimed:?}");
+            let mut want: Vec<PathBuf> = (1..=RECORDERS)
+                .map(|n| out.join(format!("trace-{n}")))
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "round {round}");
+            fs::remove_dir_all(&out).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn numbers_into_an_output_directory_it_cannot_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let out = scratch_dir("unlistable");
+        fs::create_dir(out.join("trace-1")).unwrap();
+        // Writable and searchable but not readable, like a drop box.
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o300)).unwrap();
+        // A user who ignores permissions (root) can still list it: nothing
+        // to check then.
+        if fs::read_dir(&out).is_err() {
+            assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-2"));
+        }
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn refuses_an_output_directory_that_is_a_file() {
+        let root = scratch_dir("file");
+        let out = root.join("out");
+        fs::write(&out, b"").unwrap();
+        assert!(create_trace_dir(&out).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn refuses_when_no_number_is_left_above_the_highest() {
+        let out = scratch_dir("exhausted");
+        fs::create_dir(out.join(format!("trace-{}", u64::MAX))).unwrap();
+        let err = create_trace_dir(&out).unwrap_err();
+        assert!(
+            err.to_string().contains("no trace-<n> number is left"),
+            "{err}"
+        );
+        fs::remove_dir_all(&out).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod recording_tests;

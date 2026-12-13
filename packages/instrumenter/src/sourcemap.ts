@@ -226,6 +226,8 @@ export class SourceMapResolver {
  * This is implemented by taking each mapping in the output map,
  * looking up its generated-JS position in the input map,
  * and replacing it with the original source position.
+ * A position the input map gives no original source (code a bundler
+ * or compiler added) maps to no original source in the composed map.
  */
 export function composeSourceMaps(
   inputMapJson: string | object,
@@ -308,8 +310,17 @@ export function composeSourceMaps(
         ];
         composedLine.push(composed);
       } else {
-        // Can't resolve through input map; keep as-is with fallback
-        composedLine.push(segment as unknown as Segment);
+        // The input map gives this position no original source (it does
+        // not cover it, or covers it with a one-field segment): code with
+        // no original source, such as a bundler's footer. Keep only the
+        // generated column, the segment that says so (Note 2 of
+        // https://tc39.es/ecma426/#sec-mappings). The segment as it was
+        // would attribute the code to an unrelated original file: its
+        // source index counts in the output map's `sources`, but is read
+        // below as an index into `composedSources`. Dropping it would
+        // not do either: a lookup would then take the segment before it
+        // on the line, and attribute the code to that segment's source.
+        composedLine.push([segment[0]]);
       }
     }
     composedMappings.push(composedLine);

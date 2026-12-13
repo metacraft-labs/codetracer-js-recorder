@@ -82,7 +82,9 @@ import type { CtRuntime } from "./runtime.js";
  * Global runtime instance.
  *
  * Instrumented code references `__ct.step()`, `__ct.enter()`, `__ct.ret()`.
- * The singleton registers process lifecycle hooks (exit, uncaughtException,
- * unhandledRejection) to ensure buffered events are flushed.
+ * The singleton registers process lifecycle hooks (`exit`, and
+ * `uncaughtExceptionMonitor` for a crash) to ensure buffered events are
+ * flushed. The crash hook only observes: Node keeps its exit status, its
+ * report of the crash and its exit listeners.
  */
 export const __ct: CtRuntime = createRuntime();

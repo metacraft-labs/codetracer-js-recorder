@@ -1,12 +1,15 @@
 /**
- * `jsbound.chk`, the checkpoint index (`checkpoint-index.ts`): one
- * fixed-width row per `Checkpoint` record of the log, `ordinal:u32,
- * seq:u64, log_offset:u64` little-endian, derived from the log, and a
- * stored index refused when it disagrees with the log it indexes.
+ * `jsbound.chk`, the checkpoint index of a boundary recording
+ * (`packages/boundary-format/src/checkpoint-index.ts`): one 20-byte row per
+ * `Checkpoint` record, `ordinal:u32, seq:u64, log_offset:u64`
+ * little-endian, where `log_offset` is the byte offset of the `Checkpoint`
+ * frame in `jsbound.log`. The replay runner refuses a recording whose stored
+ * index disagrees with its log, so the derivation, the byte layout and the
+ * verification are all a contract with the Rust assembler that writes it.
  *
- * The logs are built with the module's encoder; where a row is checked
- * against the log, the oracle reads the frame at the row's offset from the
- * log's bytes, not the decoder's offsets.
+ * No mocks: the log is built with the real encoder and decoded with the
+ * real decoder; the expected index bytes are written out by hand from the
+ * layout above, not by the encoder under test.
  */
 
 import { describe, expect, it } from "vitest";
@@ -14,62 +17,119 @@ import { describe, expect, it } from "vitest";
 import {
   CHECKPOINT_ROW_LEN,
   CheckpointIndexMismatchError,
+  type BoundaryRecord,
   type CheckpointRow,
-  type DecodedLog,
   decodeCheckpointIndex,
   decodeLog,
   decodeRecord,
   deriveCheckpointIndex,
   encodeCheckpointIndex,
-  nextFrame,
+  encodeLog,
   verifyCheckpointIndex,
 } from "../../packages/boundary-format/src/index.js";
 
-import {
-  checkpoint,
-  clock,
-  concat,
-  end,
-  gap,
-  logOf,
-} from "./format-fixtures.js";
+const checkpoint = (seq: bigint, ordinal: number): BoundaryRecord => ({
+  record: "Checkpoint",
+  seq,
+  ordinal,
+  scheme: "dom-v1",
+  state_hash: "",
+  dom_digest: "",
+});
 
-// The logs are built inside each test, so that an encoder or decoder that
-// throws fails the tests that use it, not the loading of this file.
+const clock = (seq: bigint): BoundaryRecord => ({
+  record: "Clock",
+  seq,
+  src: 1,
+  bits: 0n,
+});
 
-/** A log with three Checkpoints among other records, ordinals 0 to 2. */
-const logBytes = (): Uint8Array =>
-  logOf(
-    clock(1n),
-    checkpoint(2n, 0),
-    clock(3n),
-    gap(4n, 6n),
-    checkpoint(7n, 1),
-    checkpoint(8n, 2),
-    end(8n),
-  );
-/** That log, decoded. */
-const decoded = (): DecodedLog => decodeLog(logBytes());
-/** A decoded log with no Checkpoint. */
-const plain = (): DecodedLog => decodeLog(logOf(clock(1n), end(1n)));
+/** A complete log with three checkpoints among other records. */
+const LOG_BYTES = encodeLog([
+  {
+    record: "Header",
+    vocab: 1,
+    protocol_level: 0,
+    recorder_id: "test",
+    framework: "",
+    build_hash: "",
+    session_id: "",
+    prev_session: "",
+    capabilities: "",
+  },
+  {
+    record: "Env",
+    ua: "",
+    ua_major: 1,
+    viewport_w: 1,
+    viewport_h: 1,
+    dpr: 1,
+    locale: "",
+    tz: "",
+    fonts_digest: "",
+    color_scheme: 0,
+    reduced_motion: 0,
+    arms: "",
+    url: "",
+    referrer_origin: "",
+    traceparent: "",
+  },
+  checkpoint(1n, 0),
+  clock(2n),
+  clock(3n),
+  checkpoint(4n, 1),
+  clock(5n),
+  checkpoint(6n, 2),
+  { record: "End", last_seq: 6n, reason: 1 },
+]);
+const LOG = decodeLog(LOG_BYTES);
 
-describe("the checkpoint index", () => {
-  it("has a row for every Checkpoint, in log order, at its frame's offset", () => {
-    const bytes = logBytes();
-    const rows = deriveCheckpointIndex(decodeLog(bytes));
+/** The row layout, written byte by byte (little-endian). */
+function rowBytes(ordinal: number, seq: bigint, offset: number): number[] {
+  const le = (v: bigint, n: number) =>
+    Array.from({ length: n }, (_, i) => Number((v >> BigInt(8 * i)) & 0xffn));
+  return [...le(BigInt(ordinal), 4), ...le(seq, 8), ...le(BigInt(offset), 8)];
+}
+
+/** Whatever `verifyCheckpointIndex` throws for `chk`, or `undefined`. */
+function refusal(chk: Uint8Array): CheckpointIndexMismatchError | undefined {
+  try {
+    verifyCheckpointIndex(LOG, chk);
+    return undefined;
+  } catch (e) {
+    expect(e).toBeInstanceOf(CheckpointIndexMismatchError);
+    // The error names itself, so a refusal that is logged reads as one.
+    expect((e as Error).name).toBe("CheckpointIndexMismatchError");
+    return e as CheckpointIndexMismatchError;
+  }
+}
+
+describe("jsbound.chk, the checkpoint index", () => {
+  it("indexes exactly the Checkpoint records, at the offsets of their frames", () => {
+    expect(LOG.termination).toBe("Complete");
+    const rows = deriveCheckpointIndex(LOG);
     expect(rows.map((r) => [r.ordinal, r.seq])).toEqual([
-      [0, 2n],
-      [1, 7n],
-      [2, 8n],
+      [0, 1n],
+      [1, 4n],
+      [2, 6n],
     ]);
+    // Each log_offset is where that Checkpoint's frame (its length prefix)
+    // starts in the log bytes.
+    const view = new DataView(LOG_BYTES.buffer);
     for (const row of rows) {
-      const frame = nextFrame(bytes, row.logOffset);
-      expect(frame?.offset).toBe(row.logOffset);
-      expect(decodeRecord(frame!.payload)).toEqual(
+      const len = view.getUint32(row.logOffset, true);
+      const frame = LOG_BYTES.subarray(
+        row.logOffset + 4,
+        row.logOffset + 4 + len,
+      );
+      expect(decodeRecord(frame, row.logOffset)).toEqual(
         checkpoint(row.seq, row.ordinal),
       );
     }
-    expect(deriveCheckpointIndex(plain())).toEqual([]);
+    // A log with no Checkpoint indexes as nothing.
+    expect(
+      deriveCheckpointIndex({ ...LOG, records: LOG.records.slice(0, 2) }),
+    ).toEqual([]);
   });
 
   it("is written as 20-byte little-endian rows: ordinal u32, seq u64, log offset u64", () => {
@@ -95,86 +155,82 @@ describe("the checkpoint index", () => {
     expect([...encodeCheckpointIndex(rows)]).toEqual(bytes);
     // Read back from the same layout.
     expect(decodeCheckpointIndex(Uint8Array.from(bytes))).toEqual(rows);
-    expect(encodeCheckpointIndex([])).toHaveLength(0);
+    expect(encodeCheckpointIndex([])).toEqual(new Uint8Array());
   });
 
   it("reads back the rows it was written from, from any view of them", () => {
-    const rows = deriveCheckpointIndex(decoded());
+    const rows = deriveCheckpointIndex(LOG);
     const chk = encodeCheckpointIndex(rows);
     expect(decodeCheckpointIndex(chk)).toEqual(rows);
     // The same bytes at a non-zero offset of a larger buffer.
-    const view = concat(Uint8Array.of(0xaa, 0xbb, 0xcc), chk).subarray(3);
+    const view = new Uint8Array([0xaa, 0xbb, 0xcc, ...chk]).subarray(3);
     expect(decodeCheckpointIndex(view)).toEqual(rows);
-    expect(decodeCheckpointIndex(new Uint8Array(0))).toEqual([]);
+    expect(decodeCheckpointIndex(new Uint8Array())).toEqual([]);
   });
 
-  it("reads nothing from bytes that are not a whole number of rows", () => {
-    for (const n of [1, 19, 21, 39, 41]) {
-      expect(decodeCheckpointIndex(new Uint8Array(n)), `${n}`).toBe(undefined);
+  it("decodes nothing from an index cut mid-row", () => {
+    const bytes = encodeCheckpointIndex(deriveCheckpointIndex(LOG));
+    expect(decodeCheckpointIndex(bytes)).toHaveLength(3);
+    for (const len of [1, 19, 21, 59]) {
+      expect(decodeCheckpointIndex(bytes.subarray(0, len)), `${len}`).toBe(
+        undefined,
+      );
     }
-  });
-});
-
-describe("verifyCheckpointIndex", () => {
-  /** The log's index as `jsbound.chk` stores it, and its rows. */
-  const stored = (): { rows: CheckpointRow[]; chk: Uint8Array } => {
-    const rows = deriveCheckpointIndex(decoded());
-    return { rows, chk: encodeCheckpointIndex(rows) };
-  };
-
-  it("returns the rows of an index that agrees with its log", () => {
-    const { rows, chk } = stored();
-    expect(verifyCheckpointIndex(decoded(), chk)).toEqual(rows);
-    expect(verifyCheckpointIndex(plain(), new Uint8Array(0))).toEqual([]);
+    expect(decodeCheckpointIndex(bytes.subarray(0, 40))).toHaveLength(2);
   });
 
-  /** The error `verifyCheckpointIndex` refuses `index` with. */
-  function refused(index: Uint8Array, log = decoded()): Error {
-    try {
-      verifyCheckpointIndex(log, index);
-    } catch (e) {
-      expect(e).toBeInstanceOf(CheckpointIndexMismatchError);
-      expect((e as Error).name).toBe("CheckpointIndexMismatchError");
-      return e as Error;
-    }
-    throw new Error("the index was accepted");
-  }
+  it("verifies the index the log derives and returns its rows", () => {
+    const chk = new Uint8Array(
+      deriveCheckpointIndex(LOG).flatMap((r) =>
+        rowBytes(r.ordinal, r.seq, r.logOffset),
+      ),
+    );
+    expect(verifyCheckpointIndex(LOG, chk)).toEqual(deriveCheckpointIndex(LOG));
+  });
 
-  it("refuses an edited row, naming the first row that differs", () => {
-    const { chk } = stored();
-    // One byte of each field of a row: the ordinal, the seq, the offset.
+  it("refuses an index that was extended, shortened, cut or reordered", () => {
+    const good = encodeCheckpointIndex(deriveCheckpointIndex(LOG));
+    expect(refusal(good)).toBe(undefined);
+
+    const extended = new Uint8Array([...good, ...good.subarray(40, 60)]);
+    expect(refusal(extended)?.message).toMatch(/4 row\(s\).*3 Checkpoint/);
+    // An extra row of zeros, too: no prefix of the index is enough.
+    expect(
+      refusal(new Uint8Array([...good, ...new Uint8Array(20)])),
+    ).toBeInstanceOf(CheckpointIndexMismatchError);
+
+    expect(refusal(good.subarray(0, 40))?.message).toMatch(
+      /2 row\(s\).*3 Checkpoint/,
+    );
+    expect(refusal(new Uint8Array())?.message).toMatch(/0 row\(s\)/);
+    expect(refusal(good.subarray(0, 50))?.message).toMatch(
+      /50 byte\(s\), not a whole number/,
+    );
+
+    const reordered = new Uint8Array([
+      ...good.subarray(20, 40),
+      ...good.subarray(0, 20),
+      ...good.subarray(40),
+    ]);
+    expect(refusal(reordered)?.message).toMatch(/row 0 /);
+  });
+
+  it("names the first row that differs, in any field of any row", () => {
+    const good = encodeCheckpointIndex(deriveCheckpointIndex(LOG));
+    // One byte of each field: the ordinal of a middle row, the seq and the
+    // top byte of the offset of the last row (a reader of fewer than 64 bits
+    // misses that one), and the offset of the first row.
     for (const [at, row] of [
       [CHECKPOINT_ROW_LEN * 1 + 0, 1],
       [CHECKPOINT_ROW_LEN * 2 + 4, 2],
       [CHECKPOINT_ROW_LEN * 0 + 12, 0],
       [CHECKPOINT_ROW_LEN * 2 + 19, 2],
     ]) {
-      const edited = chk.slice();
+      const edited = good.slice();
       edited[at] ^= 0x01;
-      expect(refused(edited).message, `byte ${at}`).toMatch(
-        new RegExp(`\\brow ${row}\\b`),
+      expect(refusal(edited)?.message, `byte ${at}`).toMatch(
+        new RegExp(`\\brow ${row} is `),
       );
     }
-  });
-
-  it("refuses reordered rows, naming the first row out of place", () => {
-    const { chk } = stored();
-    const swapped = concat(
-      chk.subarray(CHECKPOINT_ROW_LEN, 2 * CHECKPOINT_ROW_LEN),
-      chk.subarray(0, CHECKPOINT_ROW_LEN),
-      chk.subarray(2 * CHECKPOINT_ROW_LEN),
-    );
-    expect(refused(swapped).message).toMatch(/\brow 0\b/);
-  });
-
-  it("refuses an index extended, shortened or cut mid-row", () => {
-    const { chk } = stored();
-    const last = chk.subarray(chk.length - CHECKPOINT_ROW_LEN);
-    refused(concat(chk, last));
-    refused(chk.subarray(0, chk.length - CHECKPOINT_ROW_LEN));
-    refused(chk.subarray(0, chk.length - 1));
-    refused(concat(chk, Uint8Array.of(0)));
-    refused(new Uint8Array(0));
-    refused(chk.subarray(0, CHECKPOINT_ROW_LEN), plain());
   });
 });

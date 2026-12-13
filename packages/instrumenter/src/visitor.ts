@@ -786,29 +786,46 @@ export class LineColMapper {
    * subtracted from span offsets before resolving to line/col.
    */
   private baseOffset: number;
+  /**
+   * The source's length in UTF-8 bytes, the unit of SWC's spans: the last
+   * position `resolve` maps. Span ends are exclusive, so a span that closes
+   * the file ends there.
+   */
+  private sourceLength: number;
 
   constructor(source: string, baseOffset: number = 1) {
     this.baseOffset = baseOffset;
+    // SWC's spans count the bytes of the UTF-8 text it parsed, so the line
+    // starts count UTF-8 bytes too, and a resolved column is a byte offset
+    // within its line, the unit of the manifest's line-length tables
+    // (`computeLineLengths`). JavaScript string indices count UTF-16 code
+    // units instead, which would misplace every position after the first
+    // character that is longer in UTF-8. The source is encoded as it reaches
+    // SWC (an unpaired surrogate becomes U+FFFD), and a 0x0A byte is always
+    // a line feed: UTF-8 uses no byte below 0x80 inside a multi-byte
+    // character (https://www.rfc-editor.org/rfc/rfc3629#section-3).
+    const bytes = Buffer.from(source, "utf-8");
+    // Positions are bytes, so the last position is the source's byte length.
+    this.sourceLength = bytes.length;
     this.lineStarts = [0];
-    for (let i = 0; i < source.length; i++) {
-      if (source[i] === "\n") {
+    for (let i = 0; i < bytes.length; i++) {
+      if (bytes[i] === 0x0a /* '\n' */) {
         this.lineStarts.push(i + 1);
       }
     }
   }
 
   /**
-   * Convert a SWC span offset (global) to { line, col } (both 1-based).
-   * The line is 1-based, col is 0-based.
+   * Convert a SWC span offset (global) to { line, col }: the line is
+   * 1-based, the column 0-based and counts UTF-8 bytes.
    */
   resolve(offset: number): { line: number; col: number } {
     // Subtract the base offset to get a 0-based position within the source
     const pos = offset - this.baseOffset;
-    // Clamp to valid range
-    const clampedPos = Math.max(
-      0,
-      Math.min(pos, this.lineStarts[this.lineStarts.length - 1] || 0),
-    );
+    // Clamp to the source, its end included. Not to the start of its last
+    // line: that put every position on a last line without a line break
+    // (a minified bundle's only line) at column 0.
+    const clampedPos = Math.max(0, Math.min(pos, this.sourceLength));
     // Binary search for the line
     let lo = 0;
     let hi = this.lineStarts.length - 1;

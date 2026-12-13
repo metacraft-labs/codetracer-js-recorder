@@ -28,6 +28,15 @@ To run the benchmark, if available:
 npm run bench
 ```
 
+`repro.nim` is the Repro recipe of the same build: `repro build` builds its
+`default` collection and must leave what `just build` leaves, and `repro test`
+runs its `test` collection and must run what `just test` runs (plus the
+codetracer test binaries and ct-print the Vitest suite needs, which it builds
+itself). A step added to the Justfile, a workspace added to `package.json` or
+an edge changed in `repro.nim` must keep the two in step;
+`just verify-repro-graph` (`tests/verify-repro-graph-equivalence.mjs`) checks
+it against this host's `repro graph` and names each difference.
+
 # Codebase structure
 
 This is a monorepo managed with npm workspaces:
@@ -42,6 +51,16 @@ This is a monorepo managed with npm workspaces:
   (the post-bundle replay build). `bundle-manifest` writes `ct-bundle.json` and
   prints the build hash (`packages/boundary-shim/src/bundle-manifest.ts`).
   Pinned by `tests/integration/deterministic-instrumentation.test.ts`.
+  It is also the package the npm channel publishes: `just build-package npm`
+  packs it into `dist/` (`scripts/npm-package.mjs`), `just verify-package npm`
+  checks that tarball against `npm pack --dry-run` of it and fails on a private
+  package or one without the bin, and `publish-npm.yml` publishes the tarball
+  it verified, only after `npm-package.mjs installable` passes (today it
+  fails: the CLI depends on private workspace packages). Never the repository
+  root, the private workspace root; and never
+  `npm publish --dry-run` or `npm publish --workspace` as the check, since
+  neither fails on a private package. Pinned by
+  `tests/packaging/npm-channel.test.ts`.
 * `packages/{esbuild,rollup,webpack,vite}-plugin` — bundler plugins. Each numbers
   every module in the merged manifest (`ManifestAccumulator`, see below) and
   emits `codetracer.manifest.json` and a source map; the real bundlers (root
@@ -107,8 +126,12 @@ This is a monorepo managed with npm workspaces:
   shim uses it when installed with `boundary-shim --ingest <url>` and imports
   it by its subpath (`@codetracer/runtime-browser/dist/batch-transport.js`)
   so the shim bundle carries no `__ct` runtime; cooperating frameworks can
-  use it the same way. Every platform function it calls is a captured
-  original, or its timers and requests would be recorded as the page's.
+  use it the same way, in async code too: it is deliberately not a thenable
+  (no member of it, private or not, is named `then`), so an async function
+  can return it and a caller can `await` it (pinned by
+  `tests/browser/batch-transport.test.ts`). Every platform function it
+  calls is a captured original, or its timers and requests would be
+  recorded as the page's.
   Without `--ingest` the shim keeps its log in the page (`log()`), which is
   what the replay and shim tests read. Pinned by
   `tests/boundary/transport.test.ts` against a local stub ingest
@@ -159,7 +182,18 @@ This is a monorepo managed with npm workspaces:
   compares a URL with `<scrubbed>` as a wildcard (`urlMatches` in `scrub.ts`)
   and an error by its template. An undeclared free-text field is sensitive,
   so a test page that shows what was typed must mark the field
-  `data-ct-public`. An input event's field is found through shadow trees
+  `data-ct-public`. An `input` is classified by the type the browser
+  renders it as (the platform's own `type` getter, captured before page
+  code; HTML's rule on the attribute, `inputTypeOf`, where it is missing),
+  never by the attribute's text read another way (trimmed, or folded beyond
+  ASCII), and one whose `type` the browser does not render as written and
+  that may be a credential field (`ambiguousInputType`: not written as a
+  keyword, or a secret's word in its type, `autocomplete`, `name` or `id`)
+  is sensitive whatever the page declares; pinned by
+  `tests/browser/sensitive-input-types.test.ts` and
+  `tests/boundary/sensitive-input-types.test.ts`, each with falsifiers
+  (`tests/browser/input-type-mutations.ts`). An input event's field is
+  found through shadow trees
   (`eventField`: the composed path, the roots `attachShadow` made, and a
   fail-closed rule for a tree the shim cannot see into, `textEventMaskedAt`:
   a closed root the HTML parser attaches is invisible to scripts, so a
@@ -354,7 +388,7 @@ touch:
 1. `packages/runtime/src/runtime.ts` — the real library, used when a program
    embeds the recorder itself (bundler plugins, `startRecording`).
 2. `packages/cli/src/record-cmd.ts` `generateRunner()` — a hand-inlined
-   duplicate emitted as `__ct_runner.js`. **This is what `record` actually
+   duplicate emitted as `__ct_runner.cjs`. **This is what `record` actually
    runs**, so a fix applied only to (1) will not show up in a recorded trace.
    It must stay dependency-free CommonJS, which is why it is duplicated rather
    than imported; constants shared with (1) are imported at *generation* time so
