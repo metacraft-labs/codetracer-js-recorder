@@ -341,33 +341,53 @@ describe("boundary-format stream prefix and frame length", () => {
 
 describe("boundary-format refusal offsets", () => {
   it("reports every refusal at the offset of the frame it is about", () => {
-    // The oracle: a refusal vector is its base with one edit, so the frame
-    // the refusal is about is the base's frame that holds the first byte
-    // that differs. An edit inside the stream prefix is about the prefix
-    // (the magic at 0, the version byte at 4), and a byte past the base's
-    // End is about the position right after it.
+    // The vectors record each refusal's code, not its offset, so the offset
+    // expected here is derived, from an assumption about the refusal
+    // vectors: each is a valid vector, its base, with an edit, and is
+    // refused in the first part of the base it differs from: the magic
+    // (refused at 0), the version byte (at 4), a frame (at its start) or
+    // the point right after the End (at the End's end). Up to that part
+    // the vector is the base, which decodes. The edit may run past that
+    // part (`header_not_first` swaps the first two frames); what is
+    // assumed is that the decoder refuses the vector there, not at a later
+    // frame. A vector made another way (an edit whose first changed frame
+    // still decodes, refused only further on) fails with a message naming
+    // the assumption: then the derived offset is wrong, not the decoder.
+    const assumption =
+      "the offset oracle assumes a refusal vector is refused in the first part of its valid base that it differs from (the magic, the version byte, a frame, or the point after the End)";
     const vectors = sharedVectors();
     let checked = 0;
     for (const v of vectors.filter((x) => x.class === "refusal")) {
       const base = vectors.find((b) => b.name === v.base);
-      expect(base, `${v.name}'s base`).toBeDefined();
-      const starts = decodeLog(base!.data).offsets;
-      let diff = 0;
-      while (diff < base!.data.length && base!.data[diff] === v.data[diff]) {
-        diff++;
+      expect(base?.class, `${v.name}'s base; ${assumption}`).toBe("valid");
+      const was = base!.data;
+      let first = 0;
+      while (
+        first < was.length &&
+        first < v.data.length &&
+        was[first] === v.data[first]
+      ) {
+        first++;
       }
-      const offset =
-        diff < 4
-          ? 0
-          : diff === 4
-            ? 4
-            : diff >= base!.data.length
-              ? base!.data.length
-              : Math.max(...starts.filter((s) => s <= diff));
+      // The parts of the base, as [start, end): the magic, the version
+      // byte, each frame, and the empty point after the End.
+      const starts = decodeLog(was).offsets;
+      const parts: [number, number][] = [
+        [0, 4],
+        [4, 5],
+        ...starts.map((s, i): [number, number] => [
+          s,
+          starts[i + 1] ?? was.length,
+        ]),
+        [was.length, was.length],
+      ];
+      const [start] = parts.find(
+        ([s, e]) => s <= first && (first < e || (s === e && first === e)),
+      )!;
       expect(
         refusal(() => decodeLog(v.data)),
-        v.name,
-      ).toEqual({ code: v.want.error, offset });
+        `${v.name} first differs from ${base!.name} at byte ${first}, in its part at ${start}; ${assumption}`,
+      ).toEqual({ code: v.want.error, offset: start });
       checked++;
     }
     // Vacuity guard: the shared refusal set, not a stub of it.
