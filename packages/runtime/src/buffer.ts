@@ -218,6 +218,30 @@ export interface EventAttachments {
  *   buf.push(EVENT_STEP, siteId);
  *   // ... when full, flush callback fires automatically
  */
+/**
+ * The typed array constructors the buffer copies a batch with, captured
+ * when the runtime loads: a flush runs inside the program, which can
+ * replace the global ones, and `%TypedArray%.prototype.slice` with them.
+ */
+const Uint8ArrayOf = Uint8Array;
+const Uint32ArrayOf = Uint32Array;
+
+/**
+ * The first `length` elements of `source`, in a new array made by
+ * `Constructor`: an element-by-element copy, which calls no method of the
+ * arrays (`slice` would, and would look up the array's `constructor` and
+ * its `Symbol.species`, which the program can replace).
+ */
+function copyPrefix<T extends Uint8Array | Uint32Array>(
+  source: T,
+  length: number,
+  Constructor: new (length: number) => T,
+): T {
+  const copy = new Constructor(length);
+  for (let i = 0; i < length; i++) copy[i] = source[i];
+  return copy;
+}
+
 export class EventBuffer {
   /** Configurable capacity (default 4096). */
   readonly capacity: number;
@@ -281,15 +305,22 @@ export class EventBuffer {
     this.ids[idx] = id;
     this._length = idx + 1;
 
+    // Index assignment, not `push`, here and below: an event is queued
+    // inside the program, which can replace `Array.prototype.push`. A
+    // literal defines its properties, so no setter the program put on
+    // `Object.prototype` is found either.
     if (attachments !== undefined) {
       if (attachments.value !== undefined) {
-        this._values.push({ eventIndex: idx, ...attachments.value });
+        const values = this._values;
+        values[values.length] = { eventIndex: idx, ...attachments.value };
       }
       if (attachments.write !== undefined) {
-        this._writes.push({ eventIndex: idx, ...attachments.write });
+        const writes = this._writes;
+        writes[writes.length] = { eventIndex: idx, ...attachments.write };
       }
       if (attachments.marker !== undefined) {
-        this._markers.push({ eventIndex: idx, ...attachments.marker });
+        const markers = this._markers;
+        markers[markers.length] = { eventIndex: idx, ...attachments.marker };
       }
     }
 
@@ -307,7 +338,7 @@ export class EventBuffer {
    * capacity. Retained for callers outside this package.
    */
   pushValue(entry: ValueEntry): void {
-    this._values.push(entry);
+    this._values[this._values.length] = entry;
   }
 
   /**
@@ -316,7 +347,7 @@ export class EventBuffer {
    * Same caveat as {@link pushValue} — prefer {@link push}.
    */
   pushWrite(entry: WriteEntry): void {
-    this._writes.push(entry);
+    this._writes[this._writes.length] = entry;
   }
 
   /**
@@ -325,7 +356,7 @@ export class EventBuffer {
    * Same caveat as {@link pushValue} — prefer {@link push}.
    */
   pushMarker(entry: MarkerEntry): void {
-    this._markers.push(entry);
+    this._markers[this._markers.length] = entry;
   }
 
   /**
@@ -341,15 +372,16 @@ export class EventBuffer {
     if (this._length === 0) return;
 
     const batch: EventBatch = {
-      eventKinds: this.eventKinds.slice(0, this._length),
-      ids: this.ids.slice(0, this._length),
+      eventKinds: copyPrefix(this.eventKinds, this._length, Uint8ArrayOf),
+      ids: copyPrefix(this.ids, this._length, Uint32ArrayOf),
       length: this._length,
       values: this._values,
       writes: this._writes,
       markers: this._markers,
     };
 
-    this.flushedBatches.push(batch);
+    const flushed = this.flushedBatches;
+    flushed[flushed.length] = batch;
 
     if (this._onFlush) {
       this._onFlush(batch);

@@ -420,7 +420,13 @@ refer to nothing outside its own body (globals aside);
 are checked by `tests/runtime/value-encoder-copies.test.ts`; edit the original
 and copy it. The `instrument --browser` stub sends objects as
 `[object]` and follows the same rules for what it does read (a function's
-name, the built-ins it encodes primitives with). Pinned by
+name, the built-ins it encodes primitives with). The event path around the
+encoder (queueing an event, checking its async context, flushing the buffer,
+writing the batch as JSON) runs inside the program too, so it also calls only
+built-ins captured at load, with literals, index assignment and string
+concatenation in place of `push`, `new Array`, `slice`, `map` and `join`; the
+captured `JSON.stringify` still finds a `toJSON` the program puts on
+`Object.prototype`. Pinned by
 `tests/values/capture-runs-no-program-code.test.ts` and
 `tests/cli/browser-runtime-stub.test.ts`.
 

@@ -363,6 +363,19 @@ var addon = require(${esc(opts.addonPath)});
 var fs = require("fs");
 var async_hooks = require("async_hooks");
 
+// The built-ins the event path calls outside the encoder (queueing an
+// event, checking its async context, flushing the buffer, writing its
+// values as JSON), captured now, before the program loads: the path runs
+// inside the program, which can replace the global ones, and the
+// executionAsyncId of async_hooks's exports. A captured JSON.stringify
+// still looks up a toJSON method on each object it writes.
+var __ctJsonStringify = JSON.stringify;
+var __ctObjectIs = Object.is;
+var __ctCreateObject = Object.create;
+var __ctExecutionAsyncId = async_hooks.executionAsyncId;
+var __ctUint8Array = Uint8Array;
+var __ctUint32Array = Uint32Array;
+
 // Read the manifest
 var manifestJson = fs.readFileSync(${esc(opts.manifestPath)}, "utf-8");
 var manifest = JSON.parse(manifestJson);
@@ -444,9 +457,19 @@ function _ctStringifyNanos(value) {
 // writes -0 as 0, so a recorded -0 is sent as the string "-0", which the
 // addon decodes back to a Float of -0.0.
 function stringifyBatchJson(data) {
-  return JSON.stringify(data, function (_key, v) {
-    return typeof v === "number" && Object.is(v, -0) ? "-0" : v;
+  return __ctJsonStringify(data, function (_key, v) {
+    return typeof v === "number" && __ctObjectIs(v, -0) ? "-0" : v;
   });
+}
+
+// The first length elements of source, in a new array made by Ctor:
+// copyPrefix() in packages/runtime/src/buffer.ts. Element by element,
+// because slice() is a method the program can replace, and looks up the
+// array's constructor and its Symbol.species.
+function copyPrefix(source, length, Ctor) {
+  var copy = new Ctor(length);
+  for (var i = 0; i < length; i++) copy[i] = source[i];
+  return copy;
 }
 
 function flushBuffer() {
@@ -454,8 +477,15 @@ function flushBuffer() {
   try {
     var valuesJson = valueEntries.length > 0 ? stringifyBatchJson(valueEntries) : "[]";
     var writesJson = writeEntries.length > 0 ? stringifyBatchJson(writeEntries) : "[]";
-    var markersJson = markerEntries.length > 0 ? JSON.stringify(markerEntries) : "[]";
-    addon.appendEvents(handle, eventKinds.slice(0, bufLen), ids.slice(0, bufLen), valuesJson, writesJson, markersJson);
+    var markersJson = markerEntries.length > 0 ? __ctJsonStringify(markerEntries) : "[]";
+    addon.appendEvents(
+      handle,
+      copyPrefix(eventKinds, bufLen, __ctUint8Array),
+      copyPrefix(ids, bufLen, __ctUint32Array),
+      valuesJson,
+      writesJson,
+      markersJson,
+    );
   } catch(e) {
     process.stderr.write("[codetracer] Warning: failed to append events: " + e + "\\n");
   }
@@ -472,14 +502,19 @@ function flushBuffer() {
 // written, so a follow-up push would land the entry in the next (empty)
 // window under a stale index — silently losing the values for one event
 // out of every BUFFER_CAPACITY.
+//
+// Each entry is a literal that defines eventIndex, and goes in by index
+// assignment: an assignment of eventIndex to the caller's object would find
+// a setter the program put on Object.prototype, and the program can replace
+// Array.prototype.push (EventBuffer.push in packages/runtime/src/buffer.ts).
 function pushEvent(kind, id, value, write, marker) {
   var idx = bufLen;
   eventKinds[idx] = kind;
   ids[idx] = id;
   bufLen = idx + 1;
-  if (value !== undefined) { value.eventIndex = idx; valueEntries.push(value); }
-  if (write !== undefined) { write.eventIndex = idx; writeEntries.push(write); }
-  if (marker !== undefined) { marker.eventIndex = idx; markerEntries.push(marker); }
+  if (value !== undefined) valueEntries[valueEntries.length] = { eventIndex: idx, ...value };
+  if (write !== undefined) writeEntries[writeEntries.length] = { eventIndex: idx, ...write };
+  if (marker !== undefined) markerEntries[markerEntries.length] = { eventIndex: idx, ...marker };
   if (bufLen >= BUFFER_CAPACITY) {
     flushBuffer();
   }
@@ -491,17 +526,19 @@ function pushEvent(kind, id, value, write, marker) {
 var _asyncHook = async_hooks.createHook({ init: function() {} });
 _asyncHook.enable();
 
-var _knownContexts = {};
+// Without a prototype: a context id read from an ordinary object would
+// be looked up on Object.prototype, where the program can define it.
+var _knownContexts = __ctCreateObject(null);
 var _lastCtxId = 0;
 
 // Initialize with the current context
-var _initialCtxId = async_hooks.executionAsyncId();
+var _initialCtxId = __ctExecutionAsyncId();
 _knownContexts[_initialCtxId] = true;
 pushEvent(4, _initialCtxId); // EVENT_THREAD_START
 _lastCtxId = _initialCtxId;
 
 function checkAsyncContext() {
-  var ctxId = async_hooks.executionAsyncId();
+  var ctxId = __ctExecutionAsyncId();
   if (ctxId !== _lastCtxId) {
     if (!_knownContexts[ctxId]) {
       _knownContexts[ctxId] = true;
@@ -527,7 +564,8 @@ globalThis.__ct = {
       if (locals !== undefined && locals.length > 0) {
         // The step is one event: its locals share one node budget.
         var options = { maxSize: STEP_LOCALS_MAX_SIZE, budget: __ctValueEncoder.createBudget() };
-        encodedLocals = new Array(locals.length);
+        // A literal, not new Array(n): the program can replace Array.
+        encodedLocals = [];
         for (var i = 0; i < locals.length; i++) {
           encodedLocals[i] = encodeValue(locals[i], options);
         }
@@ -591,7 +629,7 @@ globalThis.__ct = {
     try {
       checkAsyncContext();
       flushBuffer();
-      return addon.spanOpen(handle, "web-request", String(label), JSON.stringify(metadata || []));
+      return addon.spanOpen(handle, "web-request", String(label), __ctJsonStringify(metadata || []));
     } catch(e) {
       return 0;
     }
@@ -601,7 +639,7 @@ globalThis.__ct = {
     try {
       checkAsyncContext();
       flushBuffer();
-      addon.spanClose(handle, spanId, status, JSON.stringify(metadata || []));
+      addon.spanClose(handle, spanId, status, __ctJsonStringify(metadata || []));
     } catch(e) {}
   },
   // M25 correlation marker.  Event type 8 = EVENT_MARKER.  The user's

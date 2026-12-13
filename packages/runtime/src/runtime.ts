@@ -151,6 +151,17 @@ export function numberTypeKind(value: number): "Int" | "Float" {
 }
 
 /**
+ * The built-ins the event path calls outside the encoder (queueing an
+ * event, flushing the buffer, writing its values as JSON), captured when
+ * the runtime loads: the path runs inside the program, which can replace
+ * the global ones (see `value-encoder.ts`). Calling a captured `JSON.stringify`
+ * still looks up a `toJSON` method on each object it writes, which the
+ * program could define on `Object.prototype`.
+ */
+const jsonStringify = JSON.stringify;
+const objectIs = Object.is;
+
+/**
  * `JSON.stringify` for the batches handed to the native addon, keeping the
  * sign of negative zero.
  *
@@ -162,8 +173,8 @@ export function numberTypeKind(value: number): "Int" | "Float" {
  * recorded value can be `-0`: the batches' indices and ids are counters.
  */
 export function stringifyBatchJson(data: unknown): string {
-  return JSON.stringify(data, (_key, v: unknown) =>
-    typeof v === "number" && Object.is(v, -0) ? "-0" : v,
+  return jsonStringify(data, (_key, v: unknown) =>
+    typeof v === "number" && objectIs(v, -0) ? "-0" : v,
   );
 }
 
@@ -637,7 +648,9 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
             maxSize: stepLocalsEncodeOptions.maxSize,
             budget: valueEncoder.createBudget(),
           };
-          encoded = new Array(locals.length);
+          // Index assignment into a literal, not `new Array(n)`: the
+          // program can replace the global `Array`.
+          encoded = [];
           for (let i = 0; i < locals.length; i++) {
             encoded[i] = encodeValue(locals[i], options);
           }
@@ -962,7 +975,7 @@ export function startRecording(
         const writesJson =
           batch.writes.length > 0 ? stringifyBatchJson(batch.writes) : "[]";
         const markersJson =
-          batch.markers.length > 0 ? JSON.stringify(batch.markers) : "[]";
+          batch.markers.length > 0 ? jsonStringify(batch.markers) : "[]";
         addon.appendEvents(
           handle,
           batch.eventKinds,

@@ -25,6 +25,17 @@ import type { EventBuffer } from "./buffer.js";
 import { EVENT_THREAD_START, EVENT_THREAD_SWITCH } from "./buffer.js";
 
 /**
+ * What the context check calls on every event, captured when the runtime
+ * loads: it runs inside the program, which can replace
+ * `require("node:async_hooks").executionAsyncId` (a module's exports are
+ * an ordinary object) and `Set.prototype.has` and `add`.
+ */
+const currentAsyncId = executionAsyncId;
+const apply = Reflect.apply;
+const setHas = Set.prototype.has;
+const setAdd = Set.prototype.add;
+
+/**
  * Async context tracker.
  *
  * Tracks which async execution context is current and emits
@@ -64,8 +75,8 @@ export class AsyncContextTracker {
     });
     this._hook.enable();
 
-    const ctxId = executionAsyncId();
-    this._knownContexts.add(ctxId);
+    const ctxId = currentAsyncId();
+    apply(setAdd, this._knownContexts, [ctxId]);
     buffer.push(EVENT_THREAD_START, ctxId);
     this._lastCtxId = ctxId;
   }
@@ -106,10 +117,10 @@ export class AsyncContextTracker {
   checkContext(buffer: EventBuffer): void {
     if (!this._enabled) return;
 
-    const ctxId = executionAsyncId();
+    const ctxId = currentAsyncId();
     if (ctxId !== this._lastCtxId) {
-      if (!this._knownContexts.has(ctxId)) {
-        this._knownContexts.add(ctxId);
+      if (!apply(setHas, this._knownContexts, [ctxId])) {
+        apply(setAdd, this._knownContexts, [ctxId]);
         buffer.push(EVENT_THREAD_START, ctxId);
       }
       buffer.push(EVENT_THREAD_SWITCH, ctxId);

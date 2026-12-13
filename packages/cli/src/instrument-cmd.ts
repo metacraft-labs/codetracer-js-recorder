@@ -191,20 +191,24 @@ ${recorderVersionDeclaration()}
   } catch (e) {
     socket = null;
   }
+  // Queueing an event and sending the queue run inside the page, so they
+  // call no built-in the page can replace: index assignment, not push, and
+  // one line per event concatenated, not joined, each written by the
+  // JSON.stringify captured below.
   function enqueue(evt) {
     if (stopped) return;
-    queue.push(evt);
+    queue[queue.length] = evt;
     if (queue.length >= threshold) flush();
   }
   function flush() {
     if (!socket) { queue.length = 0; return; }
     if (socket.readyState !== 1) return;
     if (queue.length === 0) return;
-    var lines = [];
+    var lines = "";
     for (var i = 0; i < queue.length; i++) {
-      try { lines.push(JSON.stringify(queue[i])); } catch (e) {}
+      try { lines += jsonStringify(queue[i]) + "\\n"; } catch (e) {}
     }
-    try { socket.send(lines.join("\\n") + "\\n"); } catch (e) {}
+    try { socket.send(lines); } catch (e) {}
     queue.length = 0;
   }
   // Encoding a value runs none of the page's code: the built-ins it calls
@@ -221,6 +225,7 @@ ${recorderVersionDeclaration()}
   var numberIsFinite = Number.isFinite;
   var isSafeInteger = Number.isSafeInteger;
   var objectIs = Object.is;
+  var jsonStringify = JSON.stringify;
   var VALUE_KEY = ["value"];
   var STRING_PREFIX = [0, 1000];
   // The nodes one event may encode, as in the other runtimes
@@ -270,7 +275,7 @@ ${recorderVersionDeclaration()}
   var sessionArgs = [];
   if (Array.isArray(globalThis.__codetracer_args)) {
     for (var a = 0; a < globalThis.__codetracer_args.length; a++) {
-      sessionArgs.push(String(globalThis.__codetracer_args[a]));
+      sessionArgs[a] = String(globalThis.__codetracer_args[a]);
     }
   }
   enqueue({ kind: "SessionStart", program: program, args: sessionArgs });

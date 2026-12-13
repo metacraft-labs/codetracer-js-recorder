@@ -21,19 +21,27 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 
 import {
+  createRuntime,
   createValueEncoder as createInNode,
   encodeValue as encodeInNode,
+  stringifyBatchJson,
 } from "@codetracer/runtime";
 import type {
   EncodedValue,
+  EventBatch,
   ValueEncodeOptions,
   ValueEncoder,
 } from "@codetracer/runtime";
-import { encodeValue as encodeInBrowser } from "../../packages/runtime-browser/src/index.js";
+import {
+  createBrowserRuntime,
+  encodeValue as encodeInBrowser,
+  type BrowserTransport,
+} from "../../packages/runtime-browser/src/index.js";
 import { createValueEncoder as createInBrowser } from "../../packages/runtime-browser/src/value-encoder.js";
 import { record, traceDirOf } from "../helpers/cli.js";
 import {
@@ -592,10 +600,20 @@ function countingHandler(count: (name: string) => void): ProxyHandler<object> {
  * calls the encoder made, or call the wrappers they install.
  */
 const apply = Reflect.apply;
+const construct = Reflect.construct;
 const getOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 const defineProperty = Reflect.defineProperty;
 const deleteProperty = Reflect.deleteProperty;
+const setPrototypeOf = Reflect.setPrototypeOf;
 const ordinaryHasInstance = Function.prototype[Symbol.hasInstance];
+/**
+ * `node:async_hooks` as CommonJS sees it: the object the runtime package
+ * calls `executionAsyncId` on, which a program can change as it can change
+ * any module's exports (an ES module namespace cannot be).
+ */
+const asyncHooksExports = createRequire(import.meta.url)(
+  "node:async_hooks",
+) as object;
 
 /**
  * Run `body` with the built-ins an encoder could read values with replaced
@@ -635,9 +653,35 @@ function withReplacedBuiltIns<T>(
     defineProperty(owner, key, replacement);
     restore[restore.length] = () => defineProperty(owner, key, descriptor);
   }
+  /**
+   * Replace the global constructor `key` (`Array`, `Uint8Array`): what
+   * `new Array(n)` finds. The replacement constructs what the original
+   * does and inherits its static methods.
+   */
+  function wrapConstructor(key: string): void {
+    const descriptor = getOwnPropertyDescriptor(globalThis, key);
+    if (descriptor === undefined || typeof descriptor.value !== "function") {
+      return;
+    }
+    const original = descriptor.value as new (...a: unknown[]) => object;
+    const name = `globalThis.${key}`;
+    const replacement = function (this: unknown, ...args: unknown[]): unknown {
+      count(name);
+      return new.target === undefined
+        ? apply(original as unknown as (...a: unknown[]) => unknown, this, args)
+        : construct(original, args, new.target);
+    };
+    defineProperty(replacement, "prototype", { value: original.prototype });
+    setPrototypeOf(replacement, original);
+    defineProperty(globalThis, key, { ...descriptor, value: replacement });
+    restore[restore.length] = () => defineProperty(globalThis, key, descriptor);
+  }
   const mapIterator = Object.getPrototypeOf(new Map().entries()) as object;
   const setIterator = Object.getPrototypeOf(new Set().values()) as object;
   const arrayIterator = Object.getPrototypeOf([][Symbol.iterator]()) as object;
+  const typedArrayPrototype = Object.getPrototypeOf(
+    Uint8Array.prototype,
+  ) as object;
   const replaced: Array<[object, string, PropertyKey[]]> = [
     [
       Map.prototype,
@@ -656,7 +700,16 @@ function withReplacedBuiltIns<T>(
     [
       Set.prototype,
       "Set.prototype",
-      ["entries", "forEach", "keys", "values", "has", "size", Symbol.iterator],
+      [
+        "entries",
+        "forEach",
+        "keys",
+        "values",
+        "has",
+        "add",
+        "size",
+        Symbol.iterator,
+      ],
     ],
     [mapIterator, "%MapIteratorPrototype%", ["next"]],
     [setIterator, "%SetIteratorPrototype%", ["next"]],
@@ -664,8 +717,16 @@ function withReplacedBuiltIns<T>(
     [
       Array.prototype,
       "Array.prototype",
-      ["push", "slice", "map", Symbol.iterator],
+      ["push", "slice", "map", "join", "concat", Symbol.iterator],
     ],
+    [
+      typedArrayPrototype,
+      "%TypedArray%.prototype",
+      ["slice", "subarray", "length", Symbol.toStringTag],
+    ],
+    [JSON, "JSON", ["stringify"]],
+    [Function.prototype, "Function.prototype", ["call", "apply", "bind"]],
+    [asyncHooksExports, "async_hooks", ["executionAsyncId"]],
     [String.prototype, "String.prototype", ["slice", "substring", "toString"]],
     [
       Date.prototype,
@@ -709,11 +770,102 @@ function withReplacedBuiltIns<T>(
         wrap(replaced[r][0], replaced[r][1], keys[k]);
       }
     }
+    // Last: the loops above find `Array` and its kin through the globals.
+    const globalConstructors = ["Array", "Uint8Array", "Uint32Array"];
+    for (let c = 0; c < globalConstructors.length; c++) {
+      wrapConstructor(globalConstructors[c]);
+    }
     return body();
   } finally {
     for (let i = restore.length - 1; i >= 0; i--) restore[i]();
   }
 }
+
+describe("the event path outside the encoder calls no built-in the program replaced", () => {
+  // Capture does not end at the encoder: each event is queued, the queue
+  // is flushed and its values are written as JSON. That path runs inside
+  // the program too, so it calls only built-ins the runtime captured when
+  // it loaded (and literals, index assignment and string concatenation,
+  // which call none).
+
+  it("the runtime package: step, enter, ret, write, a flush and the batch's JSON", () => {
+    const { calls, count } = counter();
+    const batches: EventBatch[] = [];
+    const runtime = createRuntime({
+      skipProcessHooks: true,
+      onFlush: (batch) => {
+        batches[batches.length] = batch;
+      },
+    });
+    // Its context check runs on every event once tracking is on.
+    runtime.enableAsyncTracking();
+    // Made before the replacement: `new Map(entries)` iterates its array.
+    const map = new Map([["k", 1]]);
+    let valuesJson = "";
+    try {
+      withReplacedBuiltIns(count, () => {
+        runtime.step(1, [{ a: 1 }, [1, 2]]);
+        runtime.enter(2, [1, "x"] as unknown as IArguments);
+        runtime.ret(2, -0);
+        runtime.write(3, map);
+        runtime.flush();
+        valuesJson = stringifyBatchJson(batches[0].values);
+      });
+    } finally {
+      runtime.disableAsyncTracking();
+    }
+    expect(calls, "replaced built-ins the event path called").toEqual({});
+    // Control: the one batch holds the thread start and the four events,
+    // with their values, and its JSON keeps the sign of -0.
+    expect(batches).toHaveLength(1);
+    expect(Array.from(batches[0].eventKinds)).toHaveLength(5);
+    const values = JSON.parse(valuesJson) as Array<Record<string, unknown>>;
+    expect(values.map((v) => v.eventIndex)).toEqual([1, 2, 3, 4]);
+    expect(values[2].returnValue).toEqual({ value: "-0", typeKind: "Float" });
+  });
+
+  it("the browser runtime: step, enter, ret, write and a flush", () => {
+    const { calls, count } = counter();
+    const sent: string[] = [];
+    const transport: BrowserTransport = {
+      readyState: 1,
+      send(payload: string): void {
+        sent[sent.length] = payload;
+      },
+      close(): void {},
+    };
+    // A flush deadline, so the first event of a batch arms its timer.
+    const runtime = createBrowserRuntime({
+      transportFactory: () => transport,
+      flushIntervalMs: 60_000,
+    });
+    // The session's opening events leave first, outside the replacement.
+    runtime.flush();
+    // Made before the replacement: `new Map(entries)` iterates its array.
+    const map = new Map([["k", 1]]);
+    withReplacedBuiltIns(count, () => {
+      runtime.step(1);
+      runtime.enter(2, [1, "x"]);
+      runtime.ret(2, 5);
+      runtime.write(3, map);
+      runtime.flush();
+    });
+    expect(calls, "replaced built-ins the event path called").toEqual({});
+    // Control: the second frame holds the four events, a line each.
+    expect(sent).toHaveLength(2);
+    expect(sent[1].endsWith("\n")).toBe(true);
+    const events = sent[1]
+      .split("\n")
+      .filter((line) => line !== "")
+      .map((line) => JSON.parse(line) as { kind: string });
+    expect(events.map((e) => e.kind)).toEqual([
+      "Step",
+      "Call",
+      "Return",
+      "Assignment",
+    ]);
+  });
+});
 
 /**
  * The runner `record` generates, recorded end to end: the program counts
@@ -906,5 +1058,120 @@ describe("the runner record generates runs no program code while capturing", () 
         { typeKind: "String", value: "y".repeat(1000) },
       ],
     });
+  });
+});
+
+/**
+ * A program that replaces the built-ins the runner's event path could call
+ * (queueing an event, checking its async context, flushing the buffer and
+ * writing its values as JSON), plus an `eventIndex` accessor on
+ * `Object.prototype` that an assignment to an entry would find, and then
+ * makes enough events for the runner to flush while they are replaced.
+ *
+ * Its wrappers are made with the Function constructor, so they are not
+ * instrumented: an instrumented wrapper would report its own call to the
+ * runner, which would call it again. They count only the outermost call
+ * (`state.inside`) for the same reason: `count` is instrumented.
+ */
+const EVENT_PATH_PROGRAM = `"use strict";
+const calls = Object.create(null);
+function count(name) { calls[name] = (calls[name] || 0) + 1; }
+const state = { inside: false };
+const makeWrapper = new Function("count", "state", "original", "name",
+  "return function () {" +
+  "  if (!state.inside) { state.inside = true; try { count(name); } finally { state.inside = false; } }" +
+  "  return new.target === undefined" +
+  "    ? Reflect.apply(original, this, arguments)" +
+  "    : Reflect.construct(original, arguments, new.target);" +
+  "};");
+const makeAccessor = new Function("count", "state",
+  "function touched() {" +
+  "  if (!state.inside) { state.inside = true; try { count('Object.prototype.eventIndex'); } finally { state.inside = false; } }" +
+  "}" +
+  "return {" +
+  "  configurable: true," +
+  "  get: function () { touched(); return undefined; }," +
+  "  set: function (v) {" +
+  "    touched();" +
+  "    Object.defineProperty(this, 'eventIndex', { value: v, writable: true, enumerable: true, configurable: true });" +
+  "  }," +
+  "};");
+const targets = [
+  [Array.prototype, "Array.prototype", ["push", "map", "join", "slice", "concat", "forEach"]],
+  [JSON, "JSON", ["stringify"]],
+  [Object, "Object", ["is"]],
+  [Object.getPrototypeOf(Uint8Array.prototype), "%TypedArray%.prototype", ["slice", "subarray"]],
+  [require("async_hooks"), "async_hooks", ["executionAsyncId"]],
+  [Function.prototype, "Function.prototype", ["call", "apply", "bind"]],
+  [globalThis, "globalThis", ["Array", "Uint8Array", "Uint32Array"]],
+];
+const restore = [];
+for (let t = 0; t < targets.length; t++) {
+  const keys = targets[t][2];
+  for (let k = 0; k < keys.length; k++) {
+    const descriptor = Object.getOwnPropertyDescriptor(targets[t][0], keys[k]);
+    restore[restore.length] = [targets[t][0], keys[k], descriptor, targets[t][1] + "." + keys[k]];
+  }
+}
+function id(x) { return x; }
+let sink = 0;
+try {
+  Object.defineProperty(Object.prototype, "eventIndex", makeAccessor(count, state));
+  for (let r = 0; r < restore.length; r++) {
+    const original = restore[r][2].value;
+    const wrapper = makeWrapper(count, state, original, restore[r][3]);
+    if (original.prototype !== undefined) {
+      Object.defineProperty(wrapper, "prototype", { value: original.prototype });
+      Object.setPrototypeOf(wrapper, original);
+    }
+    Object.defineProperty(restore[r][0], restore[r][1],
+      Object.assign({}, restore[r][2], { value: wrapper }));
+  }
+  // Five events a call (a step, the call, the step of its return, the
+  // return and the assignment): more than the runner's 4096-event buffer.
+  for (let i = 0; i < 1500; i++) {
+    sink = id(i);
+  }
+} finally {
+  for (let r = restore.length - 1; r >= 0; r--) {
+    Object.defineProperty(restore[r][0], restore[r][1], restore[r][2]);
+  }
+  delete Object.prototype.eventIndex;
+}
+process.stdout.write("CALLS " + JSON.stringify(calls) + " SINK " + sink + "\\n");
+`;
+
+describe("the runner record generates calls no built-in the program replaced on its event path", () => {
+  let tmp: string;
+  let stdout: string;
+  let bundle: CtFullBundle;
+
+  beforeAll(async () => {
+    requireCtPrint();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ct-event-path-"));
+    fs.writeFileSync(path.join(tmp, "events.js"), EVENT_PATH_PROGRAM);
+    const recording = await record(["events.js", "-o", "out"], { cwd: tmp });
+    stdout = recording.stdout;
+    bundle = ctPrintFull(findCtFile(traceDirOf(recording)));
+  });
+
+  afterAll(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("calls none of them while it queues, checks contexts and flushes", () => {
+    const line = stdout.split("\n").find((l) => l.startsWith("CALLS "));
+    expect(line, stdout).toBeDefined();
+    const [, callsJson, sink] = /^CALLS (.*) SINK (\d+)$/.exec(line!)!;
+    expect(JSON.parse(callsJson)).toEqual({});
+    expect(sink).toBe("1499");
+  });
+
+  it("control: records every call the loop made, across the flush", () => {
+    let calls = 0;
+    for (const e of bundle.events) {
+      if (e.kind === "call_entry" && e.function === "id") calls++;
+    }
+    expect(calls).toBe(1500);
   });
 });

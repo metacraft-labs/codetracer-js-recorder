@@ -298,6 +298,47 @@ describe("stub_value_capture_runs_no_program_code", () => {
       { value: "Infinity", typeKind: "Raw" },
     ]);
   });
+
+  it("queues and sends its events through none of the built-ins the page replaced", () => {
+    const { page, sockets } = loadStub(stub);
+    // The queue and its frame: what the stub could push, join or
+    // stringify them with, and call its own functions through.
+    vm.runInContext(
+      `globalThis.calls = {};
+      function wrap(owner, ownerName, key) {
+        const original = owner[key];
+        owner[key] = function (...args) {
+          calls[ownerName + "." + key] = (calls[ownerName + "." + key] || 0) + 1;
+          return Reflect.apply(original, this, args);
+        };
+      }
+      wrap(Array.prototype, "Array.prototype", "push");
+      wrap(Array.prototype, "Array.prototype", "join");
+      wrap(Array.prototype, "Array.prototype", "map");
+      wrap(JSON, "JSON", "stringify");
+      wrap(Function.prototype, "Function.prototype", "call");
+      wrap(Function.prototype, "Function.prototype", "apply");`,
+      page,
+    );
+    const ct = ctOf(page);
+    ct.step(1);
+    ct.enter(1, [1]);
+    ct.ret(1, 2);
+    ct.write(2);
+    ct.flush();
+    expect(page.calls, "replaced built-ins the stub called").toEqual({});
+    // Control: one frame, a line for each event, the session's own first.
+    const socket = onlySocket(sockets);
+    expect(socket.frames).toHaveLength(1);
+    expect(eventsSent(socket).map((e) => e.kind)).toEqual([
+      "SessionStart",
+      "Manifest",
+      "Step",
+      "Call",
+      "Return",
+      "Assignment",
+    ]);
+  });
 });
 
 describe("stub_event_capture_stops_at_its_budget", () => {

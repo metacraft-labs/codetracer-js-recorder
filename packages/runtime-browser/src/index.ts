@@ -220,6 +220,17 @@ function globalOriginals(): RuntimeOriginals {
 const MODULE_ORIGINALS: RuntimeOriginals = globalOriginals();
 
 /**
+ * The built-ins the event path calls outside the encoder (queueing an
+ * event, arming and clearing its flush deadline, writing the batch as
+ * JSON lines), captured when this module loads: the path runs inside the
+ * page, which can replace the global ones, `Function.prototype.call`
+ * included. A captured `JSON.stringify` still looks up a `toJSON` method
+ * on each object it writes.
+ */
+const reflectApply = Reflect.apply;
+const jsonStringify = JSON.stringify;
+
+/**
  * The originals the runtime uses (see the lookup order above). Each entry
  * falls back separately, so a publisher that captured only some of them
  * still wins for those.
@@ -554,7 +565,7 @@ export function createBrowserRuntime(
   function cancelFlushTimer(): void {
     if (flushTimer === null) return;
     try {
-      originals.clearTimeout.call(globalThis, flushTimer);
+      reflectApply(originals.clearTimeout, globalThis, [flushTimer]);
     } catch {
       // Some sandboxed contexts restrict timers; never let it propagate.
     }
@@ -565,11 +576,10 @@ export function createBrowserRuntime(
     if (flushIntervalMs <= 0 || flushTimer !== null || stopped) return;
     if (typeof originals.setTimeout !== "function") return;
     try {
-      flushTimer = originals.setTimeout.call(
-        globalThis,
+      flushTimer = reflectApply(originals.setTimeout, globalThis, [
         onFlushDeadline,
         flushIntervalMs,
-      );
+      ]) as ReturnType<typeof setTimeout>;
       // Node keeps its event loop alive for a pending timer.  A recorder
       // must never be the reason a process (or a test runner) refuses to
       // exit; browsers have no `unref` and need none.
@@ -593,7 +603,8 @@ export function createBrowserRuntime(
 
   function enqueue(event: BrowserEvent): void {
     if (stopped) return;
-    queue.push(event);
+    // Index assignment, not `push`: the page can replace it.
+    queue[queue.length] = event;
     if (queue.length >= threshold) {
       flushNow();
       return;
@@ -614,9 +625,14 @@ export function createBrowserRuntime(
     // CONNECTING we keep buffering — `send()` would throw otherwise.
     if (transport.readyState !== 1) return;
     if (queue.length === 0) return;
-    const lines = queue.map((evt) => JSON.stringify(evt)).join("\n");
+    // One line per event, each ended by a newline: concatenated, not
+    // `map`ped and `join`ed, which the page can replace.
+    let lines = "";
+    for (let i = 0; i < queue.length; i++) {
+      lines += jsonStringify(queue[i]) + "\n";
+    }
     try {
-      transport.send(lines + "\n");
+      transport.send(lines);
     } catch {
       // Transport errors must not crash the host program.  We discard
       // the batch and keep going — the daemon may have torn the socket
@@ -662,7 +678,7 @@ export function createBrowserRuntime(
           const state =
             get === undefined
               ? document.visibilityState
-              : (get.call(document) as unknown);
+              : reflectApply(get, document, []);
           if (state === "hidden") {
             safeFlushOnLifecycle();
           }
