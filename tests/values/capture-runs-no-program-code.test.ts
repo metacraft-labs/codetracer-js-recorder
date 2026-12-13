@@ -429,7 +429,9 @@ describe("a platform getter is called only on the platform's own error", () => {
   // which runs a setter the program put on `Object.prototype`. Node tells
   // the encoder which values are errors it made (`util.types.isNativeError`).
   // A browser's getters check their receiver natively, so the browser
-  // runtime, which cannot be asked this outside a browser, is not.
+  // runtime, which cannot be asked this outside a browser, is not. This
+  // case needs a Node whose DOMExceptions are native errors (22.20.0 and
+  // 24.3.0 on), as the dev shell's is; the next ones hold on any platform.
   it("records a value that only inherits DOMException's getter as [getter], running no setter (the runtime package)", () => {
     const called: string[] = [];
     Object.defineProperty(Object.prototype, "code", {
@@ -451,6 +453,67 @@ describe("a platform getter is called only on the platform's own error", () => {
     // Control: a DOMException is still recorded by its message.
     expect(real).toEqual({ value: "aborted", typeKind: "Error" });
   });
+
+  const COPIES = [
+    ["the runtime package's encoder", createInNode],
+    ["the browser runtime's encoder", createInBrowser],
+  ] as const;
+
+  for (const [copy, create] of COPIES) {
+    it(`asks once, when it is created, whether the platform's own DOMException is a native error (${copy})`, () => {
+      const asked: object[] = [];
+      create({
+        isNativeError: (value) => {
+          asked[asked.length] = value;
+          return true;
+        },
+      });
+      expect(asked).toHaveLength(1);
+      expect(Object.getPrototypeOf(asked[0])).toBe(DOMException.prototype);
+    });
+
+    // Node made its DOMExceptions native errors in 22.20.0 and 24.3.0
+    // (https://github.com/nodejs/node/pull/58691). Before that, one Node
+    // made is an ordinary object, which `util.types.isNativeError` does not
+    // count: offering the getter only to native errors there would record
+    // every DOMException as [getter]. Such a platform is this one with an
+    // `isNativeError` that counts no DOMException.
+    it(`records a DOMException by its message where the platform's DOMExceptions are not native errors (${copy})`, () => {
+      const encoder = create({ isNativeError: () => false });
+      expect(
+        encoder.encodeValue(new DOMException("aborted", "AbortError")),
+      ).toEqual({ value: "aborted", typeKind: "Error" });
+      expect(
+        encoder.encodeEventValue(new DOMException("timed out", "TimeoutError")),
+      ).toEqual({ value: "timed out", typeKind: "Error" });
+    });
+
+    // Where they are, the gate holds, whatever Node runs the test: here the
+    // one value the platform did not make is the one forged onto the
+    // prototype.
+    it(`offers the getter only to the platform's own errors where its DOMExceptions are native errors (${copy})`, () => {
+      const forged = Object.create(DOMException.prototype) as object;
+      const called: string[] = [];
+      const encoder = create({ isNativeError: (value) => value !== forged });
+      Object.defineProperty(Object.prototype, "code", {
+        set() {
+          called[called.length] = "code setter";
+        },
+        configurable: true,
+      });
+      let inherited: EncodedValue;
+      let real: EncodedValue;
+      try {
+        inherited = encoder.encodeValue(forged);
+        real = encoder.encodeValue(new DOMException("aborted", "AbortError"));
+      } finally {
+        delete (Object.prototype as Record<string, unknown>).code;
+      }
+      expect(called).toEqual([]);
+      expect(inherited).toEqual({ value: "[getter]", typeKind: "Error" });
+      expect(real).toEqual({ value: "aborted", typeKind: "Error" });
+    });
+  }
 });
 
 describe("a typed array is read by its length, never by listing its keys", () => {

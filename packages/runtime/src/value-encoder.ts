@@ -33,13 +33,17 @@
  *     `DOMException.prototype.message`, and only where it is the accessor
  *     the error's prototype chain holds and the value is an error the
  *     platform made, where the platform can say so
- *     (`platform.isNativeError`): Node's getter is JavaScript, and on any
- *     other value it throws a `TypeError` whose `code` it sets by
- *     assignment, which runs a setter the program put on
+ *     (`platform.isNativeError`, once the platform's own DOMExceptions are
+ *     native errors: Node 22.20.0 and 24.3.0 on): Node's getter is
+ *     JavaScript, and on any other value it throws a `TypeError` whose
+ *     `code` it sets by assignment, which runs a setter the program put on
  *     `Object.prototype`. A value that only inherits the getter is
  *     `Error "[getter]"`. Not guarded: an error Node made, with no message
  *     of its own, whose prototype the program set to
- *     `DOMException.prototype`.
+ *     `DOMException.prototype`; and on an earlier Node, whose DOMExceptions
+ *     are ordinary objects, a value that only inherits the getter, which
+ *     is called there as in a browser so that a DOMException keeps its
+ *     message.
  *   - The options are read as the encoder's own properties, never looked
  *     up on `Object.prototype`, where the program can define a getter. The
  *     runtimes' event paths pass none: `encodeEventValue` takes the
@@ -96,8 +100,10 @@ export interface ValueEncoderPlatform {
   isProxy?: (value: object) => boolean;
   /**
    * Whether `value` is an error the platform made, answered from its
-   * internal slots (Node: `util.types.isNativeError`). Where it is given,
-   * the encoder calls a platform getter of an error (`DOMException`'s
+   * internal slots (Node: `util.types.isNativeError`). Where it is given
+   * and counts the platform's own DOMExceptions (asked once, when the
+   * encoder is created: Node counts them from 22.20.0 and 24.3.0 on), the
+   * encoder calls a platform getter of an error (`DOMException`'s
    * `message`) only on such a value. Absent in a browser, whose getters
    * check their receiver natively and run no script when it fails.
    */
@@ -285,6 +291,29 @@ export function createValueEncoder(
     typeof DOMException === "function"
       ? builtInGetter(DOMException.prototype, "message")
       : undefined;
+  // Where the platform can tell an error it made (`isNativeError`), that
+  // getter is offered only to one (see `encodeError`), if the platform's
+  // own DOMExceptions are such errors. Node made them native errors in
+  // 22.20.0 and 24.3.0 (https://github.com/nodejs/node/pull/58691); before
+  // that, one Node makes is an ordinary object, which the test would
+  // refuse, so there is no test there, as in a browser. Asked once, now,
+  // of a DOMException the platform's own constructor makes, which runs no
+  // program code.
+  const domExceptionGate =
+    isNativeError !== undefined &&
+    domExceptionMessage !== undefined &&
+    countsDomExceptions(isNativeError)
+      ? isNativeError
+      : undefined;
+
+  /** Whether `isNative` counts a DOMException the platform makes. */
+  function countsDomExceptions(isNative: (value: object) => boolean): boolean {
+    try {
+      return isNative(new DOMException("")) === true;
+    } catch {
+      return false;
+    }
+  }
 
   // ── Property reads ───────────────────────────────────────────────────
 
@@ -620,7 +649,7 @@ export function createValueEncoder(
     // an error it made: on anything else Node's getter runs the path that
     // reports a wrong receiver, which assigns to the error it throws.
     const platformMessage =
-      isNativeError === undefined || isNativeError(error) === true
+      domExceptionGate === undefined || domExceptionGate(error) === true
         ? domExceptionMessage
         : undefined;
     const message = inheritedProperty(error, "message", platformMessage);

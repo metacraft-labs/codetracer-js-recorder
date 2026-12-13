@@ -415,7 +415,10 @@ a method through the captured `Reflect.apply`, a static function (`Object.keys`,
 no `Map.prototype.forEach`; the one getter it calls is the platform's own
 `DOMException.prototype.message`, in Node only on an error Node made,
 `util.types.isNativeError`, since Node's getter is JavaScript whose
-wrong-receiver path assigns to the error it throws). It reads its options as own properties,
+wrong-receiver path assigns to the error it throws; the encoder asks once,
+when it is created, whether Node counts its own DOMExceptions, which it does
+from 22.20.0 and 24.3.0 on, and on an earlier Node calls the getter as a
+browser does). It reads its options as own properties,
 and lists a typed array's indices by its length, never with `Object.keys`.
 It runs on every value of every event, so it is held to the speed of a plain
 walk by `tests/benchmarks/benchmarks.test.ts`: the runtimes' event paths call
