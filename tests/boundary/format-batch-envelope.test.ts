@@ -93,6 +93,11 @@ describe("boundary-format batch parser", () => {
     expect(outcome(Uint8Array.of(...BATCH_MAGIC, 2))).toBe(
       "UnsupportedVersion",
     );
+    // The one version is 1 (`"CTJB" u8 version (1)`): one below it is
+    // refused as one above it is.
+    expect(outcome(Uint8Array.of(...BATCH_MAGIC, 0))).toBe(
+      "UnsupportedVersion",
+    );
     // Every byte of the magic counts.
     for (let i = 0; i < 4; i++) {
       const bad = body(envelopeText());
