@@ -9,7 +9,10 @@
  * could sit in. The instrumenter therefore removes a URL scheme, applies
  * `sourceRoot`, resolves the entry against the map's own directory and
  * normalises the result to an absolute path with no `.` or `..` segment.
- * That is the path the manifest, and so the trace, records.
+ * That is the path the manifest, and so the trace, records. Post-bundle
+ * instrumentation, whose output must not depend on where the bundle sits,
+ * names a relative entry relative to the bundle root instead, and keeps the
+ * absolute path of an entry the map roots.
  *
  * The recorder copies every recorded source into the trace's `files/`, at
  * the recorded path without its root. A recorded path is absolute and
@@ -235,6 +238,104 @@ describe("source map sources are recorded as absolute, normalised paths", () => 
         "../src/a.ts",
       ]);
     }
+  });
+
+  /**
+   * The name a map with the one `sources` entry `source` gives its source,
+   * for a bundle at `bundle` instrumented post-bundle (its file recorded as
+   * `assets/app.js`, relative to the bundle root).
+   */
+  function nameInBundleAt(
+    bundle: string,
+    source: string,
+    sourceRoot?: string,
+  ): string {
+    const root = path.resolve(bundle);
+    const result = instrument(
+      withInlineMap(
+        sourceMap({
+          source,
+          ...(sourceRoot === undefined ? {} : { sourceRoot }),
+        }),
+      ),
+      {
+        filename: path.join(root, "assets", "app.js"),
+        recordedPath: "assets/app.js",
+      },
+    );
+    const names = stepPaths(result.manifestSlice);
+    expect(new Set(names).size, names.join(", ")).toBe(1);
+    return names[0];
+  }
+
+  // Bundle roots of different depths: a name taken relative to the root by
+  // way of an absolute path would differ between them.
+  const BUNDLES = ["/b", "/x/y/z/w/b"];
+
+  it("names a rooted source by its absolute path, wherever the bundle sits", () => {
+    // An entry the map itself roots (a scheme's path, an absolute path, a
+    // file: URL, an absolute sourceRoot) names the same file wherever the
+    // bundle is, so the name must not depend on the bundle either.
+    const rooted: { source: string; sourceRoot?: string; named: string }[] = [
+      { source: "webpack:///./src/app.ts", named: "/src/app.ts" },
+      { source: "webpack:///src/lib/../app.ts", named: "/src/app.ts" },
+      { source: "/srv/sources/b.ts", named: "/srv/sources/b.ts" },
+      {
+        source: pathToFileURL(path.resolve("/srv/sources/c.ts")).href,
+        named: "/srv/sources/c.ts",
+      },
+      {
+        source: "d.ts",
+        sourceRoot: "/srv/sources/",
+        named: "/srv/sources/d.ts",
+      },
+      { source: "e.ts", sourceRoot: "webpack:///", named: "/e.ts" },
+    ];
+    for (const { source, sourceRoot, named } of rooted) {
+      for (const bundle of BUNDLES) {
+        expect(nameInBundleAt(bundle, source, sourceRoot), source).toBe(
+          path.resolve(named),
+        );
+      }
+    }
+  });
+
+  it("names a source that climbs above the bundle root the same, wherever the bundle sits", () => {
+    // From assets/, four levels up is three above the bundle root. A
+    // bundle at /b has only one directory above it: resolving the entry
+    // to an absolute path first would stop at / and lose the other two.
+    for (const bundle of BUNDLES) {
+      expect(nameInBundleAt(bundle, "../../../../outside.ts")).toBe(
+        "../../../outside.ts",
+      );
+    }
+  });
+
+  it("control: a source inside the bundle is named relative to its root", () => {
+    for (const bundle of BUNDLES) {
+      expect(nameInBundleAt(bundle, "../src/a.ts")).toBe("src/a.ts");
+      expect(nameInBundleAt(bundle, "a.ts", "../src")).toBe("src/a.ts");
+    }
+  });
+
+  it("reads a backslash in a source and in sourceRoot as a separator", () => {
+    // A source map names sources by URLs, and a URL parser reads `\` as
+    // `/` in the path of a special URL (https://url.spec.whatwg.org/#path-state),
+    // the file: and http(s): URLs a map is read from.
+    expect(
+      stepPaths(
+        instrumentMapped({ source: "..\\..\\outside.ts" }).manifestSlice,
+      ),
+    ).toEqual(Array(3).fill(path.resolve(DIST, "../../outside.ts")));
+    expect(
+      stepPaths(
+        instrumentMapped({ source: "app.ts", sourceRoot: "..\\src" })
+          .manifestSlice,
+      )[0],
+    ).toBe(path.resolve(DIST, "../src/app.ts"));
+    expect(
+      stepPaths(instrumentMapped({ source: "lib\\.\\x.ts" }).manifestSlice)[0],
+    ).toBe(path.join(DIST, "lib", "x.ts"));
   });
 });
 

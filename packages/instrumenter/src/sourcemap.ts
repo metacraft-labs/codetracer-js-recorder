@@ -60,57 +60,126 @@ export interface LoadedSourceMap {
 const URL_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 
 /**
- * `reference` without its URL scheme, as a path.
+ * `reference` without its URL scheme, as a path whose separator is `/`.
  *
  * A `file:` URL becomes the path it names (percent-decoded, and on Windows
  * with its drive). Any other scheme (`webpack:///./src/app.ts`) is removed
  * and what follows it is read as a path, its leading slashes as one root
- * (`/./src/app.ts`). A reference without a scheme is returned as it is.
+ * (`/./src/app.ts`). A reference without a scheme is read as a path as it
+ * is.
+ *
+ * A backslash is a separator, as a URL parser reads it in the path of the
+ * `file:` and `http(s):` URLs a map is read from
+ * (https://url.spec.whatwg.org/#path-state): `..\..\x.ts` climbs two
+ * directories on every platform. A backslash written escaped (`%5C`) in a
+ * `file:` URL is not one; it is part of a file name.
  */
 function withoutUrlScheme(reference: string): string {
   const scheme = URL_SCHEME.exec(reference);
-  if (scheme === null || scheme[1].length === 1) return reference;
-  if (scheme[1].toLowerCase() === "file") {
-    try {
-      return fileURLToPath(reference);
-    } catch {
-      // Not a valid file URL (a host on POSIX, say): fall through and
-      // read what follows the scheme as a path, like any other scheme.
+  if (scheme !== null && scheme[1].length > 1) {
+    if (scheme[1].toLowerCase() === "file") {
+      try {
+        return fileURLToPath(reference);
+      } catch {
+        // Not a valid file URL (a host on POSIX, say): fall through and
+        // read what follows the scheme as a path, like any other scheme.
+      }
     }
+    return reference
+      .slice(scheme[0].length)
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "/");
   }
-  return reference.slice(scheme[0].length).replace(/^[\\/]+/, "/");
+  return reference.replace(/\\/g, "/");
+}
+
+/**
+ * A source map's `sources` entry as a path, before it is resolved: its URL
+ * scheme removed and its `sourceRoot` applied (see {@link withoutUrlScheme}).
+ *
+ * The `sourceRoot` is prepended to the entry, as a source map does to every
+ * entry (ECMA-426 §9.3.1, DecodeSourceMapSources), except to an entry that
+ * is already a rooted path, which the source map libraries leave as it is
+ * (`@jridgewell/trace-mapping`, `source-map`). The result is rooted (an
+ * absolute path, which names the same file wherever the map sits) when the
+ * entry or the `sourceRoot` is, and relative to the map's directory
+ * otherwise.
+ */
+function mapSourcePath(source: string, sourceRoot: string | undefined): string {
+  const entry = withoutUrlScheme(source);
+  // An empty `sourceRoot` is the absence of one, as the source map
+  // libraries read it.
+  const root =
+    sourceRoot === undefined || sourceRoot === ""
+      ? ""
+      : withoutUrlScheme(sourceRoot);
+  return root === "" || path.isAbsolute(entry) ? entry : path.join(root, entry);
+}
+
+/** `p` with `/` as its separator, whatever the platform's is. */
+function toPosix(p: string): string {
+  return p.split(path.sep).join("/");
 }
 
 /**
  * The absolute, normalised path of a source map's `sources` entry.
  *
  * In this order: a URL scheme is removed (from the entry and from the
- * map's `sourceRoot`); the `sourceRoot` is applied, which a source map
- * prepends to every entry (ECMA-426 §9.3.1, DecodeSourceMapSources) and
- * which an entry that is already a rooted path does not need; the result is
- * resolved against `mapDirectory`, the map's own directory; and it is
- * normalised, so it has no `.` or `..` segment. An entry that climbs above
- * the root stops there, as a URL path does.
+ * map's `sourceRoot`); the `sourceRoot` is applied ({@link mapSourcePath});
+ * the result is resolved against `mapDirectory`, the map's own directory;
+ * and it is normalised, so it has no `.` or `..` segment. An entry that
+ * climbs above the root stops there, as a URL path does.
  *
- * This is the path the manifest records, and the trace's `files/` holds
- * the source's copy at that path without its root, so the copy can never
- * land outside `files/`.
+ * This is the path the manifest records (see {@link recordedMapSource} for
+ * post-bundle instrumentation), and the trace's `files/` holds the source's
+ * copy at that path without its root, so the copy can never land outside
+ * `files/`.
  */
 export function normaliseMapSource(
   source: string,
   sourceRoot: string | undefined,
   mapDirectory: string,
 ): string {
-  const entry = withoutUrlScheme(source);
-  // An empty `sourceRoot` is the absence of one, as the source map
-  // libraries read it (`@jridgewell/trace-mapping`, `source-map`).
-  const root =
-    sourceRoot === undefined || sourceRoot === ""
-      ? ""
-      : withoutUrlScheme(sourceRoot);
-  const rooted =
-    root === "" || path.isAbsolute(entry) ? entry : path.join(root, entry);
-  return path.resolve(mapDirectory, rooted);
+  return path.resolve(mapDirectory, mapSourcePath(source, sourceRoot));
+}
+
+/**
+ * The path the manifest records for a source map's `sources` entry.
+ *
+ * Without a `recordingRoot`, the entry's absolute, normalised path
+ * ({@link normaliseMapSource}).
+ *
+ * With one (post-bundle instrumentation, whose output must not depend on
+ * where the bundle sits; see {@link recordingRootOf}), an entry the map
+ * roots (`webpack:///./src/app.ts`, an absolute path or `sourceRoot`, a
+ * `file:` URL) keeps that absolute path, since it names the same file
+ * wherever the bundle is. A relative entry moves with the bundle, so it is
+ * named relative to the root: the map directory's path from the root,
+ * joined with the entry and normalised as a relative path. Never by way of
+ * an absolute path, which stops at the filesystem root: an entry that
+ * climbs above the bundle would then be named by how deep the bundle sits.
+ * A relative name keeps its leading `..` segments, and the recorder copies
+ * such a source under its file name alone.
+ */
+export function recordedMapSource(
+  source: string,
+  sourceRoot: string | undefined,
+  mapDirectory: string,
+  recordingRoot: string | undefined,
+): string {
+  const entry = mapSourcePath(source, sourceRoot);
+  if (recordingRoot === undefined || path.isAbsolute(entry)) {
+    return path.resolve(mapDirectory, entry);
+  }
+  const directory = path.relative(recordingRoot, path.resolve(mapDirectory));
+  if (path.isAbsolute(directory)) {
+    // The map is on another drive than the root (Windows): it has no path
+    // from the root, so it does not move with the bundle either.
+    return path.resolve(mapDirectory, entry);
+  }
+  return path.posix.normalize(
+    path.posix.join(toPosix(directory), toPosix(entry)),
+  );
 }
 
 /**
@@ -119,11 +188,12 @@ export function normaliseMapSource(
  *
  * Post-bundle instrumentation records each file by its path relative to
  * the bundle root, so the output does not depend on where the bundle
- * sits; a mapped source is then named relative to the same root, after it
- * is resolved and normalised. Returns `undefined`, and mapped sources are
- * recorded by their absolute paths, when the file is recorded under its
- * own `filename` or an absolute path, and when `recordedPath` is not a
- * plain relative path that ends `filename` (it has no such root).
+ * sits; a mapped source is then named relative to the same root, unless
+ * the map roots it ({@link recordedMapSource}). Returns `undefined`, and
+ * mapped sources are recorded by their absolute paths, when the file is
+ * recorded under its own `filename` or an absolute path, and when
+ * `recordedPath` is not a plain relative path that ends `filename` (it has
+ * no such root).
  */
 export function recordingRootOf(
   filename: string,
@@ -263,7 +333,7 @@ export class SourceMapResolver {
   private traceMap: TraceMap;
   /**
    * The path recorded for each entry of the map's `sources` (null where
-   * the entry is): {@link normaliseMapSource}'s, then named by `name`.
+   * the entry is): {@link recordedMapSource}'s.
    */
   private recordedSources: (string | null)[];
   /**
@@ -275,20 +345,23 @@ export class SourceMapResolver {
 
   /**
    * @param loaded The map and the directory its sources are relative to.
-   * @param name How an absolute, normalised source path is recorded: as
-   *   it is, unless the caller records files relative to a root.
+   * @param recordingRoot The root the instrumented file is recorded
+   *   relative to ({@link recordingRootOf}), if it is: its sources are then
+   *   named relative to it too, unless the map roots them.
    */
-  constructor(
-    loaded: LoadedSourceMap,
-    name: (absolute: string) => string = (absolute) => absolute,
-  ) {
+  constructor(loaded: LoadedSourceMap, recordingRoot?: string) {
     const traceMap = loaded.map;
     this.traceMap = traceMap;
     const sourceRoot = traceMap.sourceRoot ?? undefined;
     this.recordedSources = traceMap.sources.map((source) =>
       source == null
         ? null
-        : name(normaliseMapSource(source, sourceRoot, loaded.directory)),
+        : recordedMapSource(
+            source,
+            sourceRoot,
+            loaded.directory,
+            recordingRoot,
+          ),
     );
 
     // TraceMap.resolvedSources is parallel to TraceMap.sources, and

@@ -73,7 +73,9 @@ export interface InstrumentOptions {
    * read by. Post-bundle instrumentation passes the path relative to the
    * bundle root, so the output is the same wherever the bundle sits; a
    * source the file's input source map names is then recorded relative to
-   * the same root. Defaults to `filename`.
+   * the same root, unless the map roots it (an absolute path, a
+   * `webpack:///` URL), which keeps its absolute path. Defaults to
+   * `filename`.
    */
   recordedPath?: string;
   /**

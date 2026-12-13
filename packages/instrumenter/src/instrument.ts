@@ -1,4 +1,3 @@
-import * as path from "node:path";
 import { parseSync, printSync } from "@swc/core";
 import type { ParserConfig } from "@swc/types";
 import type { InstrumentOptions, InstrumentResult } from "./index.js";
@@ -193,15 +192,14 @@ export function instrument(
   const inputTraceMap = inputSourceMap?.map ?? null;
   // A mapped source is recorded by its absolute, normalised path (see
   // `normaliseMapSource`), or, when this file is recorded relative to a
-  // root (post-bundle instrumentation), relative to the same root, so the
-  // output still does not depend on where the bundle sits.
-  const recordingRoot = recordingRootOf(filename, recordedPath);
-  const recordedSourceName = (absolute: string): string =>
-    recordingRoot === undefined
-      ? absolute
-      : path.relative(recordingRoot, absolute).split(path.sep).join("/");
+  // root (post-bundle instrumentation) and the map does not root the
+  // source, relative to the same root, so the output still does not
+  // depend on where the bundle sits (`recordedMapSource`).
   const resolver = inputSourceMap
-    ? new SourceMapResolver(inputSourceMap, recordedSourceName)
+    ? new SourceMapResolver(
+        inputSourceMap,
+        recordingRootOf(filename, recordedPath),
+      )
     : null;
 
   // Strip sourceMappingURL comment from source before parsing
