@@ -2074,6 +2074,10 @@ function transformClassMethod(cm: ClassMethod, ctx: TransformContext): void {
  * 2. Rewrite return statements to use __ct.ret(fnId, expr)
  * 3. Insert step calls before each executable statement
  * 4. Append implicit __ct.ret(fnId) where control can fall off the end
+ *
+ * The top-level statements of the body that hold a `try…finally` of its
+ * own are rewritten differently in step 2 and wrapped: see
+ * {@link wrapForFinally}.
  */
 /**
  * Build the `__ct.step` call for a statement, registering its site and
@@ -2116,8 +2120,28 @@ function instrumentFunctionBody(
     transformStatement(stmt, ctx);
   }
 
-  // Rewrite return statements
-  rewriteReturns(stmts, fnId, ctx);
+  // Whether control can fall off the end, decided on the body as written:
+  // keepPendingAcrossFinally adds statements to `finally` blocks that would
+  // make a `finally` that returns look as if it completed normally.
+  const fallsOffEnd = completesNormally(stmts);
+  // A `finally` runs after the `return` it follows has evaluated its value,
+  // and may replace or discard that value, so each top-level statement that
+  // holds a `try…finally` of this function reports the exit of a return
+  // inside it once, from a wrapper (wrapForFinally).
+  const wrapped = new Set(stmts.filter((stmt) => hasOwnTryFinally([stmt])));
+  const emit = (stmt: Statement): Statement =>
+    wrapped.has(stmt) ? wrapForFinally(stmt, fnId, PENDING_RETURN) : stmt;
+
+  // Rewrite return statements, in source order (the manifest's return sites
+  // are numbered in it)
+  for (const stmt of stmts) {
+    rewriteReturns(
+      [stmt],
+      fnId,
+      ctx,
+      wrapped.has(stmt) ? PENDING_RETURN : undefined,
+    );
+  }
 
   // Now insert step calls before each executable statement
   const withSteps: Statement[] = [];
@@ -2125,7 +2149,7 @@ function instrumentFunctionBody(
 
   // Add directive prologues first (no step before them)
   for (let i = 0; i < dirCount; i++) {
-    withSteps.push(stmts[i]);
+    withSteps.push(emit(stmts[i]));
   }
 
   // M16a: emit one __ct.write call per named parameter immediately
@@ -2166,7 +2190,7 @@ function instrumentFunctionBody(
         if (isExecutableStatement(stmts[i])) {
           withSteps.push(mkStepCallForStmt(stmts[i], ctx));
         }
-        withSteps.push(stmts[i]);
+        withSteps.push(emit(stmts[i]));
         for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
           withSteps.push(mkWriteCall(site.siteId, site.target));
         }
@@ -2181,7 +2205,7 @@ function instrumentFunctionBody(
         if (isExecutableStatement(stmts[i])) {
           withSteps.push(mkStepCallForStmt(stmts[i], ctx));
         }
-        withSteps.push(stmts[i]);
+        withSteps.push(emit(stmts[i]));
         for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
           withSteps.push(mkWriteCall(site.siteId, site.target));
         }
@@ -2194,7 +2218,7 @@ function instrumentFunctionBody(
         if (isExecutableStatement(stmts[i])) {
           withSteps.push(mkStepCallForStmt(stmts[i], ctx));
         }
-        withSteps.push(stmts[i]);
+        withSteps.push(emit(stmts[i]));
         for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
           withSteps.push(mkWriteCall(site.siteId, site.target));
         }
@@ -2209,7 +2233,7 @@ function instrumentFunctionBody(
       if (isExecutableStatement(stmts[i])) {
         withSteps.push(mkStepCallForStmt(stmts[i], ctx));
       }
-      withSteps.push(stmts[i]);
+      withSteps.push(emit(stmts[i]));
       for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
         withSteps.push(mkWriteCall(site.siteId, site.target));
       }
@@ -2218,7 +2242,7 @@ function instrumentFunctionBody(
 
   // Append the implicit __ct.ret where control can fall off the end, even
   // when the body also returns explicitly elsewhere (completesNormally).
-  if (completesNormally(stmts)) {
+  if (fallsOffEnd) {
     const bodySpan = body.span;
     const resolved = resolveSpan(bodySpan.end, ctx);
     ctx.manifest.addReturnSite(
@@ -2230,20 +2254,308 @@ function instrumentFunctionBody(
     withSteps.push(mkExprStmt(mkRetExpr(fnId)));
   }
 
-  // Replace body stmts
-  body.stmts = withSteps;
+  // Replace body stmts, declaring the wrappers' locals (PENDING_RETURN)
+  // first, before any statement that may use them
+  body.stmts =
+    wrapped.size > 0
+      ? [
+          ...withSteps.slice(0, dirCount),
+          mkPendingDecl(PENDING_RETURN),
+          ...withSteps.slice(dirCount),
+        ]
+      : withSteps;
+}
+
+// ---------- functions with a try…finally: one exit, from a wrapper ----------
+
+/**
+ * The names of the two locals through which a return inside a statement
+ * wrapped by {@link wrapForFinally} carries the value it is returning to
+ * the wrapper's `__ct.ret`, and of the copies a `finally` of the function
+ * keeps of them.
+ * They begin with `__ct`, the prefix the instrumentation reserves.
+ */
+interface PendingReturn {
+  /** The value of the last `return` that has evaluated it. */
+  value: string;
+  /** Whether a return is in progress: `value` is what the call returns. */
+  returning: string;
+  /** `value` as it was when the enclosing `finally` was entered. */
+  savedValue: string;
+  /** `returning` as it was when the enclosing `finally` was entered. */
+  savedReturning: string;
 }
 
 /**
- * Rewrite return statements in a statement list (non-recursive into nested functions).
+ * The same names serve every function with wrapped statements: a nested
+ * function's own declarations shadow its enclosing function's, and no
+ * `return` is ever rewritten inside a function nested in the one it
+ * belongs to. The saved
+ * copies are block-scoped to the `finally` that declares them, so nested
+ * `finally` blocks shadow them in the same way.
+ */
+const PENDING_RETURN: PendingReturn = {
+  value: "__ct_pending",
+  returning: "__ct_returning",
+  savedValue: "__ct_pending_saved",
+  savedReturning: "__ct_returning_saved",
+};
+
+/** `void 0`: `undefined`, which a program may shadow, as an expression. */
+function mkUndefined(): Expression {
+  return {
+    type: "UnaryExpression",
+    span: DUMMY_SPAN,
+    operator: "void",
+    argument: mkNumericLiteral(0),
+  } as unknown as Expression;
+}
+
+function mkBooleanLiteral(value: boolean): Expression {
+  return {
+    type: "BooleanLiteral",
+    span: DUMMY_SPAN,
+    value,
+  } as unknown as Expression;
+}
+
+/** `name = value`, with `value` parenthesised where it must be. */
+function mkAssign(name: string, value: Expression): Expression {
+  return {
+    type: "AssignmentExpression",
+    span: DUMMY_SPAN,
+    operator: "=",
+    left: {
+      type: "Identifier",
+      span: DUMMY_SPAN,
+      ctxt: 0,
+      value: name,
+      optional: false,
+      typeAnnotation: null,
+    },
+    right: asArgument(value),
+  } as unknown as Expression;
+}
+
+/** `(e1, e2, …)`. */
+function mkSequence(expressions: Expression[]): Expression {
+  return {
+    type: "ParenthesisExpression",
+    span: DUMMY_SPAN,
+    expression: {
+      type: "SequenceExpression",
+      span: DUMMY_SPAN,
+      expressions,
+    },
+  } as unknown as Expression;
+}
+
+/** A `let` or `const` declaring each `[name, init]` of `decls`. */
+function mkLexicalDecl(
+  kind: "let" | "const",
+  decls: [string, Expression | null][],
+): Statement {
+  return {
+    type: "VariableDeclaration",
+    span: DUMMY_SPAN,
+    ctxt: 0,
+    kind,
+    declare: false,
+    declarations: decls.map(([name, init]) => ({
+      type: "VariableDeclarator",
+      span: DUMMY_SPAN,
+      id: {
+        type: "Identifier",
+        span: DUMMY_SPAN,
+        ctxt: 0,
+        value: name,
+        optional: false,
+        typeAnnotation: null,
+      },
+      init,
+      definite: false,
+    })),
+  } as unknown as Statement;
+}
+
+/**
+ * The argument a `return` inside a wrapped statement returns instead of
+ * `value`
+ * (`undefined` for a bare `return`): `(pending = value, returning = true,
+ * pending)`. The value is evaluated before the return is marked, so a
+ * `return` whose expression throws marks nothing.
+ *
+ * Except in an async generator: there `return` awaits its value after the
+ * whole argument, the mark included, has been evaluated
+ * (https://tc39.es/ecma262/#sec-return-statement-runtime-semantics-evaluation).
+ * A returned promise that rejects leaves the frame by an exception, yet the
+ * return stays marked and the wrapper reports the promise as returned. A
+ * known defect, pinned as an expected failure in
+ * tests/transform/transform.test.ts; the unwrapped `__ct.ret(fnId, value)`
+ * rewrite reports it the same way.
+ */
+function mkPendingReturn(p: PendingReturn, value?: Expression): Expression {
+  return mkSequence([
+    mkAssign(p.value, value ?? mkUndefined()),
+    mkAssign(p.returning, mkBooleanLiteral(true)),
+    mkIdentifier(p.value),
+  ]);
+}
+
+/**
+ * Make a `finally` inside a wrapped statement keep the return in progress
+ * when
+ * it was entered, if any:
+ *
+ *     finally {
+ *       const saved = pending, savedReturning = returning;
+ *       returning = false;
+ *       …the finally's own statements…
+ *       pending = saved; returning = savedReturning;
+ *     }
+ *
+ * By the time a `finally` runs, the `return` it follows has already stored
+ * its value. If the `finally` completes normally, that return resumes, so
+ * the pending value is restored, whatever a `return` inside the `finally`
+ * that was itself discarded stored meanwhile. If it returns, its own
+ * `return` stores the new value. If it leaves by `break`, `continue` or
+ * `throw`, the return in progress is discarded, and `returning` stays
+ * cleared. The restore is left out when the `finally` cannot complete
+ * normally.
+ */
+function keepPendingAcrossFinally(
+  finalizer: BlockStatement,
+  p: PendingReturn,
+): void {
+  const restore = completesNormally(finalizer.stmts)
+    ? [
+        mkExprStmt(
+          mkSequence([
+            mkAssign(p.value, mkIdentifier(p.savedValue)),
+            mkAssign(p.returning, mkIdentifier(p.savedReturning)),
+          ]),
+        ),
+      ]
+    : [];
+  finalizer.stmts = [
+    mkLexicalDecl("const", [
+      [p.savedValue, mkIdentifier(p.value)],
+      [p.savedReturning, mkIdentifier(p.returning)],
+    ]),
+    mkExprStmt(mkAssign(p.returning, mkBooleanLiteral(false))),
+    ...finalizer.stmts,
+    ...restore,
+  ];
+}
+
+/**
+ * `let pending, returning = false;`: the locals of {@link wrapForFinally}'s
+ * wrappers, declared once at the top of the function body, after its
+ * directive prologue.
+ */
+function mkPendingDecl(p: PendingReturn): Statement {
+  return mkLexicalDecl("let", [
+    [p.value, null],
+    [p.returning, mkBooleanLiteral(false)],
+  ]);
+}
+
+/**
+ * Wrap one top-level statement of a function body that holds a
+ * `try…finally` of the function (already instrumented, its returns
+ * rewritten by mkPendingReturn) so that a return inside it reports the
+ * call's exit once, after every `finally` it leaves through has run:
+ *
+ *     try {
+ *       …the statement…
+ *     } finally {
+ *       if (returning) __ct.ret(fnId, pending);
+ *     }
+ *
+ * `return expr` rewritten to `return __ct.ret(fnId, expr)` reports the exit
+ * when the `return` evaluates its value, before the `finally` blocks it
+ * leaves through run. A `finally` that returns then reports a second exit
+ * of the same call, and one that discards the return (`break`, `continue`)
+ * reports an exit the call never made. The trace format records exactly one
+ * return per call. Inside the statement the returns only store their value,
+ * its `finally` blocks keep it (keepPendingAcrossFinally), and the
+ * wrapper's `finally`, which runs last, reports the value the call actually
+ * returns. When the statement completes normally no return is in progress
+ * (a `finally` that discarded one left `returning` cleared), and the body
+ * goes on to its next statement. Returns outside the wrapped statements,
+ * and falling off the end of the body, report the exit directly, as in a
+ * function without a `try…finally`.
+ *
+ * A call that an exception leaves has no return in progress and reports no
+ * exit, as before.
+ *
+ * Only such a statement is wrapped, never the whole body, and no
+ * declaration moves. The statement holds a `try`, so it is not a
+ * declaration, and every declaration inside it is already in a block of
+ * its own: putting it in one more block changes no binding. The body's own
+ * declarations (`var`, function declarations, `let`, `const`, `class`)
+ * stay at its top level, where the language scopes them
+ * (https://tc39.es/ecma262/#sec-functiondeclarationinstantiation). Moving
+ * them would not be safe: in a block a function declaration is a lexical
+ * declaration, which a `var` of the same name, or in strict code a second
+ * declaration of the same name, turns into a SyntaxError
+ * (https://tc39.es/ecma262/#sec-block-static-semantics-early-errors), and a
+ * function declaration moved out of the block that holds the body's `let`,
+ * `const` and `class` would no longer see them.
+ */
+function wrapForFinally(
+  stmt: Statement,
+  fnId: number,
+  p: PendingReturn,
+): Statement {
+  const report: Statement = {
+    type: "IfStatement",
+    span: DUMMY_SPAN,
+    test: mkIdentifier(p.returning),
+    consequent: mkExprStmt(mkRetExpr(fnId, mkIdentifier(p.value))),
+    alternate: null,
+  } as unknown as Statement;
+  return {
+    type: "TryStatement",
+    span: DUMMY_SPAN,
+    block: mkBlock([stmt]),
+    handler: null,
+    finalizer: mkBlock([report]),
+  } as unknown as Statement;
+}
+
+/** Whether a function body has a `try…finally` of its own. */
+function hasOwnTryFinally(stmts: Statement[]): boolean {
+  let found = false;
+  forEachOwnStatement(stmts, (stmt) => {
+    if (stmt.type === "TryStatement" && finalizerOf(stmt)) found = true;
+  });
+  return found;
+}
+
+/** The `finally` block of a `try` statement, if it has one. */
+function finalizerOf(stmt: Statement): BlockStatement | undefined {
+  return (
+    (stmt as unknown as { finalizer?: BlockStatement | null }).finalizer ??
+    undefined
+  );
+}
+
+/**
+ * Rewrite the return statements of a function body (not those of the
+ * functions nested in it): each reports the call's exit with
+ * `__ct.ret(fnId, expr)`, or, in a statement wrapped by
+ * {@link wrapForFinally} (`pending` given), stores its value for the
+ * wrapper, and the statement's `finally` blocks keep it
+ * (keepPendingAcrossFinally).
  */
 function rewriteReturns(
   stmts: Statement[],
   fnId: number,
   ctx: TransformContext,
+  pending?: PendingReturn,
 ): void {
-  for (let i = 0; i < stmts.length; i++) {
-    const stmt = stmts[i];
+  forEachOwnStatement(stmts, (stmt) => {
     if (stmt.type === "ReturnStatement") {
       const ret = stmt as unknown as ReturnStatement & { span: Span };
       const resolved = resolveSpan(ret.span.start, ctx);
@@ -2253,83 +2565,85 @@ function rewriteReturns(
         resolved.line,
         resolved.col,
       );
-
-      if (ret.argument) {
-        ret.argument = mkRetExpr(fnId, ret.argument);
-      } else {
-        ret.argument = mkRetExpr(fnId);
-      }
-    } else {
-      // Recurse into blocks but NOT into nested functions
-      rewriteReturnsInStatement(stmt, fnId, ctx);
+      const value = ret.argument ?? undefined;
+      ret.argument = pending
+        ? mkPendingReturn(pending, value)
+        : mkRetExpr(fnId, value);
+      return;
     }
-  }
+    const finalizer = finalizerOf(stmt);
+    if (pending && stmt.type === "TryStatement" && finalizer) {
+      keepPendingAcrossFinally(finalizer, pending);
+    }
+  });
 }
 
 /**
- * Recursively find and rewrite returns in a statement,
- * but do NOT descend into nested function/arrow bodies.
+ * Call `visit` on every statement of a function body, at any depth, each
+ * before the statements nested in it, without entering the functions and
+ * classes declared or written in it: their statements belong to another
+ * function. `visit` may replace the statement lists nested in the statement
+ * it is given; the walk descends into them as they are after the call.
  */
-function rewriteReturnsInStatement(
-  stmt: Statement,
-  fnId: number,
-  ctx: TransformContext,
+function forEachOwnStatement(
+  stmts: Statement[],
+  visit: (stmt: Statement) => void,
 ): void {
+  for (const stmt of stmts) forEachOwnStatementIn(stmt, visit);
+}
+
+/** {@link forEachOwnStatement} for one statement and those nested in it. */
+function forEachOwnStatementIn(
+  stmt: Statement,
+  visit: (stmt: Statement) => void,
+): void {
+  visit(stmt);
   switch (stmt.type) {
-    case "BlockStatement": {
-      const bs = stmt as BlockStatement;
-      rewriteReturns(bs.stmts, fnId, ctx);
+    case "BlockStatement":
+      forEachOwnStatement((stmt as BlockStatement).stmts, visit);
       break;
-    }
     case "IfStatement": {
       const is = stmt as unknown as {
         consequent: Statement;
-        alternate?: Statement;
+        alternate?: Statement | null;
       };
-      rewriteReturnsInStatement(is.consequent, fnId, ctx);
-      if (is.alternate) rewriteReturnsInStatement(is.alternate, fnId, ctx);
+      forEachOwnStatementIn(is.consequent, visit);
+      if (is.alternate) forEachOwnStatementIn(is.alternate, visit);
       break;
     }
     case "WhileStatement":
     case "DoWhileStatement":
     case "ForStatement":
     case "ForInStatement":
-    case "ForOfStatement": {
-      const loop = stmt as unknown as { body: Statement };
-      rewriteReturnsInStatement(loop.body, fnId, ctx);
+    case "ForOfStatement":
+    case "LabeledStatement":
+    case "WithStatement":
+      forEachOwnStatementIn(
+        (stmt as unknown as { body: Statement }).body,
+        visit,
+      );
       break;
-    }
-    case "SwitchStatement": {
-      const sw = stmt as unknown as {
-        cases: Array<{ consequent: Statement[] }>;
-      };
-      for (const c of sw.cases) {
-        rewriteReturns(c.consequent, fnId, ctx);
+    case "SwitchStatement":
+      for (const c of (
+        stmt as unknown as { cases: Array<{ consequent: Statement[] }> }
+      ).cases) {
+        forEachOwnStatement(c.consequent, visit);
       }
       break;
-    }
     case "TryStatement": {
       const ts = stmt as unknown as {
         block: BlockStatement;
-        handler?: { body: BlockStatement };
-        finalizer?: BlockStatement;
+        handler?: { body: BlockStatement } | null;
+        finalizer?: BlockStatement | null;
       };
-      rewriteReturns(ts.block.stmts, fnId, ctx);
-      if (ts.handler) rewriteReturns(ts.handler.body.stmts, fnId, ctx);
-      if (ts.finalizer) rewriteReturns(ts.finalizer.stmts, fnId, ctx);
-      break;
-    }
-    case "LabeledStatement": {
-      const ls = stmt as unknown as { body: Statement };
-      rewriteReturnsInStatement(ls.body, fnId, ctx);
-      break;
-    }
-    case "WithStatement": {
-      const ws = stmt as unknown as { body: Statement };
-      rewriteReturnsInStatement(ws.body, fnId, ctx);
+      forEachOwnStatement(ts.block.stmts, visit);
+      if (ts.handler) forEachOwnStatement(ts.handler.body.stmts, visit);
+      if (ts.finalizer) forEachOwnStatement(ts.finalizer.stmts, visit);
       break;
     }
     default:
+      // Simple statements, and function and class declarations, whose
+      // bodies are another function's.
       break;
   }
 }
