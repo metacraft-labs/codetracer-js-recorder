@@ -98,6 +98,8 @@ function refusal(chk: Uint8Array): CheckpointIndexMismatchError | undefined {
     return undefined;
   } catch (e) {
     expect(e).toBeInstanceOf(CheckpointIndexMismatchError);
+    // The error names itself, so a refusal that is logged reads as one.
+    expect((e as Error).name).toBe("CheckpointIndexMismatchError");
     return e as CheckpointIndexMismatchError;
   }
 }
@@ -130,19 +132,40 @@ describe("jsbound.chk, the checkpoint index", () => {
     ).toEqual([]);
   });
 
-  it("encodes each row as ordinal:u32 seq:u64 log_offset:u64, little-endian", () => {
+  it("is written as 20-byte little-endian rows: ordinal u32, seq u64, log offset u64", () => {
     expect(CHECKPOINT_ROW_LEN).toBe(20);
     const rows: CheckpointRow[] = [
-      { ordinal: 0x01020304, seq: 0x1112131415161718n, logOffset: 0x2122 },
-      { ordinal: 7, seq: (1n << 64n) - 1n, logOffset: 5 },
+      { ordinal: 0x04030201, seq: 0x0c0b0a0908070605n, logOffset: 0x14131211 },
+      { ordinal: 1, seq: 2n, logOffset: 2 ** 40 + 3 },
+      // Every field is unsigned: values with the top bit set (2^63 is a log
+      // offset a JavaScript number holds exactly).
+      { ordinal: 0xffffffff, seq: (1n << 64n) - 1n, logOffset: 2 ** 63 },
     ];
-    const bytes = encodeCheckpointIndex(rows);
-    expect([...bytes]).toEqual([
-      ...rowBytes(0x01020304, 0x1112131415161718n, 0x2122),
-      ...rowBytes(7, (1n << 64n) - 1n, 5),
-    ]);
-    expect(decodeCheckpointIndex(bytes)).toEqual(rows);
+    const bytes = [
+      ...[0x01, 0x02, 0x03, 0x04],
+      ...[0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c],
+      ...[0x11, 0x12, 0x13, 0x14, 0, 0, 0, 0],
+      ...[1, 0, 0, 0],
+      ...[2, 0, 0, 0, 0, 0, 0, 0],
+      ...[3, 0, 0, 0, 0, 1, 0, 0],
+      ...[0xff, 0xff, 0xff, 0xff],
+      ...[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+      ...[0, 0, 0, 0, 0, 0, 0, 0x80],
+    ];
+    expect([...encodeCheckpointIndex(rows)]).toEqual(bytes);
+    // Read back from the same layout.
+    expect(decodeCheckpointIndex(Uint8Array.from(bytes))).toEqual(rows);
     expect(encodeCheckpointIndex([])).toEqual(new Uint8Array());
+  });
+
+  it("reads back the rows it was written from, from any view of them", () => {
+    const rows = deriveCheckpointIndex(LOG);
+    const chk = encodeCheckpointIndex(rows);
+    expect(decodeCheckpointIndex(chk)).toEqual(rows);
+    // The same bytes at a non-zero offset of a larger buffer.
+    const view = new Uint8Array([0xaa, 0xbb, 0xcc, ...chk]).subarray(3);
+    expect(decodeCheckpointIndex(view)).toEqual(rows);
+    expect(decodeCheckpointIndex(new Uint8Array())).toEqual([]);
   });
 
   it("decodes nothing from an index cut mid-row", () => {
@@ -192,20 +215,22 @@ describe("jsbound.chk, the checkpoint index", () => {
     expect(refusal(reordered)?.message).toMatch(/row 0 /);
   });
 
-  it("names the first row that differs in any one column", () => {
-    const rows = deriveCheckpointIndex(LOG);
-    const edit = (change: Partial<CheckpointRow>) =>
-      encodeCheckpointIndex(
-        rows.map((r, i) => (i === 1 ? { ...r, ...change } : r)),
-      );
-    for (const change of [
-      { ordinal: rows[1].ordinal + 1 },
-      { seq: rows[1].seq + 1n },
-      { logOffset: rows[1].logOffset + 1 },
+  it("names the first row that differs, in any field of any row", () => {
+    const good = encodeCheckpointIndex(deriveCheckpointIndex(LOG));
+    // One byte of each field: the ordinal of a middle row, the seq and the
+    // top byte of the offset of the last row (a reader of fewer than 64 bits
+    // misses that one), and the offset of the first row.
+    for (const [at, row] of [
+      [CHECKPOINT_ROW_LEN * 1 + 0, 1],
+      [CHECKPOINT_ROW_LEN * 2 + 4, 2],
+      [CHECKPOINT_ROW_LEN * 0 + 12, 0],
+      [CHECKPOINT_ROW_LEN * 2 + 19, 2],
     ]) {
-      const err = refusal(edit(change));
-      expect(err, JSON.stringify(Object.keys(change))).toBeDefined();
-      expect(err!.message).toMatch(/row 1 is /);
+      const edited = good.slice();
+      edited[at] ^= 0x01;
+      expect(refusal(edited)?.message, `byte ${at}`).toMatch(
+        new RegExp(`\\brow ${row} is `),
+      );
     }
   });
 });

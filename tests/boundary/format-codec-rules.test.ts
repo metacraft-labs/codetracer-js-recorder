@@ -1,10 +1,13 @@
 /**
  * `@codetracer/boundary-format`'s encoder and strict decoder at the edges
  * the shared byte vectors (`format.test.ts`) do not reach: the full range
- * of every integer wire type, the encoder's type checks, the stream rules
- * of spec §5.3 applied by {@link StreamRules} and {@link decodeLog} (frame
- * order, `Gap` and `End` bookkeeping, `seq` overflow, the inline-body limit
- * of both blob-carrying records) and the stream prefix's checks.
+ * of every integer wire type, the encoder's type and blobref checks, the
+ * stream rules of spec §5.3 applied by {@link StreamRules} and
+ * {@link decodeLog} (frame order, `Gap` and `End` bookkeeping, `seq`
+ * overflow, the inline-body limit of both blob-carrying records), the
+ * stream prefix's checks, and where a refusal is reported: the vectors
+ * record each refusal's code, not the offset a {@link BoundaryFormatError}
+ * carries.
  *
  * No mocks: every log is built with the real encoder and read back with the
  * real decoder. Each refusal is paired with the nearest log that is
@@ -28,6 +31,8 @@ import {
   encodeLog,
   streamPrefix,
 } from "../../packages/boundary-format/src/index.js";
+
+import { refusal, sharedVectors } from "./format-fixtures.js";
 
 const U64_MAX = (1n << 64n) - 1n;
 
@@ -160,6 +165,35 @@ describe("boundary-format encoder: wire ranges and types", () => {
     ).toEqual({ record: "Random", seq: 1n, src: 1, bytes: Uint8Array.of(7) });
   });
 
+  it("refuses a body that is not an inline or a 32-byte reference blobref", () => {
+    const withData = (data: unknown) => () =>
+      encodeFrame({ ...wsMessage(1n, 0), data } as BoundaryRecord);
+    const sha256 = new Uint8Array(32).fill(7);
+    // The negative controls.
+    expect(withData({ kind: "inline", bytes: Uint8Array.of(1) })).not.toThrow();
+    expect(withData({ kind: "ref", sha256, len: 1n })).not.toThrow();
+    for (const [label, bad] of [
+      ["inline bytes in a plain array", { kind: "inline", bytes: [1] }],
+      [
+        "a digest in a plain array",
+        { kind: "ref", sha256: [...sha256], len: 1n },
+      ],
+      [
+        "an unknown kind with bytes",
+        { kind: "other", bytes: Uint8Array.of(1) },
+      ],
+      ["an unknown kind with a digest", { kind: "other", sha256, len: 1n }],
+      [
+        "a 31-byte digest",
+        { kind: "ref", sha256: sha256.subarray(1), len: 1n },
+      ],
+      ["null", null],
+      ["undefined", undefined],
+    ] as const) {
+      expect(withData(bad), label).toThrow(TypeError);
+    }
+  });
+
   it("encodes a frame run as the concatenation of its frames", () => {
     // `encodeFrames` is the body of an uploaded batch; `encodeLog` is the
     // stream prefix followed by the same run.
@@ -289,6 +323,10 @@ describe("boundary-format stream prefix and frame length", () => {
   });
 
   it("reads a frame of exactly 64 MiB as truncated, one byte more as refused", () => {
+    // The limit as the format documents it ("1 <= len <= 64 MiB"), written
+    // out: a limit changed in the module fails here rather than moving the
+    // test with it.
+    expect(MAX_FRAME_LEN).toBe(64 * 1024 * 1024);
     // The length is refused as soon as its four bytes are read, never as a
     // truncation, and the limit itself is allowed (spec §5.3 rule 2).
     const declaring = (len: number) => {
@@ -298,5 +336,89 @@ describe("boundary-format stream prefix and frame length", () => {
     };
     expect(outcome(declaring(MAX_FRAME_LEN))).toBe("TruncatedMidRecord");
     expect(outcome(declaring(MAX_FRAME_LEN + 1))).toBe("FrameTooLarge");
+  });
+});
+
+describe("boundary-format refusal offsets", () => {
+  it("reports every refusal at the offset of the frame it is about", () => {
+    // The vectors record each refusal's code, not its offset, so the offset
+    // expected here is derived, from an assumption about the refusal
+    // vectors: each is a valid vector, its base, with an edit, and is
+    // refused in the first part of the base it differs from: the magic
+    // (refused at 0), the version byte (at 4), a frame (at its start) or
+    // the point right after the End (at the End's end). Up to that part
+    // the vector is the base, which decodes. The edit may run past that
+    // part (`header_not_first` swaps the first two frames); what is
+    // assumed is that the decoder refuses the vector there, not at a later
+    // frame. A vector made another way (an edit whose first changed frame
+    // still decodes, refused only further on) fails with a message naming
+    // the assumption: then the derived offset is wrong, not the decoder.
+    const assumption =
+      "the offset oracle assumes a refusal vector is refused in the first part of its valid base that it differs from (the magic, the version byte, a frame, or the point after the End)";
+    const vectors = sharedVectors();
+    let checked = 0;
+    for (const v of vectors.filter((x) => x.class === "refusal")) {
+      const base = vectors.find((b) => b.name === v.base);
+      expect(base?.class, `${v.name}'s base; ${assumption}`).toBe("valid");
+      const was = base!.data;
+      let first = 0;
+      while (
+        first < was.length &&
+        first < v.data.length &&
+        was[first] === v.data[first]
+      ) {
+        first++;
+      }
+      // The parts of the base, as [start, end): the magic, the version
+      // byte, each frame, and the empty point after the End.
+      const starts = decodeLog(was).offsets;
+      const parts: [number, number][] = [
+        [0, 4],
+        [4, 5],
+        ...starts.map((s, i): [number, number] => [
+          s,
+          starts[i + 1] ?? was.length,
+        ]),
+        [was.length, was.length],
+      ];
+      const [start] = parts.find(
+        ([s, e]) => s <= first && (first < e || (s === e && first === e)),
+      )!;
+      expect(
+        refusal(() => decodeLog(v.data)),
+        `${v.name} first differs from ${base!.name} at byte ${first}, in its part at ${start}; ${assumption}`,
+      ).toEqual({ code: v.want.error, offset: start });
+      checked++;
+    }
+    // Vacuity guard: the shared refusal set, not a stub of it.
+    expect(checked).toBeGreaterThan(60);
+
+    // The error names itself, so a refusal that is logged reads as one.
+    try {
+      decodeLog(Uint8Array.of(0x58));
+      expect.unreachable("a stream starting with 'X' decodes");
+    } catch (e) {
+      expect(e).toBeInstanceOf(BoundaryFormatError);
+      expect((e as Error).name).toBe("BoundaryFormatError");
+    }
+  });
+
+  it("reports a refusal of decodeRecord at the offset it is given, 0 by default", () => {
+    const unassigned = Uint8Array.of(0x5a);
+    expect(refusal(() => decodeRecord(unassigned))).toEqual({
+      code: "UnknownTag",
+      offset: 0,
+    });
+    expect(refusal(() => decodeRecord(unassigned, 1234))).toEqual({
+      code: "UnknownTag",
+      offset: 1234,
+    });
+    // A payload with no room for its tag is shorter than its fields.
+    expect(refusal(() => decodeRecord(new Uint8Array(0), 9))).toEqual({
+      code: "FieldOverrun",
+      offset: 9,
+    });
+    // The negative control: a frame's payload decodes to its record.
+    expect(roundTrip(clock(7n))).toEqual(clock(7n));
   });
 });

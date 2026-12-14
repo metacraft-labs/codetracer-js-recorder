@@ -5,7 +5,9 @@
  * `recordFromJson` documents that it throws on an unknown kind, a missing
  * or extra field, or a value of the wrong type, and `fromHex` that it takes
  * nothing but an even run of lowercase hex digits; these pin both, next to
- * the round trip they guard.
+ * the round trip they guard. The shared vectors (`format.test.ts`) read
+ * only well-formed JSON, the Rust side's expectations, so the refusals are
+ * pinned here alone.
  */
 
 import { describe, expect, it } from "vitest";
@@ -23,10 +25,34 @@ const CLOCK_JSON = { record: "Clock", seq: "1", src: 1, bits: "0" };
 
 const MARK_JSON = { record: "Mark", seq: "1", name: "n", data: "d" };
 
+const RANDOM_JSON = { record: "Random", seq: "1", src: 1, bytes: "0102" };
+
+/** A NetResponse with an inline body: a record with a `blobref` field. */
+const NET_RESPONSE_JSON = {
+  record: "NetResponse",
+  seq: "1",
+  req_id: "1",
+  outcome: 1,
+  status: 200,
+  status_text: "OK",
+  url: "https://example.test/api",
+  redirected: 0,
+  response_type: 1,
+  headers: "{}",
+  body: { kind: "inline", bytes: "01" },
+};
+
 const with_ = (
   base: { [key: string]: Json },
   over: { [key: string]: Json },
 ): Json => ({ ...base, ...over });
+
+/** `base` without its field `field`. */
+const without = (base: { [key: string]: Json }, field: string): Json => {
+  const out = { ...base };
+  delete out[field];
+  return out;
+};
 
 describe("boundary-format canonical JSON", () => {
   it("round-trips every byte value through hex", () => {
@@ -96,13 +122,82 @@ describe("boundary-format canonical JSON", () => {
     expect(() => recordFromJson(with_(MARK_JSON, { data: null }))).toThrow(
       TypeError,
     );
+    // A `bytes` field given a number, an array (even an empty one, which
+    // holds no bytes either way), or an odd run of digits.
+    expect(recordFromJson(RANDOM_JSON)).toMatchObject({
+      bytes: Uint8Array.of(1, 2),
+    });
+    for (const bytes of [12, [], ["0102"], "abc"]) {
+      expect(
+        () => recordFromJson(with_(RANDOM_JSON, { bytes })),
+        JSON.stringify(bytes),
+      ).toThrow(TypeError);
+    }
   });
 
   it("refuses a missing or an extra field", () => {
-    const { bits: _bits, ...missing } = CLOCK_JSON;
-    expect(() => recordFromJson(missing)).toThrow(TypeError);
+    // Each field of each wire type, a u64 and a u8 among them, is required.
+    for (const field of ["seq", "src", "bits"]) {
+      expect(() => recordFromJson(without(CLOCK_JSON, field)), field).toThrow(
+        TypeError,
+      );
+    }
     expect(() => recordFromJson(with_(CLOCK_JSON, { extra: 0 }))).toThrow(
       /Clock has no field extra/,
     );
+  });
+
+  it("refuses an unknown or missing record kind", () => {
+    expect(() => recordFromJson(without(CLOCK_JSON, "record"))).toThrow(
+      TypeError,
+    );
+    for (const record of ["Nope", "clock", "", 0x44, null]) {
+      expect(
+        () => recordFromJson(with_(CLOCK_JSON, { record })),
+        JSON.stringify(record),
+      ).toThrow(TypeError);
+    }
+  });
+
+  it("refuses a blobref that is not an inline or a reference body", () => {
+    const sha256 = "07".repeat(32);
+    // The negative controls: both kinds read back.
+    expect(
+      recordFromJson(
+        with_(NET_RESPONSE_JSON, { body: { kind: "inline", bytes: "0102" } }),
+      ),
+    ).toMatchObject({ body: { kind: "inline", bytes: Uint8Array.of(1, 2) } });
+    expect(
+      recordFromJson(
+        with_(NET_RESPONSE_JSON, { body: { kind: "ref", sha256, len: "9" } }),
+      ),
+    ).toMatchObject({ body: { kind: "ref", len: 9n } });
+    expect(() => recordFromJson(without(NET_RESPONSE_JSON, "body"))).toThrow(
+      TypeError,
+    );
+    const refused: Json[] = [
+      null,
+      [],
+      "0102",
+      { kind: "inline" },
+      { kind: "inline", bytes: 1 },
+      // Bytes and digests are hex strings; an array, even an empty one,
+      // is not one.
+      { kind: "inline", bytes: [] },
+      { kind: "ref", sha256: [], len: "9" },
+      { kind: "ref", len: "9" },
+      { kind: "ref", sha256, len: 9 },
+      { kind: "ref", sha256 },
+      { kind: "other", bytes: "0102" },
+      { kind: "other", sha256, len: "9" },
+      { bytes: "0102" },
+      { sha256, len: "9" },
+    ];
+    for (const body of refused) {
+      expect(
+        () => recordFromJson(with_(NET_RESPONSE_JSON, { body })),
+        JSON.stringify(body),
+      ).toThrow(TypeError);
+    }
   });
 });
