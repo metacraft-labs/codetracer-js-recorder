@@ -625,6 +625,18 @@ globalThis.__ct = {
     } catch(e) {}
     return value;
   },
+  // An exception left the call: the instrumenter's \`catch\` around each
+  // function body calls \`throw __ct.unwind(fnId, e)\`, so this returns the
+  // exception unchanged.  It is a ret event (2) carrying the exception
+  // instead of a return value, which closes the frame before the handler's
+  // first step.
+  unwind: function(fnId, exception) {
+    try {
+      checkAsyncContext();
+      pushEvent(2, fnId, { exception: encodeValue(exception) });
+    } catch(e) {}
+    return exception;
+  },
   // M16a: synthetic per-assignment write event emitted by the
   // instrumenter (see packages/instrumenter/src/visitor.ts).  Event
   // type 7 = EVENT_ASSIGNMENT (distinct from the IO EVENT_WRITE at

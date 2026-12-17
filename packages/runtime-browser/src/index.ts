@@ -579,6 +579,15 @@ export interface CtBrowserRuntime {
   step(siteId: number, locals?: readonly unknown[]): void;
   enter(fnId: number, argsLike: IArguments | unknown[]): void;
   ret(fnId: number, value?: unknown): unknown;
+  /**
+   * An exception left the call to `fnId` (`throw __ct.unwind(fnId, e)`
+   * from the instrumenter's `catch` around each function body); returns
+   * `exception` unchanged. The daemon's `Return` message has no exception
+   * field, and widening it is a wire-protocol change of its own, so the
+   * frame is closed by a `Return` with no value: closing it is what keeps
+   * the handler's steps in the catching frame.
+   */
+  unwind(fnId: number, exception: unknown): unknown;
   write(siteId: number, value?: unknown): void;
   value(name: string, value: unknown): void;
   /**
@@ -831,6 +840,14 @@ export function createBrowserRuntime(
       });
       return value;
     },
+    unwind(fnId: number, exception: unknown): unknown {
+      enqueue({
+        kind: "Return",
+        fnId,
+        returnValue: encodeValue(undefined),
+      });
+      return exception;
+    },
     write(siteId: number, value?: unknown): void {
       enqueue({ kind: "Assignment", siteId, value: encodeValue(value) });
     },
@@ -895,6 +912,9 @@ function noopRuntime(endpoint = ""): CtBrowserRuntime {
     enter(): void {},
     ret(_fnId: number, value?: unknown): unknown {
       return value;
+    },
+    unwind(_fnId: number, exception: unknown): unknown {
+      return exception;
     },
     write(): void {},
     value(): void {},

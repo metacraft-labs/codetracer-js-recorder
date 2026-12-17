@@ -1,0 +1,495 @@
+/**
+ * A call that an exception leaves records its exit.
+ *
+ * The replay derives every step's frame from the call and exit records
+ * around it. A call an exception leaves used to record no exit, so the
+ * handler that caught the exception, everything its callers ran afterwards
+ * and every later call were attributed one frame deeper per unwound call,
+ * for the rest of the trace: Step Over from a call that throws stopped in
+ * the handler as if it were deeper, and Step Out returned to the wrong
+ * frame. The instrumenter now runs each function body inside a `catch`
+ * that reports the exit with `__ct.unwind` and rethrows (`guardBody` in
+ * `packages/instrumenter/src/visitor.ts`).
+ *
+ * Each test checks the property on the real event stream and, as a
+ * negative control, that the same predicate rejects that stream with its
+ * unwind exits removed, which is the stream the recorder produced before
+ * the fix. Each also checks that the exception really crossed the frames
+ * it is about (vacuity guard).
+ */
+
+import { describe, it, expect } from "vitest";
+import {
+  runLogged,
+  framedSteps,
+  firstStepOn,
+  withoutUnwinds,
+  type LoggedEvent,
+} from "../helpers/frame-log";
+
+/** The program the debugger's motion conformance suite records. */
+const CAUGHT_TWO_FRAMES_BELOW = `function deepThrow(value) {
+  throw new Error(String(value));
+}
+function midPass(value) {
+  deepThrow(value);
+  return value;
+}
+function catchSite(value) {
+  try {
+    midPass(value);
+    return "no error";
+  } catch (error) {
+    return "caught";
+  }
+}
+function after() {
+  return 1;
+}
+function phase() {
+  const outcome = catchSite(9);
+  after();
+  return outcome;
+}
+`;
+
+/** How many times each function was entered and exited, and how. */
+function exits(events: LoggedEvent[], fn: string) {
+  return {
+    enters: events.filter((e) => e.kind === "enter" && e.fn === fn).length,
+    rets: events.filter((e) => e.kind === "ret" && e.fn === fn).length,
+    unwinds: events.filter((e) => e.kind === "unwind" && e.fn === fn).length,
+  };
+}
+
+/** Whether every call has exactly one exit, and no exit has no call. */
+function balanced(events: LoggedEvent[]): boolean {
+  let depth = 0;
+  for (const e of events) {
+    if (e.kind === "enter") depth++;
+    else if (e.kind === "ret" || e.kind === "unwind") {
+      if (--depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+/**
+ * The property for CAUGHT_TWO_FRAMES_BELOW: the handler's first step (line
+ * 13) is in catchSite's frame, at catchSite's depth, and the call made
+ * after catchSite returned is one level below phase, like catchSite.
+ */
+function handlerInCatcherFrame(events: LoggedEvent[]): void {
+  const steps = framedSteps(events);
+  // Line 9 is catchSite's first body step (line 8, the declaration, is a
+  // module-level step).
+  const catchDef = firstStepOn(steps, 9);
+  const handler = firstStepOn(steps, 13);
+  expect(handler.fn, "the handler runs in catchSite's frame").toBe("catchSite");
+  expect(handler.depth, "the handler runs at catchSite's depth").toBe(
+    catchDef.depth,
+  );
+  const afterDef = firstStepOn(steps, 17);
+  expect(afterDef.fn).toBe("after");
+  expect(afterDef.depth, "after() is a sibling of catchSite").toBe(
+    catchDef.depth,
+  );
+  const phaseNext = firstStepOn(steps, 22);
+  expect(phaseNext.fn).toBe("phase");
+  expect(phaseNext.depth).toBe(catchDef.depth - 1);
+}
+
+describe("a call an exception leaves records its exit", () => {
+  it("the handler of an exception thrown two frames below runs in the catching frame", () => {
+    const log = runLogged(CAUGHT_TWO_FRAMES_BELOW, "phase()");
+    // Vacuity guard: the exception really unwound two frames, and the
+    // program's result is unchanged.
+    expect(log.result).toBe("caught");
+    expect(exits(log.events, "deepThrow")).toEqual({
+      enters: 1,
+      rets: 0,
+      unwinds: 1,
+    });
+    expect(exits(log.events, "midPass")).toEqual({
+      enters: 1,
+      rets: 0,
+      unwinds: 1,
+    });
+    expect(balanced(log.events)).toBe(true);
+    handlerInCatcherFrame(log.events);
+    // Both unwinds are recorded before the handler's first step.
+    const handlerAt = log.events.findIndex(
+      (e) => e.kind === "step" && e.line === 13,
+    );
+    const lastUnwind = log.events.findLastIndex((e) => e.kind === "unwind");
+    expect(lastUnwind).toBeLessThan(handlerAt);
+    // The exception reported is the one thrown.
+    const unwound = log.events.filter((e) => e.kind === "unwind") as Array<{
+      exception: unknown;
+    }>;
+    expect(unwound[0].exception).toBe(unwound[1].exception);
+    expect((unwound[0].exception as Error).message).toBe("9");
+  });
+
+  it("negative control: the stream without unwind exits is rejected", () => {
+    const log = runLogged(CAUGHT_TWO_FRAMES_BELOW, "phase()");
+    expect(() => handlerInCatcherFrame(withoutUnwinds(log.events))).toThrow(
+      /the handler runs in catchSite's frame/,
+    );
+    expect(balanced(withoutUnwinds(log.events))).toBe(false);
+  });
+
+  it("an exception that escapes to the top level closes every frame it leaves", () => {
+    const program = `function c() {
+  throw new TypeError("top");
+}
+function b() {
+  c();
+}
+function a() {
+  b();
+}
+`;
+    const log = runLogged(program, "a()");
+    // Vacuity guard: the exception escaped three frames, unchanged.
+    expect(log.threw).toBe(true);
+    expect(log.thrown).toBeInstanceOf(TypeError);
+    expect((log.thrown as Error).message).toBe("top");
+    for (const fn of ["a", "b", "c"]) {
+      expect(exits(log.events, fn), fn).toEqual({
+        enters: 1,
+        rets: 0,
+        unwinds: 1,
+      });
+    }
+    // Innermost first, each carrying the exception that escaped.
+    const unwinds = log.events.filter((e) => e.kind === "unwind") as Array<{
+      fn: string;
+      exception: unknown;
+    }>;
+    expect(unwinds.map((e) => e.fn)).toEqual(["c", "b", "a"]);
+    for (const e of unwinds) expect(e.exception).toBe(log.thrown);
+    expect(balanced(log.events)).toBe(true);
+    expect(balanced(withoutUnwinds(log.events))).toBe(false);
+  });
+
+  it("a finally block runs in its own function's frame, and the handler in the caller's", () => {
+    const program = `function g() {
+  try {
+    throw new Error("x");
+  } finally {
+    cleanup();
+  }
+}
+function cleanup() {
+  return 0;
+}
+function h() {
+  try {
+    g();
+  } catch (e) {
+    return "handled";
+  }
+}
+`;
+    const log = runLogged(program, "h()");
+    expect(log.result).toBe("handled");
+    expect(exits(log.events, "g")).toEqual({ enters: 1, rets: 0, unwinds: 1 });
+    const check = (events: LoggedEvent[]) => {
+      const steps = framedSteps(events);
+      const gDef = firstStepOn(steps, 2);
+      const fin = firstStepOn(steps, 5);
+      expect(fin.fn, "the finally runs in g's frame").toBe("g");
+      expect(fin.depth).toBe(gDef.depth);
+      const handler = firstStepOn(steps, 15);
+      expect(handler.fn, "the handler runs in h's frame").toBe("h");
+      expect(handler.depth).toBe(gDef.depth - 1);
+    };
+    check(log.events);
+    expect(() => check(withoutUnwinds(log.events))).toThrow(
+      /the handler runs in h's frame/,
+    );
+  });
+
+  it("a rethrown exception closes the rethrowing frame once", () => {
+    const program = `function g() {
+  try {
+    throw new Error("first");
+  } catch (e) {
+    note(e);
+    throw e;
+  }
+}
+function note(e) {
+  return e.message;
+}
+function h() {
+  try {
+    g();
+  } catch (e) {
+    return e.message;
+  }
+}
+`;
+    const log = runLogged(program, "h()");
+    expect(log.result).toBe("first");
+    expect(exits(log.events, "g")).toEqual({ enters: 1, rets: 0, unwinds: 1 });
+    expect(exits(log.events, "note")).toEqual({
+      enters: 1,
+      rets: 1,
+      unwinds: 0,
+    });
+    const steps = framedSteps(log.events);
+    const gDef = firstStepOn(steps, 2);
+    // g's own catch runs in g's frame, h's handler in h's.
+    expect(firstStepOn(steps, 6)).toMatchObject({ fn: "g", depth: gDef.depth });
+    expect(firstStepOn(steps, 16)).toMatchObject({
+      fn: "h",
+      depth: gDef.depth - 1,
+    });
+    expect(balanced(log.events)).toBe(true);
+  });
+
+  it("a finally that throws away a return closes the frame once, by the exception", () => {
+    const program = `function g() {
+  try {
+    return 1;
+  } finally {
+    throw new Error("x");
+  }
+}
+function h() {
+  try {
+    g();
+  } catch (e) {
+    return 3;
+  }
+}
+`;
+    const log = runLogged(program, "h()");
+    expect(log.result).toBe(3);
+    expect(exits(log.events, "g")).toEqual({ enters: 1, rets: 0, unwinds: 1 });
+    expect(firstStepOn(framedSteps(log.events), 12).fn).toBe("h");
+    expect(balanced(log.events)).toBe(true);
+  });
+
+  it("constructors, derived ones included, close their frame when they throw", () => {
+    const program = `class Base {
+  constructor() {
+    throw new Error("base");
+  }
+}
+class Derived extends Base {
+  constructor() {
+    const before = 1;
+    super();
+  }
+}
+function make() {
+  try {
+    new Derived();
+  } catch (e) {
+    return e.message;
+  }
+}
+`;
+    const log = runLogged(program, "make()");
+    expect(log.result).toBe("base");
+    // Both constructors were entered and unwound.
+    expect(exits(log.events, "constructor")).toEqual({
+      enters: 2,
+      rets: 0,
+      unwinds: 2,
+    });
+    const steps = framedSteps(log.events);
+    const makeBody = firstStepOn(steps, 13);
+    expect(firstStepOn(steps, 16)).toMatchObject({
+      fn: "make",
+      depth: makeBody.depth,
+    });
+    expect(balanced(log.events)).toBe(true);
+  });
+
+  it("an arrow function with an expression body closes its frame when it throws", () => {
+    const program = `const boom = () => { throw new Error("b"); };
+const viaArrow = () => boom();
+function h() {
+  try {
+    viaArrow();
+  } catch (e) {
+    return "ok";
+  }
+}
+`;
+    const log = runLogged(program, "h()");
+    expect(log.result).toBe("ok");
+    expect(exits(log.events, "<arrow>")).toEqual({
+      enters: 2,
+      rets: 0,
+      unwinds: 2,
+    });
+    expect(firstStepOn(framedSteps(log.events), 7).fn).toBe("h");
+    expect(balanced(log.events)).toBe(true);
+  });
+
+  it("an async function closes its frame when it rejects after an await", async () => {
+    const program = `async function g() {
+  await null;
+  throw new Error("late");
+}
+async function h() {
+  try {
+    await g();
+  } catch (e) {
+    return e.message;
+  }
+}
+`;
+    const log = runLogged(program, "h()");
+    expect(await (log.result as Promise<string>)).toBe("late");
+    expect(exits(log.events, "g")).toEqual({ enters: 1, rets: 0, unwinds: 1 });
+    expect(exits(log.events, "h")).toEqual({ enters: 1, rets: 1, unwinds: 0 });
+    // g's exit is recorded before h's handler step.
+    const gExit = log.events.findIndex(
+      (e) => e.kind === "unwind" && e.fn === "g",
+    );
+    const handler = log.events.findIndex(
+      (e) => e.kind === "step" && e.line === 9,
+    );
+    expect(gExit).toBeGreaterThanOrEqual(0);
+    expect(gExit).toBeLessThan(handler);
+  });
+
+  it("a generator closes its frame when it throws, and when an exception is thrown into it", () => {
+    const program = `function* own() {
+  yield 1;
+  throw new Error("own");
+}
+function* thrownInto() {
+  yield 1;
+  yield 2;
+}
+function drive() {
+  const out = [];
+  try {
+    for (const v of own()) out.push(v);
+  } catch (e) {
+    out.push(e.message);
+  }
+  const it = thrownInto();
+  it.next();
+  try {
+    it.throw(new Error("into"));
+  } catch (e) {
+    out.push(e.message);
+  }
+  return out;
+}
+`;
+    const log = runLogged(program, "drive()");
+    expect(log.result).toEqual([1, "own", "into"]);
+    expect(exits(log.events, "own")).toEqual({
+      enters: 1,
+      rets: 0,
+      unwinds: 1,
+    });
+    expect(exits(log.events, "thrownInto")).toEqual({
+      enters: 1,
+      rets: 0,
+      unwinds: 1,
+    });
+  });
+
+  it("an async generator whose returned promise rejects records one exit, by the exception", async () => {
+    const program = `async function* g() {
+  return Promise.reject(new Error("r"));
+}
+async function* gWrapped() {
+  try {
+    return Promise.reject(new Error("w"));
+  } finally {
+    void 0;
+  }
+}
+async function* gOk() {
+  return Promise.resolve(5);
+}
+`;
+    for (const [fn, message] of [
+      ["g", "r"],
+      ["gWrapped", "w"],
+    ]) {
+      const log = runLogged(program, `${fn}().next()`);
+      await expect(log.result as Promise<unknown>).rejects.toThrow(message);
+      expect(exits(log.events, fn), fn).toEqual({
+        enters: 1,
+        rets: 0,
+        unwinds: 1,
+      });
+    }
+    // A fulfilled returned promise reports its value, once.
+    const ok = runLogged(program, "gOk().next()");
+    expect(await (ok.result as Promise<unknown>)).toEqual({
+      value: 5,
+      done: true,
+    });
+    const rets = ok.events.filter((e) => e.kind === "ret" && e.fn === "gOk");
+    expect(rets).toEqual([{ kind: "ret", fn: "gOk", value: 5 }]);
+  });
+});
+
+describe("guarding a body keeps its declarations valid and meaning what they did", () => {
+  it("a function declaration that shares a var's name", () => {
+    const program = `function f() {
+  var g = 1;
+  function g() {
+    return 2;
+  }
+  return typeof g;
+}
+`;
+    expect(runLogged(program, "f()").result).toBe("number");
+  });
+
+  it("a function declaration declared twice, in strict code", () => {
+    const program = `"use strict";
+function f() {
+  function a() {
+    return 1;
+  }
+  const first = a();
+  function a() {
+    return 2;
+  }
+  return [first, a(), a.name];
+}
+`;
+    expect(runLogged(program, "f()").result).toEqual([2, 2, "a"]);
+  });
+
+  it("a function declaration that shares a parameter's name, as `arguments` sees it", () => {
+    const program = `function f(x) {
+  function x() {
+    return 1;
+  }
+  return [typeof x, typeof arguments[0]];
+}
+`;
+    expect(runLogged(program, "f(5)").result).toEqual(["function", "function"]);
+  });
+
+  it("a function declaration that shares a var's name still sees the body's let, const and class", () => {
+    const program = `function f() {
+  const k = 3;
+  let m = 4;
+  class C {}
+  function read() {
+    return [k, m, typeof C];
+  }
+  var read;
+  return read();
+}
+`;
+    expect(runLogged(program, "f()").result).toEqual([3, 4, "function"]);
+  });
+});

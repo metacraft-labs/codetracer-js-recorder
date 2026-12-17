@@ -258,6 +258,14 @@ ${recorderVersionDeclaration()}
       enqueue({ kind: "Return", fnId: fnId, returnValue: encodeValue(value) });
       return value;
     },
+    // An exception left the call. The daemon's "Return" message has no
+    // exception field (widening it is a wire-protocol change of its own),
+    // so the frame is closed by a Return with no value; closing it is what
+    // keeps the handler's steps in the catching frame.
+    unwind: function (fnId, exception) {
+      enqueue({ kind: "Return", fnId: fnId, returnValue: encodeValue(undefined) });
+      return exception;
+    },
     write: function (siteId) { enqueue({ kind: "Assignment", siteId: siteId }); },
     markCorrelation: function (direction, boundary, key, payload, showText) {
       var evt = { kind: "CorrelationMarker", direction: direction, boundary: boundary, key: key };

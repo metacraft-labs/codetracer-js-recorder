@@ -233,6 +233,12 @@ struct ValueEntry {
     args: Option<Vec<EncodedValue>>,
     #[serde(default)]
     return_value: Option<EncodedValue>,
+    /// The value a call was left by when an exception unwound it
+    /// (`__ct.unwind`): present on a `ret` event instead of
+    /// `return_value`, and recorded as the call's exception rather than
+    /// a return value.
+    #[serde(default)]
+    exception: Option<EncodedValue>,
     #[serde(default)]
     assignment_value: Option<EncodedValue>,
     /// M37: values of the locals visible at a step event, positionally
@@ -482,6 +488,13 @@ struct ReturnRecord {
     return_value: ValueRecord,
 }
 
+/// The exit of a call that an exception unwound: the call closes like a
+/// return, but its record carries the exception and no return value.
+#[derive(Debug, Clone, Serialize)]
+struct UnwindRecord {
+    exception: ValueRecord,
+}
+
 /// Mirrors `codetracer_trace_types::RecordEvent`.
 #[derive(Debug, Clone, Serialize)]
 struct RecordEvent {
@@ -549,6 +562,8 @@ enum TraceEvent {
     Step(StepRecord),
     Call(CallRecord),
     Return(ReturnRecord),
+    /// A call left by an exception (see [`UnwindRecord`]).
+    Unwind(UnwindRecord),
     Event(RecordEvent),
     // The Value variant mirrors upstream `codetracer_trace_types::TraceEvent`
     // for tag-discriminator completeness. The JS recorder doesn't emit standalone
@@ -1642,9 +1657,21 @@ pub fn append_events(
                     }));
                 }
             }
-            // ret (return)
+            // ret (return), or the exit of a call an exception unwound
             2 => {
                 let mut pending_events: Vec<TraceEvent> = Vec::new();
+                // An unwound call is still a `ret` event, so that an addon
+                // that does not know the `exception` field still closes the
+                // frame; only the record it writes differs.
+                if let Some(exc) = value_map.get(&i).and_then(|e| e.exception.as_ref()) {
+                    let exception =
+                        encoded_to_value_record(exc, &mut state.type_registry, &mut pending_events);
+                    state.events.extend(pending_events);
+                    state
+                        .events
+                        .push(TraceEvent::Unwind(UnwindRecord { exception }));
+                    continue;
+                }
                 let return_value = if let Some(entry) = value_map.get(&i) {
                     if let Some(rv) = &entry.return_value {
                         encoded_to_value_record(rv, &mut state.type_registry, &mut pending_events)
@@ -2270,6 +2297,14 @@ fn write_binary_trace(
                 let v =
                     local_value_to_upstream(&rr.return_value, &state.type_registry, &mut writer);
                 writer.register_return(v);
+            }
+            TraceEvent::Unwind(ur) => {
+                // Closes the innermost call like `register_return`, with the
+                // exception in place of a return value, so the steps that
+                // follow (the handler's, or the caller's after it) are
+                // attributed to the frame that is really executing.
+                let v = local_value_to_upstream(&ur.exception, &state.type_registry, &mut writer);
+                writer.register_return_exception(&v);
             }
             TraceEvent::Value(fvr) => {
                 // Look up variable name — we need the name string, not just the ID.

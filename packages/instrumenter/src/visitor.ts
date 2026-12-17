@@ -1731,6 +1731,12 @@ function getFunctionName(node: {
   return "<anonymous>";
 }
 
+/** Whether a function node (any SWC `Fn` shape) is an async generator. */
+function isAsyncGenerator(fn: unknown): boolean {
+  const f = fn as { async?: boolean; generator?: boolean };
+  return Boolean(f.async && f.generator);
+}
+
 function transformFunctionDecl(
   decl: FunctionDeclaration,
   ctx: TransformContext,
@@ -1755,7 +1761,14 @@ function transformFunctionDecl(
     resolved.col,
   );
 
-  instrumentFunctionBody(decl.body, fnId, ctx, params);
+  instrumentFunctionBody(
+    decl.body,
+    fnId,
+    ctx,
+    params,
+    false,
+    isAsyncGenerator(decl),
+  );
 }
 
 function transformFunctionExpression(
@@ -1784,7 +1797,14 @@ function transformFunctionExpression(
     resolved.col,
   );
 
-  instrumentFunctionBody(expr.body, fnId, ctx, params);
+  instrumentFunctionBody(
+    expr.body,
+    fnId,
+    ctx,
+    params,
+    false,
+    isAsyncGenerator(expr),
+  );
 }
 
 function transformArrowFunction(
@@ -1819,7 +1839,7 @@ function transformArrowFunction(
     );
   } else {
     // Arrow with expression body: (x) => expr
-    // Transform to: (x) => { __ct.enter(fnId, arguments); __ct.step(siteId); return __ct.ret(fnId, expr); }
+    // Transform to: (x) => { __ct.enter(fnId, [x]); try { __ct.step(siteId); return __ct.ret(fnId, expr); } catch (e) { throw __ct.unwind(fnId, e); } }
     const originalExpr = expr.body as Expression;
     transformExpression(originalExpr, ctx);
 
@@ -1845,8 +1865,14 @@ function transformArrowFunction(
 
     const block = mkBlock([
       mkArrowEnterCall(fnId, params),
-      mkStepCall(stepSiteId, bodyLocals),
-      mkReturnStmt(mkRetExpr(fnId, originalExpr)) as Statement,
+      ...guardBody(
+        [
+          mkStepCall(stepSiteId, bodyLocals),
+          mkReturnStmt(mkRetExpr(fnId, originalExpr)) as Statement,
+        ],
+        fnId,
+        params,
+      ),
     ]);
 
     (expr as { body: BlockStatement | Expression }).body = block;
@@ -1884,7 +1910,14 @@ function transformMethodProperty(
     resolved.line,
     resolved.col,
   );
-  instrumentFunctionBody(fn.body, fnId, ctx, params);
+  instrumentFunctionBody(
+    fn.body,
+    fnId,
+    ctx,
+    params,
+    false,
+    isAsyncGenerator(fn),
+  );
 }
 
 function transformGetterProperty(
@@ -2038,7 +2071,14 @@ function transformClassMethod(cm: ClassMethod, ctx: TransformContext): void {
     resolved.col,
   );
 
-  instrumentFunctionBody(fn.body, fnId, ctx, params);
+  instrumentFunctionBody(
+    fn.body,
+    fnId,
+    ctx,
+    params,
+    false,
+    isAsyncGenerator(fn),
+  );
 }
 
 // ---------- core function body instrumentation ----------
@@ -2085,6 +2125,9 @@ function instrumentFunctionBody(
   // Arrow functions have no `arguments` binding, so their entry event
   // has to name the parameters explicitly. See mkArrowEnterCall.
   isArrow: boolean = false,
+  // An async generator's `return` awaits its value inside the body, so a
+  // rejection leaves the call by an exception: see awaitReturnedValue.
+  isAsyncGenerator: boolean = false,
 ): void {
   const mkEntry = (id: number): Statement =>
     isArrow ? mkArrowEnterCall(id, paramNames ?? []) : mkEnterCall(id);
@@ -2115,6 +2158,7 @@ function instrumentFunctionBody(
       fnId,
       ctx,
       wrapped.has(stmt) ? PENDING_RETURN : undefined,
+      isAsyncGenerator,
     );
   }
 
@@ -2168,6 +2212,8 @@ function instrumentFunctionBody(
   // `super()`.
   withSteps.push(mkEntry(fnId));
   emitParamWrites();
+  // Everything after the entry runs inside the unwind guard (guardBody).
+  const guardedFrom = withSteps.length;
 
   for (let i = dirCount; i < stmts.length; i++) {
     if (isExecutableStatement(stmts[i])) {
@@ -2194,15 +2240,232 @@ function instrumentFunctionBody(
   }
 
   // Replace body stmts, declaring the wrappers' locals (PENDING_RETURN)
-  // first, before any statement that may use them
-  body.stmts =
-    wrapped.size > 0
-      ? [
-          ...withSteps.slice(0, dirCount),
-          mkPendingDecl(PENDING_RETURN),
-          ...withSteps.slice(dirCount),
-        ]
-      : withSteps;
+  // first, before any statement that may use them, and run the body
+  // proper inside the unwind guard.
+  const guarded = guardBody(
+    withSteps.slice(guardedFrom),
+    fnId,
+    paramNames ?? [],
+  );
+  body.stmts = [
+    ...withSteps.slice(0, dirCount),
+    ...(wrapped.size > 0 ? [mkPendingDecl(PENDING_RETURN)] : []),
+    ...withSteps.slice(dirCount, guardedFrom),
+    ...guarded,
+  ];
+}
+
+// ---------- calls an exception leaves: the unwind guard ----------
+
+/**
+ * The name of the guard's `catch` parameter. It begins with `__ct`, the
+ * prefix the instrumentation reserves, and is scoped to the `catch` block.
+ */
+const UNWIND_EXCEPTION = "__ct_exception";
+
+/**
+ * Run a function body (everything after its `__ct.enter`) inside
+ *
+ *     try {
+ *       …the body…
+ *     } catch (e) {
+ *       throw __ct.unwind(fnId, e);
+ *     }
+ *
+ * so that a call an exception leaves records its exit, as a return does.
+ * The trace's frames are derived from its call and return records alone:
+ * without the exit, every step after the exception (the handler of the
+ * function that catches it, and everything its callers run afterwards) is
+ * attributed to a frame one level deeper per unwound call, for the rest of
+ * the trace. `__ct.unwind` records the exit, carrying the exception instead
+ * of a return value, and returns the exception, which is thrown on
+ * unchanged: the same value, with the stack it was created with.
+ *
+ * Why the guard is in the callee, and is a `catch`:
+ *
+ * - The exit is recorded where the exception leaves the frame, so it is
+ *   recorded whatever catches the exception: an instrumented handler, code
+ *   that is not instrumented (a library's `try`, the promise machinery of
+ *   an async function or of an awaited call, an event emitter), or nothing,
+ *   when the exception reaches the top level. A handler-side design (close
+ *   the frames deeper than the handler's when the handler starts) would
+ *   miss every case where the catcher is not instrumented, and would have
+ *   to track depth per async context.
+ * - It is exactly once. The exit of a call is recorded by `__ct.ret` when a
+ *   `return` evaluates its value, or, in a statement wrapped for its
+ *   `finally` (wrapForFinally), after the last `finally` has run; nothing
+ *   that runs after that can throw inside the body. A `finally` that
+ *   throws discards the return in progress (keepPendingAcrossFinally), so
+ *   that call's exit is the unwind. `finally` blocks, rethrows and catches
+ *   inside the body run before the guard sees the exception, and in the
+ *   function's own frame. An async function or generator runs its body,
+ *   guard included, on every resumption, so an exception thrown after an
+ *   `await` or into a suspended generator is recorded when it leaves the
+ *   body, like its return would be.
+ * - It costs nothing on the normal path: V8 compiles a `try`/`catch` into
+ *   the optimised code with no work on entry or exit
+ *   (https://v8.dev/blog/v8-release-60 and
+ *   https://v8.dev/blog/turbofan-jit), where a `try`/`finally` that told
+ *   the two exits apart would need a flag written by every return.
+ *
+ * Wrapping the body puts its declarations in a block. That changes
+ * nothing for `let`, `const`, `class` and `var`, nor for a function
+ * declaration that every statement of the body sees anyway, except where a
+ * function declaration's name is also a parameter's or a `var`'s, or is
+ * declared twice: see hoistCollidingFunctions.
+ */
+function guardBody(
+  stmts: Statement[],
+  fnId: number,
+  paramNames: string[],
+): Statement[] {
+  const { hoisted, guarded } = hoistCollidingFunctions(stmts, paramNames);
+  const unwind: Statement = {
+    type: "ThrowStatement",
+    span: DUMMY_SPAN,
+    argument: mkCallExpr(mkMemberExpr("__ct", "unwind"), [
+      mkNumericLiteral(fnId),
+      mkIdentifier(UNWIND_EXCEPTION),
+    ]),
+  } as unknown as Statement;
+  return [
+    ...hoisted,
+    {
+      type: "TryStatement",
+      span: DUMMY_SPAN,
+      block: mkBlock(guarded),
+      handler: {
+        type: "CatchClause",
+        span: DUMMY_SPAN,
+        param: {
+          type: "Identifier",
+          span: DUMMY_SPAN,
+          ctxt: 0,
+          value: UNWIND_EXCEPTION,
+          optional: false,
+          typeAnnotation: null,
+        },
+        body: mkBlock([unwind]),
+      },
+      finalizer: null,
+    } as unknown as Statement,
+  ];
+}
+
+/**
+ * Keep the body's function declarations valid and meaning what they did
+ * once guardBody has put them in a block.
+ *
+ * At the top level of a function body a function declaration may share
+ * its name with a `var` or another function declaration, and in a block
+ * it may not (https://tc39.es/ecma262/#sec-block-static-semantics-early-errors):
+ * the guarded body would be a SyntaxError. And at the top level a
+ * declaration that shares a parameter's name replaces the parameter's
+ * value, which in sloppy code `arguments` reflects; in a block it would
+ * only shadow the parameter.
+ *
+ * Each such declaration `function f(…) {…}` therefore becomes `var f;`
+ * before the guard and `f = function (…) {…};` as the guarded block's
+ * first statements, in source order, so the last declaration wins, as it
+ * does at the top level. That is what the top level does too: the
+ * function is created and bound before any statement of the body runs
+ * (https://tc39.es/ecma262/#sec-functiondeclarationinstantiation), it
+ * closes over the body's declarations, and the anonymous function takes
+ * the name `f` from the assignment
+ * (https://tc39.es/ecma262/#sec-runtime-semantics-namedevaluation).
+ * The step before the declaration stays where it was. Declarations that
+ * collide with nothing stay as they are.
+ */
+function hoistCollidingFunctions(
+  stmts: Statement[],
+  paramNames: string[],
+): { hoisted: Statement[]; guarded: Statement[] } {
+  const declared = (stmt: Statement): string | undefined =>
+    stmt.type === "FunctionDeclaration"
+      ? (stmt as unknown as { identifier?: { value?: string } }).identifier
+          ?.value
+      : undefined;
+  const taken = new Set<string>(
+    paramNames.map((name) => name.replace(/^\.\.\./, "")),
+  );
+  for (const name of ownVarNames(stmts)) taken.add(name);
+  const seen = new Map<string, number>();
+  for (const stmt of stmts) {
+    const name = declared(stmt);
+    if (name !== undefined) seen.set(name, (seen.get(name) ?? 0) + 1);
+  }
+  const colliding = (name: string | undefined): name is string =>
+    name !== undefined && (taken.has(name) || (seen.get(name) ?? 0) > 1);
+  if (!stmts.some((stmt) => colliding(declared(stmt)))) {
+    return { hoisted: [], guarded: stmts };
+  }
+  const names: string[] = [];
+  const assignments: Statement[] = [];
+  const rest: Statement[] = [];
+  for (const stmt of stmts) {
+    const name = declared(stmt);
+    if (!colliding(name)) {
+      rest.push(stmt);
+      continue;
+    }
+    if (!names.includes(name)) names.push(name);
+    const fn = { ...(stmt as unknown as Record<string, unknown>) };
+    delete fn.declare;
+    fn.type = "FunctionExpression";
+    fn.identifier = null;
+    assignments.push(mkExprStmt(mkAssign(name, fn as unknown as Expression)));
+  }
+  const varDecl = {
+    type: "VariableDeclaration",
+    span: DUMMY_SPAN,
+    ctxt: 0,
+    kind: "var",
+    declare: false,
+    declarations: names.map((name) => ({
+      type: "VariableDeclarator",
+      span: DUMMY_SPAN,
+      id: {
+        type: "Identifier",
+        span: DUMMY_SPAN,
+        ctxt: 0,
+        value: name,
+        optional: false,
+        typeAnnotation: null,
+      },
+      init: null,
+      definite: false,
+    })),
+  } as unknown as Statement;
+  return { hoisted: [varDecl], guarded: [...assignments, ...rest] };
+}
+
+/**
+ * The names a function body declares with `var`, at any depth (loop heads
+ * included), without entering the functions nested in it.
+ */
+function ownVarNames(stmts: Statement[]): string[] {
+  const names: string[] = [];
+  const addVar = (decl: unknown): void => {
+    const vd = decl as {
+      type?: string;
+      kind?: string;
+      declarations?: Array<{ id: unknown }>;
+    } | null;
+    if (!vd || vd.type !== "VariableDeclaration" || vd.kind !== "var") return;
+    for (const d of vd.declarations ?? []) collectBindingNames(d.id, names);
+  };
+  forEachOwnStatement(stmts, (stmt) => {
+    addVar(stmt);
+    if (stmt.type === "ForStatement") {
+      addVar((stmt as unknown as { init?: unknown }).init);
+    } else if (
+      stmt.type === "ForInStatement" ||
+      stmt.type === "ForOfStatement"
+    ) {
+      addVar((stmt as unknown as { left?: unknown }).left);
+    }
+  });
+  return names;
 }
 
 // ---------- functions with a try…finally: one exit, from a wrapper ----------
@@ -2324,14 +2587,9 @@ function mkLexicalDecl(
  * pending)`. The value is evaluated before the return is marked, so a
  * `return` whose expression throws marks nothing.
  *
- * Except in an async generator: there `return` awaits its value after the
- * whole argument, the mark included, has been evaluated
- * (https://tc39.es/ecma262/#sec-return-statement-runtime-semantics-evaluation).
- * A returned promise that rejects leaves the frame by an exception, yet the
- * return stays marked and the wrapper reports the promise as returned. A
- * known defect, pinned as an expected failure in
- * tests/transform/transform.test.ts; the unwrapped `__ct.ret(fnId, value)`
- * rewrite reports it the same way.
+ * In an async generator `value` is already `await value`
+ * (awaitReturnedValue), so a returned promise that rejects throws before
+ * the return is marked.
  */
 function mkPendingReturn(p: PendingReturn, value?: Expression): Expression {
   return mkSequence([
@@ -2425,8 +2683,9 @@ function mkPendingDecl(p: PendingReturn): Statement {
  * and falling off the end of the body, report the exit directly, as in a
  * function without a `try…finally`.
  *
- * A call that an exception leaves has no return in progress and reports no
- * exit, as before.
+ * A call that an exception leaves has no return in progress, so the
+ * wrapper reports nothing, and the exit is reported by the unwind guard
+ * around the whole body (guardBody).
  *
  * Only such a statement is wrapped, never the whole body, and no
  * declaration moves. The statement holds a `try`, so it is not a
@@ -2493,6 +2752,7 @@ function rewriteReturns(
   fnId: number,
   ctx: TransformContext,
   pending?: PendingReturn,
+  awaitValue: boolean = false,
 ): void {
   forEachOwnStatement(stmts, (stmt) => {
     if (stmt.type === "ReturnStatement") {
@@ -2504,7 +2764,9 @@ function rewriteReturns(
         resolved.line,
         resolved.col,
       );
-      const value = ret.argument ?? undefined;
+      const argument = ret.argument ?? undefined;
+      const value =
+        awaitValue && argument ? awaitReturnedValue(argument) : argument;
       ret.argument = pending
         ? mkPendingReturn(pending, value)
         : mkRetExpr(fnId, value);
@@ -2515,6 +2777,29 @@ function rewriteReturns(
       keepPendingAcrossFinally(finalizer, pending);
     }
   });
+}
+
+/**
+ * `await value`, for the `return value` of an async generator.
+ *
+ * There `return` awaits its value after the whole argument has been
+ * evaluated (https://tc39.es/ecma262/#sec-return-statement-runtime-semantics-evaluation),
+ * inside the body. Reporting the exit from the argument would report a
+ * returned promise that then rejects as returned, and the rejection,
+ * which leaves the call by an exception, would report a second exit
+ * through the unwind guard. Awaiting the value in the argument settles it
+ * before the exit is reported: a rejection throws before `__ct.ret` (or
+ * the mark of a pending return) is reached, so the call's one exit is the
+ * unwind, and a fulfilled value is the one the call returns. The
+ * `return`'s own await then awaits a value that is no longer a thenable,
+ * so the program's result is unchanged; it resumes one microtask later.
+ */
+function awaitReturnedValue(value: Expression): Expression {
+  return {
+    type: "AwaitExpression",
+    span: DUMMY_SPAN,
+    argument: value,
+  } as unknown as Expression;
 }
 
 /**

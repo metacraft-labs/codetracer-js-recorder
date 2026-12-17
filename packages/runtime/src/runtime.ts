@@ -605,6 +605,15 @@ export interface CtRuntime {
   enter(fnId: number, argsLike: IArguments): void;
   ret(fnId: number, value?: unknown): unknown;
   /**
+   * Record that an exception left the call to `fnId`: the instrumenter
+   * calls it from a `catch` around each function body, as
+   * `throw __ct.unwind(fnId, e)`, so it returns `exception` unchanged.
+   * The call's frame is closed like a return, before any step of the
+   * handler that catches the exception, and records the exception
+   * instead of a return value.
+   */
+  unwind(fnId: number, exception: unknown): unknown;
+  /**
    * M16a: synthetic assignment event.
    *
    * Called by instrumented code after every recognised
@@ -815,6 +824,9 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       ret(_fnId: number, value?: unknown): unknown {
         return value;
       },
+      unwind(_fnId: number, exception: unknown): unknown {
+        return exception;
+      },
       write(_siteId: number, _value?: unknown): void {},
       markCorrelation(
         _direction: "send" | "recv",
@@ -928,6 +940,20 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         // Never crash the user's program
       }
       return value;
+    },
+
+    unwind(fnId: number, exception: unknown): unknown {
+      try {
+        asyncTracker.checkContext(buffer);
+        // A `ret` event, so the frame closes even where the exception
+        // field is not understood; the field makes it an exceptional exit.
+        buffer.push(EVENT_RET, fnId, {
+          value: { exception: encodeValue(exception) },
+        });
+      } catch {
+        // Never crash the user's program
+      }
+      return exception;
     },
 
     write(siteId: number, value?: unknown): void {
