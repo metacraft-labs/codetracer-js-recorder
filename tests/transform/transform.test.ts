@@ -997,30 +997,44 @@ function foo() {
 // test_super_call_ordering
 // =============================================
 describe("test_super_call_ordering", () => {
-  it("delays __ct.enter until after super() in derived constructors", () => {
+  // A derived constructor's frame opens before anything in its body runs.
+  // A step emitted before `__ct.enter` is recorded in the CALLER's frame, so
+  // the instrumenter used to put every statement up to `super()` (and the
+  // parent constructor's frame) one level too shallow, and Step Over from
+  // the `new` expression stopped inside the constructor.
+  it("opens a derived constructor's frame before super() and before any statement step", () => {
     const result = inst(`
 class Base {}
 class Child extends Base {
-  constructor() {
+  constructor(a) {
+    const b = a + 1;
     super();
-    this.x = 1;
+    this.x = b;
   }
 }
 `);
     const code = result.code;
 
-    // Base has no constructor, so only Child has one in the output.
-    // Find the constructor body — there should be exactly one.
-    const ctorMatch = code.match(/constructor\(\)\s*\{([\s\S]*?)\n\s{4}\}/);
+    const ctorMatch = code.match(/constructor\(a\)\s*\{([\s\S]*?)\n\s{4}\}/);
     expect(ctorMatch).not.toBeNull();
 
     const ctorBody = ctorMatch![1];
-    const superPos = ctorBody.indexOf("super()");
     const enterPos = ctorBody.indexOf("__ct.enter(");
+    const superPos = ctorBody.indexOf("super()");
+    const firstStepPos = ctorBody.indexOf("__ct.step(");
+    const preSuperStmtPos = ctorBody.indexOf("const b");
 
-    expect(superPos).toBeGreaterThan(-1);
+    // Vacuity guard: everything the ordering is asserted over is present.
     expect(enterPos).toBeGreaterThan(-1);
-    expect(enterPos).toBeGreaterThan(superPos);
+    expect(superPos).toBeGreaterThan(-1);
+    expect(firstStepPos).toBeGreaterThan(-1);
+    expect(preSuperStmtPos).toBeGreaterThan(-1);
+
+    expect(enterPos).toBeLessThan(firstStepPos);
+    expect(enterPos).toBeLessThan(preSuperStmtPos);
+    expect(enterPos).toBeLessThan(superPos);
+    // `__ct.enter` must not touch `this` before `super()` (a ReferenceError).
+    expect(ctorBody.slice(0, superPos)).not.toMatch(/\bthis\b/);
   });
 
   it("places __ct.enter at the start for base class constructors", () => {

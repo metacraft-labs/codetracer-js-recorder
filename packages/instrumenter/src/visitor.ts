@@ -867,30 +867,6 @@ function directivePrologueCount(stmts: Statement[]): number {
   return count;
 }
 
-// ---------- super() detection for constructors ----------
-
-/**
- * Check if a statement is a super() call (possibly with arguments).
- */
-function isSuperCall(stmt: Statement): boolean {
-  if (stmt.type !== "ExpressionStatement") return false;
-  const expr = (
-    stmt as { expression: { type: string; callee?: { type: string } } }
-  ).expression;
-  return expr.type === "CallExpression" && expr.callee?.type === "Super";
-}
-
-/**
- * Find the index of the super() call in a constructor body.
- * Returns -1 if not found.
- */
-function findSuperCallIndex(stmts: Statement[]): number {
-  for (let i = 0; i < stmts.length; i++) {
-    if (isSuperCall(stmts[i])) return i;
-  }
-  return -1;
-}
-
 // ---------- check whether control can fall off the end of a body ----------
 
 /**
@@ -1779,7 +1755,7 @@ function transformFunctionDecl(
     resolved.col,
   );
 
-  instrumentFunctionBody(decl.body, fnId, false, ctx, params);
+  instrumentFunctionBody(decl.body, fnId, ctx, params);
 }
 
 function transformFunctionExpression(
@@ -1808,7 +1784,7 @@ function transformFunctionExpression(
     resolved.col,
   );
 
-  instrumentFunctionBody(expr.body, fnId, false, ctx, params);
+  instrumentFunctionBody(expr.body, fnId, ctx, params);
 }
 
 function transformArrowFunction(
@@ -1837,7 +1813,6 @@ function transformArrowFunction(
     instrumentFunctionBody(
       expr.body as BlockStatement,
       fnId,
-      false,
       ctx,
       params,
       /* isArrow */ true,
@@ -1909,7 +1884,7 @@ function transformMethodProperty(
     resolved.line,
     resolved.col,
   );
-  instrumentFunctionBody(fn.body, fnId, false, ctx, params);
+  instrumentFunctionBody(fn.body, fnId, ctx, params);
 }
 
 function transformGetterProperty(
@@ -1934,7 +1909,7 @@ function transformGetterProperty(
     resolved.line,
     resolved.col,
   );
-  instrumentFunctionBody(prop.body, fnId, false, ctx, []);
+  instrumentFunctionBody(prop.body, fnId, ctx, []);
 }
 
 function transformSetterProperty(
@@ -1962,7 +1937,7 @@ function transformSetterProperty(
     resolved.line,
     resolved.col,
   );
-  instrumentFunctionBody(prop.body, fnId, false, ctx, params);
+  instrumentFunctionBody(prop.body, fnId, ctx, params);
 }
 
 function transformClassBody(
@@ -2032,11 +2007,12 @@ function transformConstructor(
     resolved.col,
   );
 
-  // Check if this is a derived constructor (has superClass)
-  const clsAny = cls as unknown as { superClass?: Expression };
-  const isDerived = !!clsAny.superClass;
-
-  instrumentFunctionBody(ctor.body, fnId, isDerived, ctx, params);
+  // A derived constructor (one whose class has a superClass) is
+  // instrumented like any other function: `__ct.enter` reads only
+  // `arguments`, never `this`, so it is legal before `super()`, and the
+  // frame must open before the statements that precede `super()` (and
+  // before the parent constructor's own frame, which `super()` enters).
+  instrumentFunctionBody(ctor.body, fnId, ctx, params);
 }
 
 function transformClassMethod(cm: ClassMethod, ctx: TransformContext): void {
@@ -2062,7 +2038,7 @@ function transformClassMethod(cm: ClassMethod, ctx: TransformContext): void {
     resolved.col,
   );
 
-  instrumentFunctionBody(fn.body, fnId, false, ctx, params);
+  instrumentFunctionBody(fn.body, fnId, ctx, params);
 }
 
 // ---------- core function body instrumentation ----------
@@ -2104,7 +2080,6 @@ function mkStepCallForStmt(stmt: Statement, ctx: TransformContext): Statement {
 function instrumentFunctionBody(
   body: BlockStatement,
   fnId: number,
-  isDerivedCtor: boolean,
   ctx: TransformContext,
   paramNames?: string[],
   // Arrow functions have no `arguments` binding, so their entry event
@@ -2180,63 +2155,27 @@ function instrumentFunctionBody(
     }
   };
 
-  if (isDerivedCtor) {
-    // For derived constructors, we need to find the super() call
-    // and insert __ct.enter after it
-    const superIdx = findSuperCallIndex(stmts);
-    if (superIdx >= 0) {
-      // Add everything up to and including super(), with steps
-      for (let i = dirCount; i <= superIdx; i++) {
-        if (isExecutableStatement(stmts[i])) {
-          withSteps.push(mkStepCallForStmt(stmts[i], ctx));
-        }
-        withSteps.push(emit(stmts[i]));
-        for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
-          withSteps.push(mkWriteCall(site.siteId, site.target));
-        }
-      }
+  // `__ct.enter` comes first (after the directive prologue), before the
+  // first statement's step, in every function INCLUDING derived-class
+  // constructors. The recorder emits the call record at `enter` and every
+  // step after it belongs to the callee's frame; a statement whose step
+  // runs before `enter` is recorded in the CALLER's frame, one level too
+  // shallow, so Step Over from the `new` expression would stop inside the
+  // constructor. Derived constructors used to delay `enter` until after
+  // `super()`, which put every statement up to `super()` -- and the parent
+  // constructor's frame -- into the caller. `enter` reads only `arguments`
+  // (or the arrow's named parameters), never `this`, so it is legal before
+  // `super()`.
+  withSteps.push(mkEntry(fnId));
+  emitParamWrites();
 
-      // Insert __ct.enter after super()
-      withSteps.push(mkEntry(fnId));
-      emitParamWrites();
-
-      // Add remaining statements with steps
-      for (let i = superIdx + 1; i < stmts.length; i++) {
-        if (isExecutableStatement(stmts[i])) {
-          withSteps.push(mkStepCallForStmt(stmts[i], ctx));
-        }
-        withSteps.push(emit(stmts[i]));
-        for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
-          withSteps.push(mkWriteCall(site.siteId, site.target));
-        }
-      }
-    } else {
-      // No super() found — insert enter at beginning (after directives)
-      withSteps.push(mkEntry(fnId));
-      emitParamWrites();
-      for (let i = dirCount; i < stmts.length; i++) {
-        if (isExecutableStatement(stmts[i])) {
-          withSteps.push(mkStepCallForStmt(stmts[i], ctx));
-        }
-        withSteps.push(emit(stmts[i]));
-        for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
-          withSteps.push(mkWriteCall(site.siteId, site.target));
-        }
-      }
+  for (let i = dirCount; i < stmts.length; i++) {
+    if (isExecutableStatement(stmts[i])) {
+      withSteps.push(mkStepCallForStmt(stmts[i], ctx));
     }
-  } else {
-    // Normal function — insert enter after directive prologues
-    withSteps.push(mkEntry(fnId));
-    emitParamWrites();
-
-    for (let i = dirCount; i < stmts.length; i++) {
-      if (isExecutableStatement(stmts[i])) {
-        withSteps.push(mkStepCallForStmt(stmts[i], ctx));
-      }
-      withSteps.push(emit(stmts[i]));
-      for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
-        withSteps.push(mkWriteCall(site.siteId, site.target));
-      }
+    withSteps.push(emit(stmts[i]));
+    for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
+      withSteps.push(mkWriteCall(site.siteId, site.target));
     }
   }
 

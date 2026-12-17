@@ -341,15 +341,15 @@ describe("e2e_record_simple_program", () => {
     //     raise and catch records occupy an exec-record index but are not
     //     steps, so `counts.steps` leaves them out; `--full` lists them as
     //     their own `thread_start` / `raise` / ... entries:
-    //       step 0  line 1  (<module> definition-line anchor — see below)
-    //       index 1         (thread_start — not a step)
-    //       step 2  line 1  (module prologue)
-    //       step 3  line 4  (`function greet` declaration hoist)
-    //       step 4  line 9  (`var result = greet("World")` — the call site)
-    //       step 5  line 4  (greet definition-line anchor — see below)
-    //       step 6  line 5  (greet body: `var message = ...`)
-    //       step 7  line 6  (greet body: `return message`)
-    //       step 8  line 10 (`console.log(result)`)
+    //       one step on line 1  (<module> definition-line anchor — see below)
+    //       one thread_start record (not a step)
+    //       step     line 1  (module prologue)
+    //       step     line 4  (`function greet` declaration hoist)
+    //       step     line 9  (`var result = greet("World")` — the call site)
+    //       step     line 4  (greet definition-line anchor — see below)
+    //       step     line 5  (greet body: `var message = ...`)
+    //       step     line 6  (greet body: `return message`)
+    //       step     line 10 (`console.log(result)`)
     //   - 3 call entries: the call tree's `<toplevel>` root, the
     //     synthetic <module> wrapper, and greet.  The root is opened by
     //     the trace writer's `start()` (trace-format-spec `trace-events.md`
@@ -357,12 +357,12 @@ describe("e2e_record_simple_program", () => {
     //     must not open it a second time.
     //   - 1 io event (the console.log("Hello, World!") write to stdout)
     //
-    // The two "definition-line anchor" steps (1 and 5) are emitted by the
-    // native recorder immediately before each call entry so the call's
-    // `entry_step` resolves to the callee's DEFINITION line (asserted
-    // below) rather than the caller's line — matching the trace-format
-    // `entryStep` contract and the Ruby recorder. See
-    // `crates/recorder_native/src/lib.rs` (EVENT_ENTER handler).
+    // The two "definition-line anchor" steps are emitted by the native
+    // recorder immediately AFTER each call entry, so they are the callee's
+    // entry steps: the call's `entry_step` resolves to the callee's
+    // DEFINITION line, and the anchor belongs to the callee's frame, not
+    // the caller's (asserted below). See `crates/recorder_native/src/lib.rs`
+    // (EVENT_ENTER handler).
     //
     // These are stable properties of the canonical fixture under the
     // current JS recorder — if they change, that's a real regression
@@ -388,14 +388,15 @@ describe("e2e_record_simple_program", () => {
 
     // ----- entry_step follows the trace-format convention -------------
     // `entry_step` is the first step emitted after the call (the
-    // "next-step" convention of the writer's `registerCall`).  `greet`
-    // is defined on line 4, called on line 9, and its body starts on
-    // line 5: its entry step MUST be line 5, never the call site.
-    //
-    // The recorder emits a definition-line step (line 4) immediately
-    // before each call.  For a call with a body it is the step just
-    // before `entry_step`; for a body-less call it is what the writer's
-    // leaf clamp falls back to (covered by the leaf-call test below).
+    // "next-step" convention of the writer's `registerCall`); the step
+    // just before it belongs to the CALLER.  `greet` is defined on line
+    // 4, called on line 9, and its body starts on line 5, so:
+    //   entry_step - 1  line 9  the caller's call site
+    //   entry_step      line 4  greet's definition-line anchor, in greet's frame
+    //   entry_step + 1  line 5  greet's first body statement
+    // An anchor emitted BEFORE the call (this recorder's earlier order)
+    // makes entry_step - 1 line 4: a caller-frame step on greet's
+    // definition line, where Step Over from the call site would stop.
     const stepLineByIndex = new Map<number, number>();
     for (const e of full.events) {
       if (e.kind === "step") {
@@ -407,8 +408,10 @@ describe("e2e_record_simple_program", () => {
         e.kind === "call_entry" && e.function.endsWith("greet"),
     );
     expect(greetEntry).toBeDefined();
-    expect(stepLineByIndex.get(greetEntry!.entry_step)).toBe(5);
-    expect(stepLineByIndex.get(greetEntry!.entry_step - 1)).toBe(4);
+    expect(greetEntry!.depth).toBeGreaterThanOrEqual(1);
+    expect(stepLineByIndex.get(greetEntry!.entry_step - 1)).toBe(9);
+    expect(stepLineByIndex.get(greetEntry!.entry_step)).toBe(4);
+    expect(stepLineByIndex.get(greetEntry!.entry_step + 1)).toBe(5);
 
     // ----- Call sequence: <module> first, then greet ------------------
     const callSequence: string[] = full.events
@@ -607,11 +610,10 @@ describe("e2e_record_simple_program", () => {
   });
 
   it("a body-less call anchors on its definition line, not its call site", () => {
-    // A call with no body step has nothing after it to be its entry
-    // step; the writer's leaf clamp falls back to the step emitted just
-    // before the call, which the recorder makes the callee's definition
-    // line.  Without that step the call would anchor on the caller's
-    // call site.
+    // A call with no body step still gets one step of its own: the
+    // definition-line anchor the recorder emits right after the call is
+    // its entry step.  Without that step the writer's leaf clamp would
+    // anchor the call on the caller's call site.
     const program = path.join(tmpDir, "leaf.js");
     fs.writeFileSync(
       program,

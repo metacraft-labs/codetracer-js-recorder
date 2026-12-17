@@ -1594,40 +1594,41 @@ pub fn append_events(
                 // Emit any pending type/variable-name events before the Call event
                 state.events.extend(pending_events);
 
-                // Anchor the call entry on the function's DEFINITION line.
+                // Call-entry ordering: the Call FIRST, then a Step at the
+                // callee's DEFINITION line.
                 //
                 // The trace-format `entryStep` convention (see
                 // `codetracer-trace-format-nim`, MultiStreamTraceWriter.registerCall)
-                // is the NEXT-STEP semantic: `entryStep` is `w.stepCount` at the
-                // moment of `registerCall`, i.e. the index of the first step the
-                // writer emits AFTER the call opens.  `registerReturn` then
-                // applies a LEAF CLAMP: a callee that emitted no body step at all
+                // is the NEXT-STEP semantic: `registerCall` first flushes the
+                // pending step -- which therefore belongs to the CALLER's frame
+                // -- and records `entryStep` as the index of the first step the
+                // writer emits AFTER the call opens.  `registerReturn` applies a
+                // LEAF CLAMP: a callee that emitted no body step at all
                 // (`stepCount == entryStep`) has its `entryStep` clamped back to
-                // the step flushed just BEFORE the call, so the call entry still
-                // surfaces.  ct-print resolves whichever index results back to a
-                // source line to populate the call record's `entry_step`.
-                //
-                // (An earlier version of this comment said the convention "records
-                // a call entry at `stepCount - 1`".  That describes only the leaf
-                // clamp, and the mistake propagated into the db-backend's flow
-                // documentation before being corrected on 2026-09-11.)
+                // the step flushed just before the call.
                 //
                 // The SWC instrumenter emits `__ct.step(callSite)` at the *call
-                // site* and only emits the callee's first body step AFTER
-                // `__ct.enter`.  Without an intervening step, the call entry would
-                // therefore anchor on the caller's line, not the callee's
-                // definition — the same defect previously seen in the Python
-                // recorder.  Downstream consumers (e.g. function-level incremental
-                // rebuild) expect the call's recorded line to be the function
-                // DEFINITION line, matching the Ruby recorder, whose `:call`
-                // tracepoint fires at the method-definition line and emits
-                // `register_step(def_line)` immediately before `register_call`
-                // (see codetracer-ruby-recorder ext/native_tracer/src/lib.rs).
-                //
-                // Mirror that contract here: emit a Step at the callee's
-                // definition line/col right before the Call so `entryStep`
-                // resolves to the definition line for every callee, including
-                // leaf functions with no further body steps.
+                // site* and the callee's first body step only after
+                // `__ct.enter`.  Emitting the definition-line Step right after
+                // the Call makes it the callee's entry step, at the callee's
+                // depth, so:
+                //   * the call record's `entry_step` resolves to the function's
+                //     definition line, for every callee including leaf
+                //     functions with no body step (consumers such as
+                //     jump-to-definition and function-level incremental rebuild
+                //     rely on this);
+                //   * Step Over / Reverse Step Over from the call site never
+                //     stop on the definition line, because it is not a caller
+                //     step.  A Step emitted BEFORE the Call (this recorder's
+                //     earlier order) is flushed into the caller's frame and
+                //     makes both motions land on the callee's `function` line.
+                // The call's arguments are registered by the replay after
+                // `register_call` and attach to this Step, where they are in
+                // scope.  The Python and Ruby recorders use the same order.
+                state.events.push(TraceEvent::Call(CallRecord {
+                    function_id: id,
+                    args,
+                }));
                 if let Some(func) = state.manifest.functions.get(id) {
                     let column = if state.column_aware {
                         Some(func.col as i64)
@@ -1640,11 +1641,6 @@ pub fn append_events(
                         column,
                     }));
                 }
-
-                state.events.push(TraceEvent::Call(CallRecord {
-                    function_id: id,
-                    args,
-                }));
             }
             // ret (return)
             2 => {
@@ -2258,8 +2254,11 @@ fn write_binary_trace(
                         .map(|(name, _)| name.clone())
                         .unwrap_or_else(|| format!("_param{}", a.variable_id));
                     let v = local_value_to_upstream(&a.value, &state.type_registry, &mut writer);
-                    // `arg` registers the variable on the current step AND
-                    // stages it for the upcoming call record's args field.
+                    // `arg` stages the value for the upcoming call record's
+                    // args field and holds its step variable back until after
+                    // `register_call`, so it lands on the callee's entry step
+                    // (the definition-line Step that follows the Call), not on
+                    // the caller's call-site step.
                     writer.arg(&var_name, v);
                 }
 
