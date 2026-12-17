@@ -394,6 +394,8 @@ function walkStatement(
 
     case "WhileStatement":
     case "DoWhileStatement":
+      // The test is a step site of its own, evaluated each iteration.
+      record(node.test, frame, map);
       walkExpression(node.test, map);
       walkBranch(node.body, frame, map);
       return;
@@ -413,8 +415,16 @@ function walkStatement(
           walkExpression(init, map);
         }
       }
-      if (node.test) walkExpression(node.test, map);
-      if (node.update) walkExpression(node.update, map);
+      // The test and the update are step sites of their own, evaluated
+      // each iteration, with the head's binders in scope.
+      if (node.test) {
+        record(node.test, frame, map);
+        walkExpression(node.test, map);
+      }
+      if (node.update) {
+        record(node.update, frame, map);
+        walkExpression(node.update, map);
+      }
       walkBranch(node.body, frame, map);
       frame.popBlock();
       return;
@@ -428,6 +438,9 @@ function walkStatement(
       if (left?.type === "VariableDeclaration") {
         declareVariableDeclaration(left, frame);
       }
+      // The iteration head is a step site at the start of every
+      // iteration, after the binder has its value.
+      record(left, frame, map);
       walkBranch(node.body, frame, map);
       frame.popBlock();
       return;

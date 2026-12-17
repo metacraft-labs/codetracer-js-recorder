@@ -72,8 +72,9 @@ describe("statements nested in other statements get steps", () => {
   }
 }
 `,
-      // The `if` and the `break` it guards are both steps on line 3.
-      [1, 2, 3, 3],
+      // The loop and its iteration head are both steps on line 2, and the
+      // `if` and the `break` it guards both on line 3.
+      [1, 2, 2, 3, 3],
     ],
     [
       "switch cases",
@@ -115,7 +116,8 @@ describe("statements nested in other statements get steps", () => {
   }
 }
 `,
-      [1, 2, 3, 5, 6],
+      // Each loop and its iteration head are both steps on its first line.
+      [1, 2, 2, 3, 5, 5, 6],
     ],
     [
       "for, while and do-while loops",
@@ -131,7 +133,9 @@ describe("statements nested in other statements get steps", () => {
   } while (n < 2);
 }
 `,
-      [1, 2, 3, 5, 6, 8, 9],
+      // The `for` statement, its test and its update; the `while`
+      // statement and its test; the `do…while` test on its last line.
+      [1, 2, 2, 2, 3, 5, 5, 6, 8, 9, 10],
     ],
     [
       "an else-if chain",
@@ -168,13 +172,14 @@ describe("statements nested in other statements get steps", () => {
 });
 
 describe("statements inside module-level loops get steps", () => {
-  for (const [what, code] of [
-    ["while", "let i = 0;\nwhile (i < 3) {\n  i++;\n}\n"],
-    ["do-while", "let i = 0;\ndo {\n  i++;\n} while (i < 3);\n"],
-    ["for", "let i = 0;\nfor (; i < 3; ) {\n  i++;\n}\n"],
+  // Each loop's test is a step of its own, on the line it is written on.
+  for (const [what, code, lines] of [
+    ["while", "let i = 0;\nwhile (i < 3) {\n  i++;\n}\n", [1, 2, 2, 3]],
+    ["do-while", "let i = 0;\ndo {\n  i++;\n} while (i < 3);\n", [1, 2, 3, 4]],
+    ["for", "let i = 0;\nfor (; i < 3; ) {\n  i++;\n}\n", [1, 2, 2, 3]],
   ] as const) {
     it(`instruments the body of a module-level ${what} loop`, () => {
-      expect(stepLines(code)).toEqual([1, 2, 3]);
+      expect(stepLines(code)).toEqual(lines);
     });
   }
 });

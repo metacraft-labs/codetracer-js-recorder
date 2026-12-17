@@ -1333,8 +1333,9 @@ function countdown(n) {
 `);
     const code = result.code;
 
-    // The while body should be wrapped in a block with step
-    expect(code).toMatch(/while\s*\(n > 0\)\s*\{/);
+    // The while body should be wrapped in a block with step, and the
+    // condition preceded by its own step on every evaluation
+    expect(code).toMatch(/while\s*\(\(__ct\.step\([^)]*\),\s*n > 0\)\)\s*\{/);
     expect(code).toContain("__ct.step(");
   });
 

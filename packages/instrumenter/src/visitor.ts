@@ -1223,6 +1223,7 @@ function transformStatement(stmt: Statement, ctx: TransformContext): void {
     case "DoWhileStatement": {
       const ws = stmt as unknown as { test: Expression; body: Statement };
       transformExpression(ws.test, ctx);
+      ws.test = withHeaderStep(ws.test, ws.test, ctx);
       ws.body = ensureBlock(ws.body);
       transformBlockBody((ws.body as BlockStatement).stmts, ctx);
       break;
@@ -1246,18 +1247,34 @@ function transformStatement(stmt: Statement, ctx: TransformContext): void {
           transformExpression(fs.init as Expression, ctx);
         }
       }
-      if (fs.test) transformExpression(fs.test, ctx);
-      if (fs.update) transformExpression(fs.update, ctx);
+      if (fs.test) {
+        transformExpression(fs.test, ctx);
+        fs.test = withHeaderStep(fs.test, fs.test, ctx);
+      }
+      if (fs.update) {
+        transformExpression(fs.update, ctx);
+        fs.update = withHeaderStep(fs.update, fs.update, ctx);
+      }
       fs.body = ensureBlock(fs.body);
       transformBlockBody((fs.body as BlockStatement).stmts, ctx);
       break;
     }
     case "ForInStatement":
     case "ForOfStatement": {
-      const fis = stmt as unknown as { right: Expression; body: Statement };
+      const fis = stmt as unknown as {
+        left: unknown;
+        right: Expression;
+        body: Statement;
+      };
       transformExpression(fis.right, ctx);
       fis.body = ensureBlock(fis.body);
       transformBlockBody((fis.body as BlockStatement).stmts, ctx);
+      // The iteration head: a step on the `for (… of/in …)` binding at the
+      // start of every iteration, after the binding has its value (see
+      // withHeaderStep).
+      (fis.body as BlockStatement).stmts.unshift(
+        mkExprStmt(mkHeaderStepCall(fis.left, ctx)),
+      );
       break;
     }
     case "SwitchStatement": {
@@ -1317,6 +1334,45 @@ function transformStatement(stmt: Statement, ctx: TransformContext): void {
       // EmptyStatement, DebuggerStatement, BreakStatement, ContinueStatement, TS declarations
       break;
   }
+}
+
+/**
+ * `(__ct.step(siteId), expr)`: `expr`, a loop's test or update, preceded by
+ * a step at `site`'s position each time it is evaluated.
+ *
+ * A loop header is a line the program executes on every iteration, and a
+ * debugger stops on it: V8 pauses at a `for` loop's update and at its
+ * condition on each iteration, and at a `while` or `do…while` condition,
+ * as Python's tracer reports the `for`/`while` line each time round. With
+ * only the statement step before the loop, the header is a step once, so
+ * the iterations of a one-line body are consecutive steps on the same
+ * line, which a line-granularity Step Over takes as one line: it could not
+ * step from one iteration to the next. The value of `expr` is the value of
+ * the sequence, so the loop runs as written. The step's locals are those
+ * visible in the loop head (the loop's own bindings included), as the
+ * scope analysis records them for `site`.
+ */
+function withHeaderStep(
+  expr: Expression,
+  site: unknown,
+  ctx: TransformContext,
+): Expression {
+  return mkSequence([mkHeaderStepCall(site, ctx), expr]);
+}
+
+/** The `__ct.step(siteId[, locals])` call of a loop-header step at `site`. */
+function mkHeaderStepCall(site: unknown, ctx: TransformContext): Expression {
+  const span = (site as { span: Span }).span;
+  const resolved = resolveSpan(span.start, ctx);
+  const locals = stepLocalsFor(site, ctx);
+  const siteId = ctx.manifest.addStepSite(
+    resolved.pathIndex,
+    resolved.line,
+    resolved.col,
+    locals,
+  );
+  return (mkStepCall(siteId, locals) as unknown as { expression: Expression })
+    .expression;
 }
 
 /**
