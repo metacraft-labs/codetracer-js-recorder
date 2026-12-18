@@ -387,6 +387,17 @@ var STEP_LOCALS_MAX_SIZE = ${JSON.stringify(opts.stepLocalsMaxSize)};
 // dominate the recording.  Step snapshots pass a tighter budget; the
 // write event that records a binding on the step it is assigned still
 // uses the full one, so the complete value stays in the trace.
+// Armed when encodeValue produces a Float of -0. stringifyBatchJson (below)
+// uses the replacer only while this is set; flushBuffer clears it.
+// Encoding can run the program's own code (a getter), which can flush and
+// clear it before the event holding an encoded -0 is pushed, so the push
+// sites re-arm it from negativeZeroEncodes (armIfEncodedNegativeZero()
+// in packages/runtime/src/runtime.ts).
+var batchHasNegativeZero = false;
+var negativeZeroEncodes = 0;
+function armIfEncodedNegativeZero(encodesBefore) {
+  if (negativeZeroEncodes !== encodesBefore) batchHasNegativeZero = true;
+}
 function encodeValue(value, depth, seen, maxSize) {
   if (depth === undefined) depth = 0;
   if (seen === undefined) seen = new WeakSet();
@@ -401,6 +412,9 @@ function encodeValue(value, depth, seen, maxSize) {
         if (!isFinite(value)) return { value: value > 0 ? "Infinity" : "-Infinity", typeKind: "Raw" };
         // numberTypeKind() in packages/runtime/src/runtime.ts: an Int only
         // when a safe integer and not -0, every other finite number a Float.
+        // A Float of -0 arms batchHasNegativeZero; plain JSON.stringify
+        // would write it as 0.
+        if (Object.is(value, -0)) { batchHasNegativeZero = true; negativeZeroEncodes++; }
         return { value: value, typeKind: Number.isSafeInteger(value) && !Object.is(value, -0) ? "Int" : "Float" };
       case "string":
         return { value: value.length > MAX_STRING_LENGTH ? value.slice(0, MAX_STRING_LENGTH) : value, typeKind: "String" };
@@ -515,10 +529,14 @@ function _ctStringifyNanos(value) {
   return "0";
 }
 
-// stringifyBatchJson() in packages/runtime/src/runtime.ts: JSON.stringify
-// writes -0 as 0, so a recorded -0 is sent as the string "-0", which the
-// addon decodes back to a Float of -0.0.
+// stringifyBatchJson() in packages/runtime/src/runtime.ts. JSON.stringify
+// writes -0 as 0, so a batch that holds one sends it as the string "-0",
+// which the addon decodes back to a Float of -0.0. The replacer calls back
+// into JS for every key, so it runs only when encodeValue produced a -0
+// since the last flush (batchHasNegativeZero). Cleared at the end of every
+// flush, after both side channels are serialized.
 function stringifyBatchJson(data) {
+  if (!batchHasNegativeZero) return JSON.stringify(data);
   return JSON.stringify(data, function (_key, v) {
     return typeof v === "number" && Object.is(v, -0) ? "-0" : v;
   });
@@ -534,6 +552,7 @@ function flushBuffer() {
   } catch(e) {
     process.stderr.write("[codetracer] Warning: failed to append events: " + e + "\\n");
   }
+  batchHasNegativeZero = false;
   bufLen = 0;
   valueEntries = [];
   writeEntries = [];
@@ -598,6 +617,7 @@ globalThis.__ct = {
   step: function(siteId, locals) {
     try {
       checkAsyncContext();
+      var encodesBefore = negativeZeroEncodes;
       var encodedLocals;
       if (locals !== undefined && locals.length > 0) {
         encodedLocals = new Array(locals.length);
@@ -605,23 +625,29 @@ globalThis.__ct = {
           encodedLocals[i] = encodeValue(locals[i], 0, undefined, STEP_LOCALS_MAX_SIZE);
         }
       }
+      armIfEncodedNegativeZero(encodesBefore);
       pushEvent(0, siteId, encodedLocals === undefined ? undefined : { locals: encodedLocals });
     } catch(e) {}
   },
   enter: function(fnId, argsLike) {
     try {
       checkAsyncContext();
+      var encodesBefore = negativeZeroEncodes;
       var encodedArgs = [];
       for (var i = 0; i < argsLike.length; i++) {
         encodedArgs.push(encodeValue(argsLike[i]));
       }
+      armIfEncodedNegativeZero(encodesBefore);
       pushEvent(1, fnId, { args: encodedArgs });
     } catch(e) {}
   },
   ret: function(fnId, value) {
     try {
       checkAsyncContext();
-      pushEvent(2, fnId, { returnValue: encodeValue(value) });
+      var encodesBefore = negativeZeroEncodes;
+      var returnValue = encodeValue(value);
+      armIfEncodedNegativeZero(encodesBefore);
+      pushEvent(2, fnId, { returnValue: returnValue });
     } catch(e) {}
     return value;
   },
@@ -633,7 +659,10 @@ globalThis.__ct = {
   unwind: function(fnId, exception) {
     try {
       checkAsyncContext();
-      pushEvent(2, fnId, { exception: encodeValue(exception) });
+      var encodesBefore = negativeZeroEncodes;
+      var encodedException = encodeValue(exception);
+      armIfEncodedNegativeZero(encodesBefore);
+      pushEvent(2, fnId, { exception: encodedException });
     } catch(e) {}
     return exception;
   },
@@ -647,7 +676,10 @@ globalThis.__ct = {
   write: function(siteId, value) {
     try {
       checkAsyncContext();
-      pushEvent(7, siteId, { assignmentValue: encodeValue(value) });
+      var encodesBefore = negativeZeroEncodes;
+      var assignmentValue = encodeValue(value);
+      armIfEncodedNegativeZero(encodesBefore);
+      pushEvent(7, siteId, { assignmentValue: assignmentValue });
     } catch(e) {}
   },
   // RS-M9: web-request span boundaries.  Called by framework middleware

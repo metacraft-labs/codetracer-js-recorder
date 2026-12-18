@@ -19,6 +19,8 @@
  */
 
 import { describe, it, expect } from "vitest";
+import { transformSync } from "@swc/core";
+import { instrument } from "@codetracer/instrumenter";
 import {
   runLogged,
   framedSteps,
@@ -491,5 +493,41 @@ function f() {
 }
 `;
     expect(runLogged(program, "f()").result).toEqual([3, 4, "function"]);
+  });
+
+  it("a nested TypeScript function with overload signatures stays valid and runs", () => {
+    const program = `function outer(x: number | string) {
+  function fmt(v: number): string;
+  function fmt(v: string): string;
+  function fmt(v: number | string): string {
+    return typeof v === "number" ? "n:" + v : "s:" + v;
+  }
+  return fmt(x as never);
+}
+`;
+    const instrumented = instrument(program, { filename: "overloads.ts" }).code;
+    // Re-parsing and stripping types through SWC fails if any overload
+    // signature was turned into a body-less FunctionExpression assignment.
+    const js = transformSync(instrumented, {
+      filename: "overloads.ts",
+      jsc: {
+        parser: { syntax: "typescript" },
+        target: "es2022",
+      },
+    }).code;
+    const noopCt = {
+      step() {},
+      enter() {},
+      ret(_id: number, v?: unknown) {
+        return v;
+      },
+      unwind(_id: number, e: unknown) {
+        return e;
+      },
+      write() {},
+    };
+    const run = new Function("__ct", `${js}
+return [outer(7), outer("hi")];`);
+    expect(run(noopCt)).toEqual(["n:7", "s:hi"]);
   });
 });

@@ -2436,11 +2436,14 @@ function hoistCollidingFunctions(
   stmts: Statement[],
   paramNames: string[],
 ): { hoisted: Statement[]; guarded: Statement[] } {
-  const declared = (stmt: Statement): string | undefined =>
-    stmt.type === "FunctionDeclaration"
-      ? (stmt as unknown as { identifier?: { value?: string } }).identifier
-          ?.value
-      : undefined;
+  const declared = (stmt: Statement): string | undefined => {
+    if (stmt.type !== "FunctionDeclaration") return undefined;
+    const fn = stmt as unknown as {
+      identifier?: { value?: string };
+      body?: unknown;
+    };
+    return fn.body != null ? fn.identifier?.value : undefined;
+  };
   const taken = new Set<string>(
     paramNames.map((name) => name.replace(/^\.\.\./, "")),
   );
