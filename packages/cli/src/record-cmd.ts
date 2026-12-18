@@ -3,14 +3,19 @@
  *
  * Usage: codetracer-js-recorder record <file> [-o|--out-dir <dir>] [-- app-args...]
  *
- * 1. Instruments the entry file (and directory siblings if entry is a dir).
- * 2. Creates a temp directory with:
- *    - Instrumented source code (and, for a directory entry, the
- *      directory's other files, copied as they are)
+ * 1. Instruments the entry file (and, for a directory entry, the
+ *    directory's other sources) into a temp directory, together with
  *    - codetracer.manifest.json
  *    - __ct_runner.cjs — a bootstrap script that sets up the runtime + addon
- * 3. Executes __ct_runner.cjs with Node.js as a child process.
- * 4. Reports the trace directory path on completion.
+ * 2. Runs the program IN PLACE: `node --require __ct_runner.cjs <entry>`.
+ *    The runner installs a module load hook (`module.registerHooks`) that
+ *    hands Node the instrumented source of each instrumented file when the
+ *    program loads that file from its own path. Every module keeps its real
+ *    identity (`__filename`, `__dirname`, `import.meta.url`,
+ *    `require.main`, `process.argv[1]`), so relative imports, files read
+ *    next to a module and installed packages resolve exactly as under
+ *    `node <entry>`. Nothing of the program is copied.
+ * 3. Reports the trace directory path on completion.
  *
  * The recorder always writes the canonical CTFS multi-stream container into
  * --out-dir.  There is no `--format` flag and no `CODETRACER_FORMAT` env
@@ -31,6 +36,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import * as nodeModule from "node:module";
+import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   instrument,
@@ -51,33 +58,30 @@ import type {
 
 /**
  * The directories, by name, that the walk of a directory entry does not
- * descend into. `node_modules` is linked into the staging directory instead
- * (`linkNodeModules`), never copied: a copy made through that link would
- * write into the project's own `node_modules`. `.git` holds the
- * repository's history, which can be far larger than the program, and
- * changes while `git` runs (its lock files come and go); a program that
- * reads it finds nothing there under `record`.
+ * descend into: their files are never instrumented. `node_modules` holds
+ * installed packages, which run as they are (the program loads them from
+ * its own `node_modules`, in place). `.git` holds the repository's history,
+ * which can be far larger than the program, and changes while `git` runs
+ * (its lock files come and go).
  */
-const UNSTAGED_DIRECTORIES: ReadonlySet<string> = new Set([
+const SKIPPED_DIRECTORIES: ReadonlySet<string> = new Set([
   "node_modules",
   ".git",
 ]);
 
 /**
  * Recursively collect the files of a directory entry: every regular file
- * under `dir`, in the order the walk meets them, except those inside an
- * {@link UNSTAGED_DIRECTORIES} directory or inside `outputDir`, the
+ * under `dir`, in the order the walk meets them, except those inside a
+ * {@link SKIPPED_DIRECTORIES} directory or inside `outputDir`, the
  * recording's own output directory, when it lies in `dir` (`record .`
  * writes to `./ct-traces/`, and each trace there keeps a copy of the
- * program's sources, which would otherwise be staged, instrumented and even
- * taken for the program's `index.js`).
+ * program's sources, which would otherwise be instrumented and even taken
+ * for the program's `index.js`).
  *
- * The program runs from a staging copy of the directory, so the copy must
- * hold every file the program may load or read, not only the sources that
- * are instrumented: under `node`, `require("./config.json")` or a data file
- * read next to `__dirname` resolves against the directory itself. The
- * caller decides which of these files are instrumented and copies the rest
- * as they are.
+ * The caller decides which of these files are instrumented. The program
+ * runs in place, so the files it does not instrument (a JSON module, a
+ * data file, an excluded source) need nothing: the program finds them where
+ * they are.
  */
 function collectFiles(dir: string, outputDir: string): string[] {
   const results: string[] = [];
@@ -87,7 +91,7 @@ function collectFiles(dir: string, outputDir: string): string[] {
     for (const entry of entries) {
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
-        if (!UNSTAGED_DIRECTORIES.has(entry.name) && fullPath !== outputDir) {
+        if (!SKIPPED_DIRECTORIES.has(entry.name) && fullPath !== outputDir) {
           walk(fullPath);
         }
       } else if (entry.isFile()) {
@@ -101,56 +105,17 @@ function collectFiles(dir: string, outputDir: string): string[] {
 }
 
 /**
- * Nearest `node_modules` directory at or above `from`, or null.
- *
- * Mirrors the directory walk CommonJS `require()` performs
- * (https://nodejs.org/api/modules.html#loading-from-node_modules-folders):
- * the first `node_modules` found walking up from the requiring file's
- * directory wins.
+ * Whether this Node runs the recorded program in place: `record` substitutes
+ * the instrumented sources with `module.registerHooks`
+ * (https://nodejs.org/api/module.html#moduleregisterhooksoptions), which
+ * Node 22.15 and 23.5 introduced. The runner child runs on this same Node
+ * (`process.execPath`), so the parent can tell before it starts it.
  */
-export function findNodeModules(from: string): string | null {
-  let dir = path.resolve(from);
-  for (;;) {
-    const candidate = path.join(dir, "node_modules");
-    if (fs.existsSync(candidate)) return candidate;
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
-}
-
-/**
- * Make the recorded program's dependencies resolvable from the instrumented
- * copy.
- *
- * The instrumented sources are written to a fresh directory under the OS temp
- * dir and executed from there, so Node's `node_modules` walk starts at `/tmp`
- * and finds nothing — `require("express")` in an otherwise perfectly
- * installed project throws MODULE_NOT_FOUND. Linking the project's real
- * `node_modules` into the temp root puts it exactly where the walk looks
- * first, without copying a dependency tree.
- *
- * A symlink is attempted first and a junction second (Windows refuses
- * directory symlinks to unprivileged users); if both fail the recording still
- * proceeds, because a program with no dependencies does not need this at all.
- */
-export function linkNodeModules(tmpDir: string, baseDir: string): void {
-  const realNodeModules = findNodeModules(baseDir);
-  if (!realNodeModules) return;
-  const link = path.join(tmpDir, "node_modules");
-  if (fs.existsSync(link)) return;
-  try {
-    fs.symlinkSync(realNodeModules, link, "junction");
-  } catch {
-    try {
-      fs.symlinkSync(realNodeModules, link, "dir");
-    } catch (err) {
-      process.stderr.write(
-        `[codetracer-js-recorder] Warning: could not link '${realNodeModules}' into the ` +
-          `instrumented copy (${err}); require() of installed packages may fail.\n`,
-      );
-    }
-  }
+export function nodeSupportsLoadHooks(): boolean {
+  return (
+    typeof (nodeModule as { registerHooks?: unknown }).registerHooks ===
+    "function"
+  );
 }
 
 /**
@@ -313,21 +278,40 @@ function resolveStepLocalsMaxSize(): number {
   return DEFAULT_STEP_LOCALS_MAX_SIZE;
 }
 
+/** An instrumented file of the recording, as the runner's load hook knows it. */
+interface InstrumentedFile {
+  /** The file in the temp directory holding the instrumented source. */
+  instrumented: string;
+  /** SHA-256 (hex) of the original file's content that was instrumented. */
+  sha256: string;
+}
+
 /**
  * Generate the runner script content.
  *
- * The runner is a standalone CommonJS script that:
+ * The runner is a standalone CommonJS script, preloaded with
+ * `node --require <runner> <entry>`, that:
  * 1. Loads the native addon
  * 2. Reads the manifest
  * 3. Starts recording via the addon
  * 4. Sets up globalThis.__ct to buffer events and forward to the addon
- * 5. Requires the instrumented entry file
+ * 5. Installs the load hook that hands Node the instrumented source of each
+ *    instrumented file, which the program loads from its own path
  * 6. Flushes and stops on process exit
+ *
+ * Node then runs the entry as the main module, as `node <entry>` would.
  */
 function generateRunner(opts: {
   addonPath: string;
   manifestPath: string;
-  instrumentedEntry: string;
+  /**
+   * The instrumented files: each original file's real path (the path Node
+   * loads it from) to the file holding its instrumented source and the
+   * SHA-256 of the original's content, as instrumented.
+   */
+  instrumentedFiles: Record<string, InstrumentedFile>;
+  /** The runner's own path, which the program's child processes must not preload. */
+  runnerPath: string;
   outDir: string;
   program: string;
   appArgs: string[];
@@ -353,6 +337,19 @@ function generateRunner(opts: {
   return `// Auto-generated CodeTracer runner script.
 // This file is created by "codetracer-js-recorder record" and is not meant to be edited.
 "use strict";
+
+// Only the program's main thread records. Node also preloads --require
+// modules in worker threads; a worker runs the program's files as they are.
+if (!require("worker_threads").isMainThread) return;
+
+// A child the program forks (child_process.fork passes process.execArgv on)
+// is not this recording: it runs without the runner.
+(function () {
+  var i = process.execArgv.indexOf(${esc(opts.runnerPath)});
+  if (i > 0 && (process.execArgv[i - 1] === "--require" || process.execArgv[i - 1] === "-r")) {
+    process.execArgv.splice(i - 1, 2);
+  }
+})();
 
 var addon = require(${esc(opts.addonPath)});
 var fs = require("fs");
@@ -772,8 +769,55 @@ process.on("exit", function() {
   }
 });
 
-// Run the instrumented entry file
-require(${esc(opts.instrumentedEntry)});
+// Run the program in place: when Node loads an instrumented file from its
+// own path, hand it the instrumented source. The module keeps its identity
+// (__filename, __dirname, import.meta.url), so the program's relative
+// imports, the files it reads next to its modules and its installed
+// packages resolve as under plain node. The format is the one Node gives
+// the original file (its extension, the nearest package.json "type"),
+// without type stripping: the instrumented source is plain JavaScript.
+//
+// The substitution follows the file's content, not only its path: a
+// program may rewrite one of its own sources and load it again (hot code
+// reload). Content that is the original of an instrumented file (the file
+// itself, or another one copied over it) loads as that file's instrumented
+// source; content the recording never saw loads as it is.
+var _ctInstrumented = new Map(Object.entries(${JSON.stringify(opts.instrumentedFiles)}));
+var _ctByContent = new Map();
+_ctInstrumented.forEach(function (f) { _ctByContent.set(f.sha256, f.instrumented); });
+var _ctUrl = require("url");
+var _ctCrypto = require("crypto");
+function _ctFormat(file, loaded) {
+  var format = loaded && loaded.format;
+  if (format === "module-typescript") return "module";
+  if (format === "commonjs-typescript") return "commonjs";
+  if (format) return format;
+  return /\\.m[jt]s$/.test(file) ? "module" : "commonjs";
+}
+require("module").registerHooks({
+  load: function (url, context, nextLoad) {
+    var known;
+    var file;
+    if (url.startsWith("file:")) {
+      try { file = _ctUrl.fileURLToPath(url); known = _ctInstrumented.get(file); } catch(e) {}
+    }
+    if (known === undefined) return nextLoad(url, context);
+    var loaded;
+    try { loaded = nextLoad(url, context); } catch(e) {}
+    var source = loaded && loaded.source != null ? loaded.source : fs.readFileSync(file);
+    var sha256 = _ctCrypto.createHash("sha256").update(source).digest("hex");
+    var instrumented = sha256 === known.sha256 ? known.instrumented : _ctByContent.get(sha256);
+    if (instrumented === undefined) {
+      if (loaded) return loaded;
+      return { format: _ctFormat(file, loaded), source: source, shortCircuit: true };
+    }
+    return {
+      format: _ctFormat(file, loaded),
+      source: fs.readFileSync(instrumented, "utf-8"),
+      shortCircuit: true,
+    };
+  },
+});
 `;
 }
 
@@ -868,6 +912,14 @@ export function recordCommand(args: string[]): void {
   const stat = fs.statSync(entryPath);
   const isDir = stat.isDirectory();
 
+  if (!nodeSupportsLoadHooks()) {
+    console.error(
+      `Error: record runs the program in place, which needs module.registerHooks ` +
+        `(Node >= 22.15 or >= 23.5); this is Node ${process.version}.`,
+    );
+    process.exit(1);
+  }
+
   // Build filter options from CLI flags
   const filterOpts: FilterOptions | undefined =
     include.length > 0 || exclude.length > 0
@@ -887,10 +939,8 @@ export function recordCommand(args: string[]): void {
 
   if (isDir) {
     baseDir = entryPath;
-    // Stage every file of the directory, not only its sources: the program
-    // may load or read any of them. Select the entry independently of
-    // instrumentation filters. Excluded source files must still exist when
-    // the instrumented app requires them.
+    // Select the entry independently of instrumentation filters: an
+    // excluded entry still runs, as it is.
     files = collectFiles(entryPath, traceOutDir);
     // Look for index.js or index.ts as entry point
     const indexFile = files.find(
@@ -907,13 +957,12 @@ export function recordCommand(args: string[]): void {
     mainEntry = entryPath;
   }
 
-  // Create temp directory for instrumented output
+  // Create temp directory for the instrumented sources, the manifest and
+  // the runner. The program itself runs in place.
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ct-record-"));
-
-  // The instrumented copy runs from `tmpDir`, so give Node's module walk the
-  // project's real `node_modules` to find there.  Without this a recorded
-  // Express app cannot even `require("express")`.
-  linkNodeModules(tmpDir, baseDir);
+  // Each instrumented file's real path (the path Node loads it from) to the
+  // file in `tmpDir` holding its instrumented source.
+  const instrumentedFiles: Record<string, InstrumentedFile> = {};
 
   try {
     // Instrument each file.  For files that look minified, run the
@@ -946,29 +995,16 @@ export function recordCommand(args: string[]): void {
       const relPath = path.relative(baseDir, file);
       // A file of a directory entry is instrumented only when it is a JS/TS
       // source (the default filter) that --include/--exclude select; any
-      // other file (a JSON module, a data file, an excluded source) is
-      // copied as it is, whatever glob --include gives.
+      // other file (a JSON module, a data file, an excluded source) runs as
+      // it is, from where it is, whatever glob --include gives.
       if (
         isDir &&
         !(shouldInstrument(relPath) && shouldInstrument(relPath, filterOpts))
       ) {
-        const plainPath = path.join(tmpDir, relPath);
-        try {
-          fs.mkdirSync(path.dirname(plainPath), { recursive: true });
-          fs.copyFileSync(file, plainPath);
-        } catch (err) {
-          // The walk lists files the program may never open: one this user
-          // cannot read, or one deleted since it was listed.  Under `node`
-          // such a file does not stop the program, so it must not stop the
-          // recording either: it is left out, and the program fails only if
-          // it opens it.
-          console.error(
-            `Warning: could not stage '${file}' (${err}); the recorded program will not find it.`,
-          );
-        }
         continue;
       }
-      const originalCode = fs.readFileSync(file, "utf-8");
+      const originalBytes = fs.readFileSync(file);
+      const originalCode = originalBytes.toString("utf-8");
 
       // P6.2 — recorder-side autoformat hook.  We run *before* the
       // instrumenter so the SWC pass sees the formatted view; that
@@ -977,11 +1013,10 @@ export function recordCommand(args: string[]): void {
       // 1 of the single minified line.
       let codeToInstrument = originalCode;
       let instrumentFilename = path.resolve(file);
-      // The instrumented output is always emitted at `<tmpDir>/<relPath>`
-      // (the original filename) so `require()` calls in sibling
-      // instrumented files resolve cleanly.  When autoformat fires
-      // we only change the *manifest* virtual path — not the file
-      // on disk.
+      // The instrumented output is written to `<tmpDir>/<relPath>`, which
+      // only holds it: the load hook hands it to Node when the program
+      // loads the original file. When autoformat fires we only change
+      // the *manifest* virtual path — not the file the program loads.
       const outFilePath = path.join(tmpDir, relPath);
       const baseName = path.basename(file);
 
@@ -1057,6 +1092,12 @@ export function recordCommand(args: string[]): void {
         const outFileDir = path.dirname(outFilePath);
         fs.mkdirSync(outFileDir, { recursive: true });
         fs.writeFileSync(outFilePath, result.code);
+        // Keyed by the real path: Node loads a module from its real path
+        // (it resolves symbolic links), and so does the load hook's lookup.
+        instrumentedFiles[fs.realpathSync(file)] = {
+          instrumented: outFilePath,
+          sha256: crypto.createHash("sha256").update(originalBytes).digest("hex"),
+        };
 
         slices.push(result.manifestSlice);
       } catch (err) {
@@ -1067,7 +1108,7 @@ export function recordCommand(args: string[]): void {
     if (slices.length === 0) {
       console.error("Error: no files were successfully instrumented.");
       // `return`, not `process.exit()`: the `finally` below must still
-      // remove the staging directory, which holds a copy of the project.
+      // remove the temp directory, which holds the instrumented sources.
       process.exitCode = 1;
       return;
     }
@@ -1114,26 +1155,23 @@ export function recordCommand(args: string[]): void {
       console.error(
         `Error: native addon not found at '${addonPath}'. Run 'just build-native' first.`,
       );
-      // As above: let the `finally` remove the staging directory.
+      // As above: let the `finally` remove the temp directory.
       process.exitCode = 1;
       return;
     }
 
-    // Determine the instrumented entry file path.  The instrumented
-    // output keeps the original filename (autoformat only changes
-    // the manifest virtual path, not the on-disk filename), so the
-    // legacy 1:1 mapping holds in both autoformat and
-    // no-autoformat cases.
-    const instrumentedEntry = path.join(
-      tmpDir,
-      path.relative(baseDir, mainEntry),
-    );
+    // `.cjs`, because the runner is CommonJS whatever the program is: a
+    // package.json above the temp directory may declare `"type": "module"`,
+    // which would make Node load a `.js` runner as an ES module
+    // (https://nodejs.org/api/packages.html#determining-module-system).
+    const runnerPath = path.join(tmpDir, "__ct_runner.cjs");
 
     // Generate the runner script
     const runnerCode = generateRunner({
       addonPath,
       manifestPath,
-      instrumentedEntry,
+      instrumentedFiles,
+      runnerPath,
       outDir: traceOutDir,
       program: path.resolve(mainEntry),
       appArgs,
@@ -1141,18 +1179,14 @@ export function recordCommand(args: string[]): void {
       stepLocalsMaxSize: resolveStepLocalsMaxSize(),
     });
 
-    // `.cjs`, because the runner is CommonJS whatever the program is: a
-    // directory entry's own package.json is staged beside it, and its
-    // `"type": "module"` would make Node load a `.js` runner as an ES
-    // module (https://nodejs.org/api/packages.html#determining-module-system).
-    const runnerPath = path.join(tmpDir, "__ct_runner.cjs");
     fs.writeFileSync(runnerPath, runnerCode);
 
-    // Execute the runner with Node.js
+    // Run the program in place, as `node <entry> <app-args>` runs it, with
+    // the runner preloaded: Node runs the entry as the main module.
     const nodeExe = process.execPath;
 
     try {
-      execFileSync(nodeExe, [runnerPath, ...appArgs], {
+      execFileSync(nodeExe, ["--require", runnerPath, mainEntry, ...appArgs], {
         stdio: "inherit",
         cwd: process.cwd(),
         env: {
@@ -1176,8 +1210,8 @@ export function recordCommand(args: string[]): void {
       // its first `require`.
       //
       // `process.exitCode` rather than `process.exit()`: the `finally`
-      // block below still has to take down the `node_modules` symlink
-      // and the staging directory, and stdout still has to flush.
+      // block below still has to remove the temp directory, and stdout
+      // still has to flush.
       const exitErr = err as { status?: number | null; signal?: string | null };
       if (typeof exitErr.status === "number" && exitErr.status !== 0) {
         console.error(
@@ -1212,18 +1246,6 @@ export function recordCommand(args: string[]): void {
       );
     }
   } finally {
-    // Remove the node_modules link BEFORE the recursive delete.  `fs.rmSync`
-    // does unlink symlinks rather than descend into them, but the cost of
-    // being wrong here is deleting the user's real dependency tree, so the
-    // link is taken down explicitly rather than trusted to that behaviour.
-    try {
-      const link = path.join(tmpDir, "node_modules");
-      if (fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) {
-        fs.unlinkSync(link);
-      }
-    } catch {
-      // Ignore — the recursive delete below handles it.
-    }
     // Clean up temp directory
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
