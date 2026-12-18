@@ -18,6 +18,7 @@ import { shouldInstrument } from "@codetracer/instrumenter";
 import {
   requireCtPrint,
   ctPrintJson,
+  ctPrintFull,
   findCtFile,
   type CtPrintBundle,
 } from "../helpers/ct-print.js";
@@ -448,6 +449,49 @@ console.error("error message");
     expect(ioEvents.some((e) => (e.data ?? "").includes("error message"))).toBe(
       true,
     );
+  });
+
+  it("the trace's Write events are the program's stdout byte for byte, and its WriteStderr events its stderr", () => {
+    // What a program writes, through the console (formatted, each call
+    // ending in a newline) and around it (process.stdout.write, Nim's JS
+    // backend and most CLIs; a Buffer), is what the trace says it wrote.
+    const programDir = path.join(tmpDir, "src3");
+    fs.mkdirSync(programDir, { recursive: true });
+    const program = path.join(programDir, "streams.js");
+    fs.writeFileSync(
+      program,
+      [
+        'console.log("line one");',
+        'process.stdout.write("two\\n");',
+        'console.log("%d items in", 3, { a: 1 });',
+        'process.stdout.write(Buffer.from("bytes, no newline"));',
+        'console.error("to stderr");',
+        'process.stderr.write("raw stderr\\n");',
+        "",
+      ].join("\n"),
+    );
+    const underNode = execFileSync(process.execPath, [program], {
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    expect(underNode).toBe(
+      "line one\ntwo\n3 items in { a: 1 }\nbytes, no newline",
+    );
+
+    const outDir = path.join(tmpDir, "traces3");
+    const { stdout } = runCLI(["record", program, "--out-dir", outDir]);
+    const traceDirMatch = stdout.match(/Trace written to:\s*(.+)/);
+    expect(traceDirMatch).not.toBeNull();
+    requireCtPrint();
+    const bundle = ctPrintFull(findCtFile(traceDirMatch![1].trim()));
+    const written = (kind: string) =>
+      Buffer.concat(
+        bundle.events
+          .filter((e) => e.kind === "io" && e.io_kind === kind)
+          .map((e) => Buffer.from((e as { bytes_b64: string }).bytes_b64, "base64")),
+      ).toString("utf8");
+    expect(written("Write")).toBe(underNode);
+    expect(written("WriteStderr")).toBe("to stderr\nraw stderr\n");
   });
 
   it("Write events preserve the content string in CTFS", () => {

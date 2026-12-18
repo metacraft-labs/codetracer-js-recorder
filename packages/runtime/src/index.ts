@@ -44,7 +44,14 @@ export {
 } from "./runtime.js";
 export type { EncodeValueOptions } from "./runtime.js";
 
-export { installConsoleCapture, removeConsoleCapture } from "./io-capture.js";
+export {
+  installConsoleCapture,
+  removeConsoleCapture,
+  installStreamCapture,
+  removeStreamCapture,
+  chunkText,
+} from "./io-capture.js";
+export type { CapturedStream } from "./io-capture.js";
 
 export { AsyncContextTracker } from "./async-context.js";
 

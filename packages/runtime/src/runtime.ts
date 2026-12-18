@@ -31,7 +31,12 @@ import type {
 } from "./buffer.js";
 import { readConfig } from "./config.js";
 import type { RuntimeConfig } from "./config.js";
-import { installConsoleCapture, removeConsoleCapture } from "./io-capture.js";
+import {
+  installConsoleCapture,
+  removeConsoleCapture,
+  installStreamCapture,
+  removeStreamCapture,
+} from "./io-capture.js";
 import { AsyncContextTracker } from "./async-context.js";
 import type { SpanMetadata, SpanSink, SpanStatus } from "./spans.js";
 
@@ -1198,6 +1203,9 @@ export function startRecording(
   }
 
   let stopped = false;
+  // stderr's own write, saved before the output capture wraps it: the
+  // recorder's diagnostics are not the program's output.
+  const warn = process.stderr.write.bind(process.stderr);
 
   // Wire the buffer's onFlush callback to forward batches to the addon
   runtime.buffer.onFlush = (batch: EventBatch) => {
@@ -1218,9 +1226,7 @@ export function startRecording(
           markersJson,
         );
       } catch (err) {
-        process.stderr.write(
-          `[codetracer] Warning: failed to append events: ${err}\n`,
-        );
+        warn(`[codetracer] Warning: failed to append events: ${err}\n`);
       }
     }
   };
@@ -1242,22 +1248,37 @@ export function startRecording(
   // Enable async context tracking for the recording session
   runtime.enableAsyncTracking();
 
-  // Install console capture to record Write events
-  installConsoleCapture((kind: string, content: string) => {
+  // Record the program's output as Write events: at the streams where the
+  // host has them (Node), so the trace holds exactly what was written;
+  // through the console methods otherwise.
+  const recordWrite = (kind: string, content: string) => {
     try {
       runtime.buffer.push(EVENT_WRITE, 0, { write: { kind, content } });
     } catch {
       // Never let capture errors affect the program
     }
-  });
+  };
+  const atStreams =
+    typeof process !== "undefined" &&
+    typeof process.stdout?.write === "function" &&
+    typeof process.stderr?.write === "function";
+  if (atStreams) {
+    installStreamCapture(recordWrite);
+  } else {
+    installConsoleCapture(recordWrite);
+  }
 
   function stop(): string {
     if (stopped) {
       throw new Error("Recording session already stopped");
     }
 
-    // Remove console capture and disable async tracking before flushing
-    removeConsoleCapture();
+    // Remove the output capture and disable async tracking before flushing
+    if (atStreams) {
+      removeStreamCapture();
+    } else {
+      removeConsoleCapture();
+    }
     runtime.disableAsyncTracking();
     runtime.attachSpanSink(null);
 

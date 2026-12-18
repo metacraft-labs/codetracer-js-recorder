@@ -358,6 +358,17 @@ var addon = require(${esc(opts.addonPath)});
 var fs = require("fs");
 var async_hooks = require("async_hooks");
 
+// The streams' own write methods, saved before the output capture below
+// wraps them: the recorder's own diagnostics go through these, so they are
+// never recorded as the program's output.
+var _ctStdout = process.stdout;
+var _ctStderr = process.stderr;
+var _ctStdoutWrite = _ctStdout.write;
+var _ctStderrWrite = _ctStderr.write;
+function _ctWarn(message) {
+  try { _ctStderrWrite.call(_ctStderr, message); } catch(e) {}
+}
+
 // Read the manifest
 var manifestJson = fs.readFileSync(${esc(opts.manifestPath)}, "utf-8");
 var manifest = JSON.parse(manifestJson);
@@ -532,7 +543,7 @@ function flushBuffer() {
     var markersJson = markerEntries.length > 0 ? JSON.stringify(markerEntries) : "[]";
     addon.appendEvents(handle, eventKinds.slice(0, bufLen), ids.slice(0, bufLen), valuesJson, writesJson, markersJson);
   } catch(e) {
-    process.stderr.write("[codetracer] Warning: failed to append events: " + e + "\\n");
+    _ctWarn("[codetracer] Warning: failed to append events: " + e + "\\n");
   }
   bufLen = 0;
   valueEntries = [];
@@ -711,42 +722,40 @@ globalThis.__ct = {
   },
 };
 
-// Install console capture for IO recording
-var _origLog = console.log;
-var _origInfo = console.info;
-var _origWarn = console.warn;
-var _origError = console.error;
-
-function _formatArgs(args) {
-  return Array.prototype.map.call(args, function(a) {
-    return typeof a === "string" ? a : String(a);
-  }).join(" ");
+// Output capture: record what the program writes to its standard output
+// and standard error, at the stream. Every write reaches the trace as the
+// text that was written — console.* output (which Node writes through these
+// streams, formatted and with its newline), process.stdout.write and
+// process.stderr.write alike — so the trace's Write events concatenate to
+// the program's stdout byte for byte. A Buffer / Uint8Array chunk is
+// recorded as its UTF-8 text, a string written with another encoding as
+// the text of the bytes that encoding gives.
+function _ctChunkText(chunk, encoding) {
+  if (typeof chunk === "string") {
+    if (typeof encoding === "string" && !/^utf-?8$/i.test(encoding) && Buffer.isEncoding(encoding)) {
+      return Buffer.from(chunk, encoding).toString("utf8");
+    }
+    return chunk;
+  }
+  if (chunk instanceof Uint8Array) {
+    return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString("utf8");
+  }
+  return undefined;
 }
-
-console.log = function() {
-  _origLog.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stdout", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
-console.info = function() {
-  _origInfo.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stdout", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
-console.warn = function() {
-  _origWarn.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stderr", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
-console.error = function() {
-  _origError.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stderr", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
+var _ctCapturing = true;
+function _ctCaptureStream(stream, kind, original) {
+  stream.write = function (chunk, encoding) {
+    if (_ctCapturing) {
+      try {
+        var text = _ctChunkText(chunk, encoding);
+        if (text) pushEvent(3, 0, undefined, { kind: kind, content: text });
+      } catch(e) {}
+    }
+    return original.apply(this, arguments);
+  };
+}
+_ctCaptureStream(_ctStdout, "stdout", _ctStdoutWrite);
+_ctCaptureStream(_ctStderr, "stderr", _ctStderrWrite);
 
 // Register exit handler to flush and stop
 var stopped = false;
@@ -755,11 +764,10 @@ process.on("exit", function() {
     stopped = true;
     // Disable async hook
     _asyncHook.disable();
-    // Restore original console methods
-    console.log = _origLog;
-    console.info = _origInfo;
-    console.warn = _origWarn;
-    console.error = _origError;
+    // Stop the output capture and put the streams' own methods back
+    _ctCapturing = false;
+    _ctStdout.write = _ctStdoutWrite;
+    _ctStderr.write = _ctStderrWrite;
     try {
       flushBuffer();
       var traceDir = addon.flushAndStop(handle);
@@ -767,7 +775,7 @@ process.on("exit", function() {
       var markerPath = ${esc(opts.manifestPath)}.replace("codetracer.manifest.json", "__ct_trace_dir.txt");
       fs.writeFileSync(markerPath, traceDir);
     } catch(e) {
-      process.stderr.write("[codetracer] Warning: failed to finalize trace: " + e + "\\n");
+      _ctWarn("[codetracer] Warning: failed to finalize trace: " + e + "\\n");
     }
   }
 });
