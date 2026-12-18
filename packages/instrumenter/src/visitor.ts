@@ -1152,8 +1152,15 @@ function isErasedTypeScript(node: AstNode | undefined): boolean {
       return !namespaceEmitsRuntime(node);
     case "ExportDeclaration":
       return isErasedTypeScript(asAst(node.declaration));
-    case "ExportDefaultDeclaration":
-      return isErasedTypeScript(asAst(node.decl));
+    case "ExportDefaultDeclaration": {
+      // `export default function f(a: string): void;` is an overload
+      // signature too, but SWC parses the declaration of a default export
+      // as a FunctionExpression, so the FunctionDeclaration case above
+      // never sees it.
+      const decl = asAst(node.decl);
+      if (decl?.type === "FunctionExpression") return decl.body == null;
+      return isErasedTypeScript(decl);
+    }
     case "ImportDeclaration":
     case "ExportNamedDeclaration":
       return isTypeOnlyImportOrExport(node);

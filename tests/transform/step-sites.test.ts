@@ -294,6 +294,12 @@ describe("erased TypeScript declarations get no step", () => {
       "export function f(x: string): void;\nexport function f(x: unknown): void {}\nconst unit = 1;\n",
       [2, 3],
     ],
+    [
+      // SWC parses a default export's function as a FunctionExpression.
+      "a default-export function overload signature",
+      "export default function f(x: string): void;\nexport default function f(x: unknown): void {}\nconst unit = 1;\n",
+      [2, 3],
+    ],
     ["a const enum", "const enum E {\n  A,\n}\nconst unit = 1;\n", [4]],
     [
       "an exported const enum",
@@ -426,6 +432,11 @@ describe("executable exports and enums still get steps", () => {
       [1, 3, 6],
     ],
     ["a plain enum", "enum E { A }\nconst unit = 1;\n", [1, 2]],
+    [
+      "a default-exported function with a body",
+      "export default function f() {\n  return 1;\n}\nconst unit = 1;\n",
+      [1, 2, 4],
+    ],
     ["an exported enum", "export enum E { A }\nconst unit = 1;\n", [1, 2]],
     [
       "an exported namespace with a value",
