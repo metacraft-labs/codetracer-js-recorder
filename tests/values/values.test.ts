@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -710,6 +710,34 @@ mixed(42, "test", true, null);
 // number is a `Float`, negative zero with its sign. `Number.isInteger`
 // alone sends `-0` (sign dropped) and integers past 2^53 (no longer exact,
 // and past 2^63 not even representable as an i64) as `Int`.
+/** An `arguments` object, as instrumented code passes to `__ct.enter`. */
+function argsOf(...values: unknown[]): IArguments {
+  return (function (..._values: unknown[]) {
+    return arguments;
+  })(...values);
+}
+
+/**
+ * The `JSON.stringify` call that serialized one flushed values batch.
+ *
+ * A values batch is an array of entries carrying `args` (an enter). Writes
+ * and markers go out as their own `JSON.stringify` calls and are not it.
+ */
+function valuesBatchCall(calls: readonly unknown[][]): unknown[] | undefined {
+  return calls.find((call) => {
+    const data = call[0];
+    return (
+      Array.isArray(data) &&
+      data.some(
+        (entry) =>
+          !!entry &&
+          typeof entry === "object" &&
+          "args" in (entry as Record<string, unknown>),
+      )
+    );
+  });
+}
+
 describe("test_number_classification", () => {
   let tmpDir: string;
 
@@ -719,6 +747,49 @@ describe("test_number_classification", () => {
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  /**
+   * Open a recording whose flushes are the ones `stringifyBatchJson` serves.
+   *
+   * The native addon has to be real: `startRecording` installs the flush
+   * callback that serializes `values` and `writes`, which is the call the
+   * replacer flag exists for.
+   */
+  function openRecording() {
+    const manifestPath = writeManifest(tmpDir, makeManifest());
+    const rt = createRuntime({
+      bufferCapacity: 1024,
+      skipProcessHooks: true,
+    });
+    rt.init(manifestPath);
+    const session = startRecording({
+      runtime: rt,
+      addonPath: ADDON_PATH,
+      outDir: path.join(tmpDir, "traces"),
+      program: "app.js",
+      args: [],
+      skipProcessHooks: true,
+    });
+    expect(session, "native addon failed to load").not.toBeNull();
+    return { rt, session: session! };
+  }
+
+  it("serializes a batch with no -0 without a JSON replacer", () => {
+    // encodeValue of an ordinary number must not arm the replacer, and
+    // stringifyBatchJson must then call JSON.stringify with the batch alone.
+    const spy = vi.spyOn(JSON, "stringify");
+    try {
+      const batch = [
+        { args: [encodeValue(1), encodeValue(0), encodeValue(1.5)] },
+      ];
+      stringifyBatchJson(batch);
+      const call = spy.mock.calls.find((args) => args[0] === batch);
+      expect(call, "batch was not passed to JSON.stringify").toBeDefined();
+      expect(call).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("encodes -0 and unsafe integers as Float, safe integers as Int", () => {
@@ -747,13 +818,68 @@ describe("test_number_classification", () => {
 
   it("keeps the sign of -0 in the JSON handed to the native addon", () => {
     // JSON.stringify(-0) is "0"; the batch encoding must not drop the sign.
-    const json = stringifyBatchJson([
-      { args: [encodeValue(-0), encodeValue(0), encodeValue(2 ** 70)] },
-    ]);
-    expect(json).toBe(
-      '[{"args":[{"value":"-0","typeKind":"Float"},{"value":0,"typeKind":"Int"},' +
-        '{"value":1.1805916207174113e+21,"typeKind":"Float"}]}]',
-    );
+    // encodeValue(-0) arms the replacer, so this batch still sends the
+    // string "-0" rather than a bare 0.
+    const spy = vi.spyOn(JSON, "stringify");
+    try {
+      const batch = [
+        { args: [encodeValue(-0), encodeValue(0), encodeValue(2 ** 70)] },
+      ];
+      const json = stringifyBatchJson(batch);
+      expect(json).toBe(
+        '[{"args":[{"value":"-0","typeKind":"Float"},{"value":0,"typeKind":"Int"},' +
+          '{"value":1.1805916207174113e+21,"typeKind":"Float"}]}]',
+      );
+      expect(json).toContain('"-0"');
+      const call = spy.mock.calls.find((args) => args[0] === batch);
+      expect(typeof call?.[1]).toBe("function");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("serializes a flushed batch with no -0 without a JSON replacer", () => {
+    const { rt, session } = openRecording();
+    const spy = vi.spyOn(JSON, "stringify");
+    try {
+      // A previous test may have encoded -0 without flushing. That flush
+      // consumes the flag; the batch under test is the one after it.
+      rt.enter(1, argsOf(0));
+      rt.flush();
+      spy.mockClear();
+
+      rt.enter(1, argsOf(1, 2, 3.5));
+      rt.flush();
+      const call = valuesBatchCall(spy.mock.calls);
+      expect(call, "plain batch was not serialized").toBeDefined();
+      expect(call).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+      session.stop();
+    }
+  });
+
+  it("resets the negative-zero flag after the flush that held one", () => {
+    const { rt, session } = openRecording();
+    const spy = vi.spyOn(JSON, "stringify");
+    try {
+      rt.enter(1, argsOf(-0, 1));
+      rt.flush();
+      const negCall = valuesBatchCall(spy.mock.calls);
+      expect(negCall, "-0 batch was not serialized").toBeDefined();
+      const negIndex = spy.mock.calls.indexOf(negCall!);
+      expect(String(spy.mock.results[negIndex]?.value)).toContain('"-0"');
+
+      spy.mockClear();
+      rt.enter(1, argsOf(4, 5));
+      rt.flush();
+      const plainCall = valuesBatchCall(spy.mock.calls);
+      expect(plainCall, "plain batch was not serialized").toBeDefined();
+      expect(plainCall).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+      session.stop();
+    }
   });
 
   it("records -0 with its sign and unsafe integers as Float in the trace", () => {

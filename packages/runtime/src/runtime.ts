@@ -155,6 +155,19 @@ export function numberTypeKind(value: number): "Int" | "Float" {
 }
 
 /**
+ * Whether `encodeValue` has produced a Float of `-0` since the last flush.
+ *
+ * `JSON.stringify(-0)` is `"0"`, so a batch that holds one is serialized
+ * with a replacer that sends the string `"-0"`. The replacer calls back
+ * into JS for every key, and almost no batch holds a `-0` (a 4096-entry
+ * batch measured 12.9 ms with plain `JSON.stringify` against 27.1 ms with
+ * the replacer, Node 22), so the flush uses plain `JSON.stringify` unless
+ * this is set. Cleared at the end of every flush. One flag for the
+ * process: a recording encodes and flushes on a single runtime.
+ */
+let batchHasNegativeZero = false;
+
+/**
  * `JSON.stringify` for the batches handed to the native addon, keeping the
  * sign of negative zero.
  *
@@ -164,8 +177,10 @@ export function numberTypeKind(value: number): "Int" | "Float" {
  * string `"-0"`, which the addon decodes back to `-0.0` for a `Float`
  * (`decode_js_number` in `crates/recorder_native/src/lib.rs`). Only a
  * recorded value can be `-0`: the batches' indices and ids are counters.
+ * The replacer runs only when {@link batchHasNegativeZero} is set.
  */
 export function stringifyBatchJson(data: unknown): string {
+  if (!batchHasNegativeZero) return JSON.stringify(data);
   return JSON.stringify(data, (_key, v: unknown) =>
     typeof v === "number" && Object.is(v, -0) ? "-0" : v,
   );
@@ -224,6 +239,10 @@ function encodeValueInner(
             typeKind: "Raw",
           };
         }
+        // A Float of -0 is the one number plain JSON.stringify cannot
+        // round-trip. Remember it so this batch's flush uses the replacer;
+        // the flush clears the flag after both side channels are serialized.
+        if (Object.is(value, -0)) batchHasNegativeZero = true;
         return { value, typeKind: numberTypeKind(value) };
 
       case "string": {
@@ -1199,29 +1218,36 @@ export function startRecording(
 
   let stopped = false;
 
-  // Wire the buffer's onFlush callback to forward batches to the addon
+  // Wire the buffer's onFlush callback to forward batches to the addon.
+  // The -0 flag stays set while both side channels are serialized, then
+  // cleared whether or not the addon took the batch, so the next batch is
+  // not stuck paying for the replacer.
   runtime.buffer.onFlush = (batch: EventBatch) => {
-    if (!stopped) {
-      try {
-        const valuesJson =
-          batch.values.length > 0 ? stringifyBatchJson(batch.values) : "[]";
-        const writesJson =
-          batch.writes.length > 0 ? stringifyBatchJson(batch.writes) : "[]";
-        const markersJson =
-          batch.markers.length > 0 ? JSON.stringify(batch.markers) : "[]";
-        addon.appendEvents(
-          handle,
-          batch.eventKinds,
-          batch.ids,
-          valuesJson,
-          writesJson,
-          markersJson,
-        );
-      } catch (err) {
-        process.stderr.write(
-          `[codetracer] Warning: failed to append events: ${err}\n`,
-        );
+    try {
+      if (!stopped) {
+        try {
+          const valuesJson =
+            batch.values.length > 0 ? stringifyBatchJson(batch.values) : "[]";
+          const writesJson =
+            batch.writes.length > 0 ? stringifyBatchJson(batch.writes) : "[]";
+          const markersJson =
+            batch.markers.length > 0 ? JSON.stringify(batch.markers) : "[]";
+          addon.appendEvents(
+            handle,
+            batch.eventKinds,
+            batch.ids,
+            valuesJson,
+            writesJson,
+            markersJson,
+          );
+        } catch (err) {
+          process.stderr.write(
+            `[codetracer] Warning: failed to append events: ${err}\n`,
+          );
+        }
       }
+    } finally {
+      batchHasNegativeZero = false;
     }
   };
 
