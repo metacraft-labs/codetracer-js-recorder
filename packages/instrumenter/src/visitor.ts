@@ -1034,7 +1034,8 @@ export function transformModule(module: Module, ctx: TransformContext): void {
     const item = module.body[i];
     transformModuleItem(item, ctx);
 
-    // Insert step before executable statements (not import/export declarations)
+    // A step only where a statement runs: imports, re-exports and erased
+    // TypeScript (see isExecutableModuleItem) get none.
     if (isExecutableModuleItem(item)) {
       const span = (item as unknown as { span: Span }).span;
       const resolved = resolveSpan(span.start, ctx);
@@ -1053,7 +1054,10 @@ export function transformModule(module: Module, ctx: TransformContext): void {
     // M16a: emit one __ct.write call per recognised simple-assignment
     // shape in the top-level statement.  Module-level `const`/`let`
     // declarations are the common case here (entry-point scripts).
-    if ("type" in item) {
+    // An erased declaration assigns nothing, so it gets no write: a
+    // `declare const x = 1` would otherwise name a binding the program
+    // does not have.
+    if ("type" in item && isExecutableModuleItem(item)) {
       for (const site of collectAssignmentSitesFromStatement(
         item as unknown as Statement,
         ctx,
@@ -1079,11 +1083,147 @@ export function transformModule(module: Module, ctx: TransformContext): void {
 }
 
 /**
- * Check if a module item is an executable statement (not a pure declaration like import/export).
+ * Fields of an SWC node the erasure decision reads. The visitor walks the
+ * JSON AST structurally; only `type` is required.
+ */
+interface AstNode {
+  type: string;
+  declare?: boolean;
+  global?: boolean;
+  isConst?: boolean;
+  isTypeOnly?: boolean;
+  typeOnly?: boolean;
+  body?: unknown;
+  id?: { type?: string };
+  declaration?: unknown;
+  decl?: unknown;
+  specifiers?: Array<{ isTypeOnly?: boolean }>;
+}
+
+function asAst(value: unknown): AstNode | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const node = value as { type?: unknown };
+  if (typeof node.type !== "string") return undefined;
+  return node as AstNode;
+}
+
+/**
+ * Whether `node` is a TypeScript construct the compiler erases, so the
+ * program has no statement there to stop on.
+ *
+ * A step on an erased line stops the debugger where nothing runs, and
+ * naming the erased binding in a later step throws once the declaration
+ * is gone. The same forms are erased when `export` or `export default`
+ * wraps them.
+ *
+ * - Interfaces and type aliases.
+ * - `import type` and `export type { ... }`, including `import { type X }`
+ *   and `export { type X }`. A mix (`export { type X, y }`) still emits
+ *   `y`.
+ *   https://www.typescriptlang.org/docs/handbook/release-notes/typescript-3-8.html#type-only-imports-and-export
+ * - Ambient `declare` and `export declare`, including `declare module`
+ *   and `declare global`.
+ *   https://www.typescriptlang.org/docs/handbook/namespaces.html#ambient-namespaces
+ * - A function overload signature: the declaration with no body. The
+ *   implementation is the declaration that has a body.
+ *   https://www.typescriptlang.org/docs/handbook/2/functions.html#overload-signatures-and-the-implementation-signature
+ * - `const enum` and `declare enum`. A plain enum emits a runtime object.
+ *   https://www.typescriptlang.org/docs/handbook/enums.html#const-enums
+ * - A namespace whose members are themselves all erased. One value
+ *   member (a const, a function with a body, a class, a non-const enum)
+ *   makes the namespace emit an IIFE.
+ *   https://www.typescriptlang.org/docs/handbook/namespaces.html
+ */
+function isErasedTypeScript(node: AstNode | undefined): boolean {
+  if (!node) return false;
+  switch (node.type) {
+    case "TsInterfaceDeclaration":
+    case "TsTypeAliasDeclaration":
+      return true;
+    case "FunctionDeclaration":
+      return node.declare === true || node.body == null;
+    case "ClassDeclaration":
+    case "VariableDeclaration":
+      return node.declare === true;
+    case "TsEnumDeclaration":
+      return node.declare === true || node.isConst === true;
+    case "TsModuleDeclaration":
+    case "TsNamespaceDeclaration":
+      return !namespaceEmitsRuntime(node);
+    case "ExportDeclaration":
+      return isErasedTypeScript(asAst(node.declaration));
+    case "ExportDefaultDeclaration":
+      return isErasedTypeScript(asAst(node.decl));
+    case "ImportDeclaration":
+    case "ExportNamedDeclaration":
+      return isTypeOnlyImportOrExport(node);
+    case "TsImportEqualsDeclaration":
+      return node.declare === true || node.isTypeOnly === true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * `import type` / `export type` set `typeOnly` on the declaration.
+ * `import { type X }` / `export { type X }` set `isTypeOnly` on the
+ * specifier. Every specifier has to be type-only: one value specifier
+ * means the statement still emits.
+ */
+function isTypeOnlyImportOrExport(node: AstNode): boolean {
+  if (node.typeOnly === true) return true;
+  const specifiers = node.specifiers;
+  if (!specifiers || specifiers.length === 0) return false;
+  return specifiers.every((specifier) => specifier.isTypeOnly === true);
+}
+
+/**
+ * Whether a namespace emits a runtime IIFE.
+ *
+ * `declare namespace`, `declare global` and `declare module "x"` never
+ * do. A string name (`module "x"`) is an ambient module even without
+ * `declare`: only ambient modules may use a quoted name. Any other
+ * namespace emits exactly when one of its members does.
+ */
+function namespaceEmitsRuntime(node: AstNode): boolean {
+  if (node.declare === true || node.global === true) return false;
+  if (node.id?.type === "StringLiteral") return false;
+  return namespaceBodyEmits(node.body);
+}
+
+function namespaceBodyEmits(body: unknown): boolean {
+  const node = asAst(body);
+  if (!node) return false;
+  // `namespace A.B {}` is a namespace `A` whose body is another
+  // namespace declaration, not a block.
+  if (node.type === "TsNamespaceDeclaration")
+    return namespaceEmitsRuntime(node);
+  if (node.type !== "TsModuleBlock" || !Array.isArray(node.body)) return false;
+  return node.body.some((item) => memberEmitsRuntime(asAst(item)));
+}
+
+/** A namespace member that survives erasure makes the namespace run. */
+function memberEmitsRuntime(node: AstNode | undefined): boolean {
+  if (!node || node.type === "EmptyStatement") return false;
+  return !isErasedTypeScript(node);
+}
+
+/**
+ * Whether a module item runs, and so should get a step.
+ *
+ * Import and re-export declarations bind a name; they are not a
+ * statement the debugger stops on. Neither is anything
+ * {@link isErasedTypeScript} erases, so `export interface` and
+ * `export declare const` get no step while `export const` and
+ * `export function` with a body still do.
+ *
+ * A bare `namespace` is not stepped either. A value namespace does run,
+ * but a step has never been minted for the namespace statement itself;
+ * `export namespace` keeps the step it already had when the namespace
+ * emits one.
  */
 function isExecutableModuleItem(item: ModuleItem): boolean {
   const t = (item as { type: string }).type;
-  // Module declarations that are NOT executable
   if (
     t === "ImportDeclaration" ||
     t === "ExportAllDeclaration" ||
@@ -1093,14 +1233,12 @@ function isExecutableModuleItem(item: ModuleItem): boolean {
     t === "TsNamespaceExportDeclaration" ||
     t === "TsInterfaceDeclaration" ||
     t === "TsTypeAliasDeclaration" ||
-    t === "TsModuleDeclaration"
+    t === "TsModuleDeclaration" ||
+    t === "EmptyStatement"
   ) {
     return false;
   }
-  // ExportDeclaration and ExportDefaultDeclaration/ExportDefaultExpression contain executable code
-  // but we'll treat them as executable items
-  if (t === "EmptyStatement") return false;
-  return true;
+  return !isErasedTypeScript(asAst(item));
 }
 
 /**
@@ -1177,14 +1315,23 @@ function transformStatement(stmt: Statement, ctx: TransformContext): void {
       transformFunctionDecl(stmt as FunctionDeclaration, ctx);
       break;
     case "ClassDeclaration": {
-      const cd = stmt as unknown as { body: Array<{ type: string }> };
+      const cd = stmt as unknown as {
+        declare?: boolean;
+        body: Array<{ type: string }>;
+      };
+      // `declare class` is erased, methods included.
+      if (cd.declare === true) break;
       transformClassBody(cd, ctx);
       break;
     }
     case "VariableDeclaration": {
       const vd = stmt as unknown as {
+        declare?: boolean;
         declarations: Array<{ init?: Expression }>;
       };
+      // An ambient declaration does not run, so neither does an
+      // initializer SWC accepted on it (`declare const x = 1`).
+      if (vd.declare === true) break;
       for (const decl of vd.declarations) {
         if (decl.init) {
           transformExpression(decl.init, ctx);
@@ -1354,8 +1501,13 @@ function transformBlockBody(stmts: Statement[], ctx: TransformContext): void {
     // recognised in this statement.  We do this AFTER the statement
     // so the runtime sees the post-store value when it inspects the
     // live binding via the manifest's target name.
-    for (const site of collectAssignmentSitesFromStatement(stmt, ctx)) {
-      newStmts.push(mkWriteCall(site.siteId, site.target));
+    // Erased statements (an overload signature, `declare`, a const enum)
+    // assign nothing. A write for one would name a binding that does
+    // not exist at runtime.
+    if (isExecutableStatement(stmt)) {
+      for (const site of collectAssignmentSitesFromStatement(stmt, ctx)) {
+        newStmts.push(mkWriteCall(site.siteId, site.target));
+      }
     }
   }
 
@@ -1530,17 +1682,19 @@ function collectAssignmentSitesFromStatement(
   return sites;
 }
 
+/**
+ * Whether a statement nested in a function or a block runs.
+ *
+ * A namespace statement is not stepped, same as at module level. An
+ * overload signature, an ambient declaration and a `const enum` are
+ * erased here too ({@link isErasedTypeScript}): the gap is not only at
+ * the top of the file.
+ */
 function isExecutableStatement(stmt: Statement): boolean {
-  const t = stmt.type;
-  if (t === "EmptyStatement") return false;
-  // Don't count type-only declarations
-  if (
-    t === "TsInterfaceDeclaration" ||
-    t === "TsTypeAliasDeclaration" ||
-    t === "TsModuleDeclaration"
-  )
+  if (stmt.type === "EmptyStatement" || stmt.type === "TsModuleDeclaration") {
     return false;
-  return true;
+  }
+  return !isErasedTypeScript(asAst(stmt));
 }
 
 // ---------- expression transformer (descend into nested functions) ----------
@@ -1735,7 +1889,9 @@ function transformFunctionDecl(
   decl: FunctionDeclaration,
   ctx: TransformContext,
 ): void {
-  if (!decl.body) return;
+  // No body: an overload signature or `declare function`, both erased.
+  // `declare` is checked too, in case a body is present anyway.
+  if (!decl.body || decl.declare) return;
 
   const resolved = resolveSpan(decl.span.start, ctx);
   const name = decl.identifier?.value ?? "<anonymous>";
@@ -2174,8 +2330,11 @@ function instrumentFunctionBody(
       withSteps.push(mkStepCallForStmt(stmts[i], ctx));
     }
     withSteps.push(emit(stmts[i]));
-    for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
-      withSteps.push(mkWriteCall(site.siteId, site.target));
+    // See transformBlockBody: an erased statement gets no write.
+    if (isExecutableStatement(stmts[i])) {
+      for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
+        withSteps.push(mkWriteCall(site.siteId, site.target));
+      }
     }
   }
 
