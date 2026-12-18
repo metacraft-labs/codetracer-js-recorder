@@ -125,6 +125,35 @@ function readStepLocalsMaxSize(): number {
   return DEFAULT_STEP_LOCALS_MAX_SIZE;
 }
 
+/**
+ * The number of value nodes one event may encode, across all of its values
+ * (a step's locals, a call's arguments, a return value, an assigned value):
+ * Type-Representation-Guidelines.md §4.5. Depth and breadth limits bound
+ * one value, but depth 5 with 100 elements per level still allows about
+ * 10^10 nodes; past this budget the rest of the event's values, and of the
+ * value under way, are encoded as `Raw { r: "[budget]" }`, so a reader sees
+ * where the capture stopped.
+ */
+export const EVENT_MAX_NODES = 10_000;
+
+/**
+ * Nodes the event under way may still encode: {@link EVENT_MAX_NODES} while
+ * the runtime encodes an event's values ({@link encodeEventValues}),
+ * unbounded otherwise. The encoder runs no program code, so no other
+ * encoding can start while one is under way.
+ */
+let nodesLeft = Infinity;
+
+/** Run `encode`, which encodes one event's values, under the event's budget. */
+function encodeEventValues<T>(encode: () => T): T {
+  nodesLeft = EVENT_MAX_NODES;
+  try {
+    return encode();
+  } finally {
+    nodesLeft = Infinity;
+  }
+}
+
 /** Options for controlling deep value encoding behavior. */
 export interface EncodeValueOptions {
   /** Maximum nesting depth before values are encoded as "[depth limit]". Default: 5. */
@@ -201,6 +230,10 @@ function encodeValueInner(
   maxSize: number,
   seen: WeakSet<object>,
 ): EncodedValue {
+  if (nodesLeft <= 0) {
+    return { value: "[budget]", typeKind: "Raw" };
+  }
+  nodesLeft--;
   try {
     // Primitives: null and undefined
     if (value === undefined) {
@@ -888,10 +921,13 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         // a single step unbounded.
         let encoded: EncodedValue[] | undefined;
         if (locals !== undefined && locals.length > 0) {
-          encoded = new Array(locals.length);
-          for (let i = 0; i < locals.length; i++) {
-            encoded[i] = encodeValue(locals[i], stepLocalsEncodeOptions);
-          }
+          const out = new Array<EncodedValue>(locals.length);
+          encodeEventValues(() => {
+            for (let i = 0; i < locals.length; i++) {
+              out[i] = encodeValue(locals[i], stepLocalsEncodeOptions);
+            }
+          });
+          encoded = out;
         }
         buffer.push(
           EVENT_STEP,
@@ -908,9 +944,11 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         asyncTracker.checkContext(buffer);
         // Capture argument values in the side channel
         const encodedArgs: EncodedValue[] = [];
-        for (let i = 0; i < argsLike.length; i++) {
-          encodedArgs.push(encodeValue(argsLike[i]));
-        }
+        encodeEventValues(() => {
+          for (let i = 0; i < argsLike.length; i++) {
+            encodedArgs.push(encodeValue(argsLike[i]));
+          }
+        });
         buffer.push(EVENT_ENTER, fnId, { value: { args: encodedArgs } });
       } catch {
         // Never crash the user's program
@@ -922,7 +960,7 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         asyncTracker.checkContext(buffer);
         // Capture return value in the side channel
         buffer.push(EVENT_RET, fnId, {
-          value: { returnValue: encodeValue(value) },
+          value: { returnValue: encodeEventValues(() => encodeValue(value)) },
         });
       } catch {
         // Never crash the user's program
@@ -942,7 +980,9 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       try {
         asyncTracker.checkContext(buffer);
         buffer.push(EVENT_ASSIGNMENT, siteId, {
-          value: { assignmentValue: encodeValue(value) },
+          value: {
+            assignmentValue: encodeEventValues(() => encodeValue(value)),
+          },
         });
       } catch {
         // Never crash the user's program

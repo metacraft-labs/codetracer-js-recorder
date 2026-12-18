@@ -42,7 +42,10 @@ import {
 // The generated runner re-implements the runtime inline (it must be a
 // dependency-free CommonJS script), but the *budgets* it encodes with
 // are imported from the real runtime so the two cannot drift.
-import { DEFAULT_STEP_LOCALS_MAX_SIZE } from "@codetracer/runtime";
+import {
+  DEFAULT_STEP_LOCALS_MAX_SIZE,
+  EVENT_MAX_NODES,
+} from "@codetracer/runtime";
 import type {
   ManifestSlice,
   FilterOptions,
@@ -379,6 +382,25 @@ var DEFAULT_MAX_SIZE = 100;
 // sync with DEFAULT_STEP_LOCALS_MAX_SIZE in packages/runtime/src/runtime.ts
 // and resolved from the same environment variable.
 var STEP_LOCALS_MAX_SIZE = ${JSON.stringify(opts.stepLocalsMaxSize)};
+// The nodes one event may encode across all of its values
+// (Type-Representation-Guidelines.md 4.5; EVENT_MAX_NODES in
+// packages/runtime/src/runtime.ts).  Past it the rest of the event's values
+// are encoded as "[budget]".
+var EVENT_MAX_NODES = ${JSON.stringify(EVENT_MAX_NODES)};
+// Nodes the event under way may still encode: set to EVENT_MAX_NODES before
+// an event's values are encoded (encodeValue never throws), Infinity
+// otherwise.
+var _ctNodesLeft = Infinity;
+// Whether the addon writes an array's elements and an object's fields into
+// the trace.  The trace writer it uses has no compound value records yet,
+// so it writes an array as "[...]" and an object as "{...}" whatever they
+// hold (local_value_to_upstream in crates/recorder_native/src/lib.rs).
+// Until it does, such a value is sent as that empty shell: encoding,
+// serializing and decoding its contents (every element and field, to the
+// depth limit, on every step) was most of what recording cost.  A Map, a
+// Set and an Error are written as their encoding's text, so they are
+// encoded in full, and so is whatever they hold.
+var COMPOUND_VALUES = typeof addon.compoundValues === "function" && addon.compoundValues() === true;
 
 // \`maxSize\` is the per-collection breadth budget.  It is a parameter
 // rather than a constant because the M37 per-step visible-locals
@@ -387,10 +409,16 @@ var STEP_LOCALS_MAX_SIZE = ${JSON.stringify(opts.stepLocalsMaxSize)};
 // dominate the recording.  Step snapshots pass a tighter budget; the
 // write event that records a binding on the step it is assigned still
 // uses the full one, so the complete value stays in the trace.
+//
+// \`seen\` is the chain of objects being encoded, outermost first: at most
+// DEFAULT_MAX_DEPTH long, so a scan of it is cheaper than a WeakSet made
+// for every encoded value.
 function encodeValue(value, depth, seen, maxSize) {
   if (depth === undefined) depth = 0;
-  if (seen === undefined) seen = new WeakSet();
+  if (seen === undefined) seen = [];
   if (maxSize === undefined) maxSize = DEFAULT_MAX_SIZE;
+  if (_ctNodesLeft <= 0) return { value: "[budget]", typeKind: "Raw" };
+  _ctNodesLeft--;
   try {
     if (value === undefined) return { value: null, typeKind: "None" };
     if (value === null) return { value: null, typeKind: "None" };
@@ -408,14 +436,15 @@ function encodeValue(value, depth, seen, maxSize) {
       case "symbol": return { value: value.toString(), typeKind: "Raw" };
       case "function": return { value: value.name || "anonymous", typeKind: "FunctionKind" };
       case "object": {
-        if (seen.has(value)) return { value: "[circular]", typeKind: "Raw" };
+        if (seen.indexOf(value) !== -1) return { value: "[circular]", typeKind: "Raw" };
         if (depth >= DEFAULT_MAX_DEPTH) return { value: "[depth limit]", typeKind: "Raw" };
-        seen.add(value);
+        seen.push(value);
         try {
           if (value instanceof Date) return { value: value.toISOString(), typeKind: "Raw" };
           if (value instanceof RegExp) return { value: value.toString(), typeKind: "Raw" };
           if (value instanceof Error) return { value: value.message, typeKind: "Error" };
           if (Array.isArray(value)) {
+            if (depth === 0 && !COMPOUND_VALUES) return { value: [], typeKind: "Seq" };
             var total = value.length;
             var limit = Math.min(total, maxSize);
             var elements = [];
@@ -452,6 +481,7 @@ function encodeValue(value, depth, seen, maxSize) {
             return { value: setElements, typeKind: "Set" };
           }
           // Plain object
+          if (depth === 0 && !COMPOUND_VALUES) return { value: { fields: [] }, typeKind: "Struct" };
           var keys;
           try { keys = Object.keys(value); } catch(e) { return { value: "[object]", typeKind: "Raw" }; }
           var objTotal = keys.length;
@@ -466,7 +496,7 @@ function encodeValue(value, depth, seen, maxSize) {
           if (objTotal > maxSize) fields.push({ name: "[... " + (objTotal - maxSize) + " more]", value: { value: null, typeKind: "None" } });
           return { value: { fields: fields }, typeKind: "Struct" };
         } finally {
-          seen.delete(value);
+          seen.pop();
         }
       }
       default: return { value: typeof value, typeKind: "Raw" };
@@ -601,9 +631,11 @@ globalThis.__ct = {
       var encodedLocals;
       if (locals !== undefined && locals.length > 0) {
         encodedLocals = new Array(locals.length);
+        _ctNodesLeft = EVENT_MAX_NODES;
         for (var i = 0; i < locals.length; i++) {
           encodedLocals[i] = encodeValue(locals[i], 0, undefined, STEP_LOCALS_MAX_SIZE);
         }
+        _ctNodesLeft = Infinity;
       }
       pushEvent(0, siteId, encodedLocals === undefined ? undefined : { locals: encodedLocals });
     } catch(e) {}
@@ -612,16 +644,21 @@ globalThis.__ct = {
     try {
       checkAsyncContext();
       var encodedArgs = [];
+      _ctNodesLeft = EVENT_MAX_NODES;
       for (var i = 0; i < argsLike.length; i++) {
         encodedArgs.push(encodeValue(argsLike[i]));
       }
+      _ctNodesLeft = Infinity;
       pushEvent(1, fnId, { args: encodedArgs });
     } catch(e) {}
   },
   ret: function(fnId, value) {
     try {
       checkAsyncContext();
-      pushEvent(2, fnId, { returnValue: encodeValue(value) });
+      _ctNodesLeft = EVENT_MAX_NODES;
+      var encodedReturn = encodeValue(value);
+      _ctNodesLeft = Infinity;
+      pushEvent(2, fnId, { returnValue: encodedReturn });
     } catch(e) {}
     return value;
   },
@@ -635,7 +672,10 @@ globalThis.__ct = {
   write: function(siteId, value) {
     try {
       checkAsyncContext();
-      pushEvent(7, siteId, { assignmentValue: encodeValue(value) });
+      _ctNodesLeft = EVENT_MAX_NODES;
+      var encodedAssigned = encodeValue(value);
+      _ctNodesLeft = Infinity;
+      pushEvent(7, siteId, { assignmentValue: encodedAssigned });
     } catch(e) {}
   },
   // RS-M9: web-request span boundaries.  Called by framework middleware

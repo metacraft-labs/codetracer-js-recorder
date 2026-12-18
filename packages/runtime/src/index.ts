@@ -41,6 +41,7 @@ export {
   numberTypeKind,
   stringifyBatchJson,
   DEFAULT_STEP_LOCALS_MAX_SIZE,
+  EVENT_MAX_NODES,
 } from "./runtime.js";
 export type { EncodeValueOptions } from "./runtime.js";
 

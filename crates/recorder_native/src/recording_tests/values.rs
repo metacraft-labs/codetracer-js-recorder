@@ -509,3 +509,46 @@ fn a_file_index_just_past_the_manifest_is_recorded_at_unknown() {
         trace.functions(),
     );
 }
+
+/// `compound_values()` tells the runtimes whether an array's elements and an
+/// object's fields reach the trace; while it is false they send an empty
+/// shell, so it must be false exactly as long as the writer writes a full
+/// array or object as the same placeholder as an empty one.
+#[test]
+fn compound_values_is_false_while_a_full_compound_value_records_as_its_empty_shell() {
+    let recording = Recording::start(
+        "compound",
+        json!({
+            "formatVersion": 1,
+            "paths": ["/src/main.js"],
+            "functions": [],
+            "sites": [
+                {"kind": "step", "pathIndex": 0, "line": 1, "col": 0, "vars": [
+                    "full_list", "empty_list", "full_point", "empty_point"
+                ]}
+            ]
+        }),
+    );
+    recording.append(Batch::new().step(
+        0,
+        &[
+            encoded("Seq", json!([encoded("Int", json!(1)), encoded("Int", json!(2))])),
+            encoded("Seq", json!([])),
+            encoded(
+                "Struct",
+                json!({"fields": [{"name": "x", "value": encoded("Int", json!(1))}]}),
+            ),
+            encoded("Struct", json!({"fields": []})),
+        ],
+    ));
+    let trace = recording.finish();
+    let values = trace.values_at(1);
+    assert_eq!(values.len(), 4);
+    let shells_equal = values[0].2 == values[1].2 && values[2].2 == values[3].2;
+    assert_eq!(
+        compound_values(),
+        !shells_equal,
+        "compound_values() must say whether the contents of an array or an object reach the trace: {values:?}",
+    );
+    assert!(!compound_values());
+}

@@ -218,9 +218,67 @@ function extractParamNames(params: unknown[]): string[] {
 function mkStepCall(siteId: number, varNames?: string[]): Statement {
   const args: Expression[] = [mkNumericLiteral(siteId)];
   if (varNames && varNames.length > 0) {
-    args.push(mkArrayLiteral(varNames.map((name) => mkIdentifier(name))));
+    if (deferredStepLocals) {
+      // The list is printed after codegen (see `DeferredStepLocals`): the
+      // AST carries one placeholder identifier instead of one node per
+      // name.
+      deferredStepLocals.lists.set(siteId, varNames);
+      deferredStepLocals.calls.push(args);
+      args.push(mkIdentifier(STEP_LOCALS_PLACEHOLDER));
+    } else {
+      args.push(mkArrayLiteral(varNames.map((name) => mkIdentifier(name))));
+    }
   }
   return mkExprStmt(mkCallExpr(mkMemberExpr("__ct", "step"), args));
+}
+
+/**
+ * The identifier a step call carries in place of its locals list while
+ * step-locals lists are deferred. No program names a binding this.
+ */
+export const STEP_LOCALS_PLACEHOLDER = "__codetracer_step_locals__";
+
+/**
+ * Step-locals lists whose printing is deferred to after codegen.
+ *
+ * A step call's locals list is an array literal of identifiers. Printed by
+ * SWC, every identifier is an AST node that `printSync` serializes to JSON
+ * and parses again in Rust; in a large module (a compiled-to-JS bundle,
+ * whose module frame names up to the per-step cap of 64 bindings at every
+ * top-level statement) these lists were most of the instrumented AST, and
+ * printing them most of the instrumentation time. While a
+ * `DeferredStepLocals` is installed, `mkStepCall` records the list (keyed
+ * by site id) and the call's argument array, and emits the placeholder
+ * identifier; the caller prints the module and then writes each list in
+ * the placeholder's place (`printDeferredStepLocals`).
+ */
+export interface DeferredStepLocals {
+  /** Each step site's locals list, by site id. */
+  lists: Map<number, string[]>;
+  /** The argument arrays of the calls that carry the placeholder. */
+  calls: Expression[][];
+}
+
+let deferredStepLocals: DeferredStepLocals | null = null;
+
+/**
+ * Install (or, with `null`, remove) the deferred step-locals lists that
+ * `mkStepCall` records into.
+ */
+export function setDeferredStepLocals(d: DeferredStepLocals | null): void {
+  deferredStepLocals = d;
+}
+
+/**
+ * Put the deferred lists back into the AST as array literals: the fallback
+ * when printed code cannot take them textually.
+ */
+export function inlineDeferredStepLocals(d: DeferredStepLocals): void {
+  for (const args of d.calls) {
+    const siteId = (args[0] as unknown as { value: number }).value;
+    const names = d.lists.get(siteId) ?? [];
+    args[1] = mkArrayLiteral(names.map((name) => mkIdentifier(name)));
+  }
 }
 
 /**

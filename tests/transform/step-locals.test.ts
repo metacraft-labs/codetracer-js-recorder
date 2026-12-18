@@ -110,7 +110,7 @@ compute(10, 32);
     expect(returnSite).toBeDefined();
     const siteId = manifestSlice.sites.indexOf(returnSite!);
     expect(collapsed).toContain(
-      `__ct.step(${siteId}, [ a, b, base, scaled, offset ])`,
+      `__ct.step(${siteId}, [a, b, base, scaled, offset])`,
     );
   });
 });
@@ -420,5 +420,43 @@ globalThis.__shapesResult = shapes({ a: 1 }, [2], 3, 4);
     } finally {
       g.__ct = previous;
     }
+  });
+});
+
+// =============================================
+// test_step_locals_printing
+// =============================================
+describe("test_step_locals_printing", () => {
+  // The locals lists are written into the printed code after codegen
+  // rather than printed by SWC from one AST node per name (most of the
+  // instrumented AST of a module that names many bindings at every
+  // top-level statement): each list stays on its step call's line.
+  it("writes each step's locals list on its call's line", () => {
+    const { code } = inst("const a = 1;\nconst b = 2;\nconsole.log(a + b);\n");
+    expect(code).toMatch(/__ct\.step\(\d+, \[a, b\]\);\n/);
+    expect(code).not.toContain("__codetracer_step_locals__");
+  });
+
+  it("runs the same as code printed with the lists inline", () => {
+    const src = [
+      "let total = 0;",
+      "for (let i = 0; i < 3; i++) {",
+      "  const twice = i * 2;",
+      "  total += twice;",
+      "}",
+      "globalThis.result = total;",
+      "",
+    ].join("\n");
+    const { code } = inst(src);
+    const seen: unknown[][] = [];
+    const ct = {
+      step: (_id: number, locals?: unknown[]) => seen.push(locals ?? []),
+      enter: () => {},
+      ret: (_id: number, v: unknown) => v,
+      write: () => {},
+    };
+    new Function("__ct", "globalThis", code)(ct, globalThis);
+    expect((globalThis as Record<string, unknown>).result).toBe(6);
+    expect(seen).toContainEqual([0, 1, 2]);
   });
 });

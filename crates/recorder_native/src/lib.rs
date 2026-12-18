@@ -897,12 +897,35 @@ fn encoded_to_value_record(
     type_registry: &mut TypeRegistry,
     pending_events: &mut Vec<TraceEvent>,
 ) -> ValueRecord {
-    let mut kind = TypeKind::from_str(&ev.type_kind);
+    value_record_of(&ev.type_kind, &ev.value, type_registry, pending_events)
+}
+
+/// The `{typeKind, value}` pair of a nested encoded value, by reference: a
+/// collection's elements and a struct's fields are decoded where they lie in
+/// the batch's JSON, never copied out of it (a copy at each level made a
+/// value of depth d cost d times its size).
+fn nested_encoded(obj: &serde_json::Map<String, serde_json::Value>) -> (&str, &serde_json::Value) {
+    static NULL: serde_json::Value = serde_json::Value::Null;
+    (
+        obj.get("typeKind").and_then(|v| v.as_str()).unwrap_or("Raw"),
+        obj.get("value").unwrap_or(&NULL),
+    )
+}
+
+/// [`encoded_to_value_record`] of the encoded value `{typeKind: type_kind, value}`.
+fn value_record_of(
+    type_kind: &str,
+    value: &serde_json::Value,
+    type_registry: &mut TypeRegistry,
+    pending_events: &mut Vec<TraceEvent>,
+) -> ValueRecord {
+    let ev_value = value;
+    let mut kind = TypeKind::from_str(type_kind);
     // Numbers are decoded before the type is registered: the payload decides
     // whether this is an `Int`, a `Float` or (not a number at all) `Raw`.
     let number = match kind {
         TypeKind::Int | TypeKind::Float => {
-            let number = decode_js_number(kind, &ev.value);
+            let number = decode_js_number(kind, ev_value);
             kind = match number {
                 Some(JsNumber::Int(_)) => TypeKind::Int,
                 Some(JsNumber::Float(_)) => TypeKind::Float,
@@ -930,35 +953,26 @@ fn encoded_to_value_record(
             // Not reached: a payload that is not a number set `kind` to
             // `Raw` above. Kept total so the addon cannot panic here.
             None => ValueRecord::Raw {
-                r: ev.value.to_string(),
+                r: ev_value.to_string(),
                 type_id,
             },
         },
         TypeKind::Bool => {
-            let b = ev.value.as_bool().unwrap_or(false);
+            let b = ev_value.as_bool().unwrap_or(false);
             ValueRecord::Bool { b, type_id }
         }
         TypeKind::String => {
-            let text = ev.value.as_str().unwrap_or("").to_string();
+            let text = ev_value.as_str().unwrap_or("").to_string();
             ValueRecord::String { text, type_id }
         }
         TypeKind::Seq => {
-            let elements = if let Some(arr) = ev.value.as_array() {
+            let elements = if let Some(arr) = ev_value.as_array() {
                 arr.iter()
                     .map(|item| {
                         // Each item in a sequence should have typeKind + value
                         if let Some(obj) = item.as_object() {
-                            let inner_kind = obj
-                                .get("typeKind")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Raw");
-                            let inner_value =
-                                obj.get("value").cloned().unwrap_or(serde_json::Value::Null);
-                            let inner_ev = EncodedValue {
-                                value: inner_value,
-                                type_kind: inner_kind.to_string(),
-                            };
-                            encoded_to_value_record(&inner_ev, type_registry, pending_events)
+                            let (inner_kind, inner_value) = nested_encoded(obj);
+                            value_record_of(inner_kind, inner_value, type_registry, pending_events)
                         } else {
                             // Bare value - treat as raw
                             let (raw_tid, raw_te) = type_registry.get_or_register(TypeKind::Raw);
@@ -984,7 +998,7 @@ fn encoded_to_value_record(
         TypeKind::Struct => {
             let mut field_values: Vec<ValueRecord> = Vec::new();
             let mut field_names: Vec<String> = Vec::new();
-            if let Some(obj) = ev.value.as_object() {
+            if let Some(obj) = ev_value.as_object() {
                 if let Some(fields) = obj.get("fields").and_then(|f| f.as_array()) {
                     for field in fields {
                         if let Some(field_obj) = field.as_object() {
@@ -1003,19 +1017,10 @@ fn encoded_to_value_record(
                             let record = if let Some(inner_obj) = value.as_object() {
                                 if inner_obj.contains_key("typeKind") {
                                     // It's a nested encoded value
-                                    let nested_ev = EncodedValue {
-                                        value: inner_obj
-                                            .get("value")
-                                            .cloned()
-                                            .unwrap_or(serde_json::Value::Null),
-                                        type_kind: inner_obj
-                                            .get("typeKind")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("Raw")
-                                            .to_string(),
-                                    };
-                                    encoded_to_value_record(
-                                        &nested_ev,
+                                    let (nested_kind, nested_value) = nested_encoded(inner_obj);
+                                    value_record_of(
+                                        nested_kind,
+                                        nested_value,
                                         type_registry,
                                         pending_events,
                                     )
@@ -1036,11 +1041,7 @@ fn encoded_to_value_record(
                                     .get("typeKind")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("Raw");
-                                let field_ev = EncodedValue {
-                                    value: value.clone(),
-                                    type_kind: inner_kind.to_string(),
-                                };
-                                encoded_to_value_record(&field_ev, type_registry, pending_events)
+                                value_record_of(inner_kind, value, type_registry, pending_events)
                             };
                             field_names.push(name);
                             field_values.push(record);
@@ -1058,7 +1059,7 @@ fn encoded_to_value_record(
         // function value, so it is `Raw` text; its `type_id`, the declared
         // `function` type, is what `local_value_to_upstream` records it as.
         TypeKind::FunctionKind => {
-            let text = match &ev.value {
+            let text = match ev_value {
                 serde_json::Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
@@ -1066,7 +1067,7 @@ fn encoded_to_value_record(
         }
         TypeKind::None => ValueRecord::None { type_id },
         TypeKind::Raw => {
-            let r = match &ev.value {
+            let r = match ev_value {
                 serde_json::Value::String(s) => s.clone(),
                 serde_json::Value::Null => "<null>".to_string(),
                 other => other.to_string(),
@@ -1081,6 +1082,19 @@ fn encoded_to_value_record(
 #[napi]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Whether this addon writes an array's elements and an object's fields
+/// into the trace. It does not: the trace writer has no compound value
+/// records yet, so [`local_value_to_upstream`] writes every `Seq` as
+/// `"[...]"` and every `Struct` as `"{...}"`. The runtimes send such a
+/// value (one that is not inside a Map or a Set, which are written as their
+/// encoding's text) as an empty shell while this is false, because encoding
+/// its contents would only be thrown away here. Make this true in the same
+/// change that makes the writer keep them.
+#[napi]
+pub fn compound_values() -> bool {
+    false
 }
 
 /// The state a recording starts from: the manifest's paths, the

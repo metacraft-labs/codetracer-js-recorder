@@ -4,8 +4,14 @@ import type { InstrumentOptions, InstrumentResult } from "./index.js";
 import { DEFAULT_MAX_STEP_LOCALS } from "./index.js";
 import { ManifestBuilder } from "./manifest.js";
 import { recorderVersionDeclaration } from "./version.js";
-import { LineColMapper, transformModule } from "./visitor.js";
-import type { TransformContext } from "./visitor.js";
+import {
+  LineColMapper,
+  transformModule,
+  setDeferredStepLocals,
+  inlineDeferredStepLocals,
+  STEP_LOCALS_PLACEHOLDER,
+} from "./visitor.js";
+import type { DeferredStepLocals, TransformContext } from "./visitor.js";
 import { computeStepLocals } from "./scopes.js";
 import {
   detectAndLoadSourceMap,
@@ -167,6 +173,41 @@ function getParserConfig(filename: string): ParserConfig {
 }
 
 /**
+ * Write each deferred step-locals list in the place of the placeholder its
+ * step call was printed with: `__ct.step(7, <placeholder>);` becomes
+ * `__ct.step(7, [a, b]);`.
+ *
+ * The source map stays exact only if nothing the map describes follows a
+ * placeholder on its line, so every placeholder must end its call
+ * statement and its line, and every call must have been printed once.
+ * When that does not hold, returns `null` and the caller prints the module
+ * again with the lists inline.
+ */
+function printDeferredStepLocals(
+  code: string,
+  deferred: DeferredStepLocals,
+): string | null {
+  const pattern = new RegExp(
+    `__ct\\.step\\((\\d+), ${STEP_LOCALS_PLACEHOLDER}\\);(?=\\r?\\n|$)`,
+    "g",
+  );
+  let replaced = 0;
+  let missing = false;
+  const out = code.replace(pattern, (_match, id: string) => {
+    const names = deferred.lists.get(Number(id));
+    if (names === undefined) {
+      missing = true;
+      return _match;
+    }
+    replaced++;
+    return `__ct.step(${id}, [${names.join(", ")}]);`;
+  });
+  if (missing || replaced !== deferred.calls.length) return null;
+  if (out.includes(STEP_LOCALS_PLACEHOLDER)) return null;
+  return out;
+}
+
+/**
  * Instrument a JavaScript/TypeScript source file by inserting
  * __ct.step/enter/ret calls via SWC transformation.
  */
@@ -292,9 +333,21 @@ export function instrument(
     maxStepLocals: resolveMaxStepLocals(options.maxStepLocals),
   };
 
-  // Transform the AST
+  // Transform the AST. The step calls' locals lists are printed after
+  // codegen (`DeferredStepLocals` in visitor.ts) unless the source itself
+  // names the placeholder they carry meanwhile.
+  const deferred: DeferredStepLocals | null = cleanCode.includes(
+    STEP_LOCALS_PLACEHOLDER,
+  )
+    ? null
+    : { lists: new Map(), calls: [] };
   if (module.type === "Module") {
-    transformModule(module, ctx);
+    setDeferredStepLocals(deferred);
+    try {
+      transformModule(module, ctx);
+    } finally {
+      setDeferredStepLocals(null);
+    }
   } else {
     // Script mode — wrap body similar to module
     // For now, handle as module (SWC parseSync returns Module by default)
@@ -302,10 +355,19 @@ export function instrument(
   }
 
   // Generate output code
-  const output = printSync(module, {
+  let output = printSync(module, {
     sourceMaps: true,
     filename: recordedPath,
   });
+  if (deferred && deferred.calls.length > 0) {
+    const code = printDeferredStepLocals(output.code, deferred);
+    if (code !== null) {
+      output = { ...output, code };
+    } else {
+      inlineDeferredStepLocals(deferred);
+      output = printSync(module, { sourceMaps: true, filename: recordedPath });
+    }
+  }
 
   // Chain source maps if we had an input source map
   let finalMap = output.map;

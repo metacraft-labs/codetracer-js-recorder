@@ -644,6 +644,46 @@ describe("record_step_locals_budget", () => {
   });
 });
 
+describe("record_value_capture_cost", () => {
+  // The trace keeps an array as "[...]" and an object as "{...}" whatever
+  // they hold (the addon's compoundValues() is false), so a recording
+  // encodes no element or field of one: walking them, on every step that
+  // has them in scope, was most of what recording a compiled-to-JS program
+  // cost. A getter shows the walk: the program counts its own reads.
+  it("reads no element or field of the arrays and objects its steps hold", async () => {
+    writeTree(tmp, {
+      "getters.js": [
+        "let reads = 0;",
+        "const point = {};",
+        'Object.defineProperty(point, "x", { get() { reads++; return 1; }, enumerable: true });',
+        "const points = [point, point];",
+        "function size(list) {",
+        "  return list.length;",
+        "}",
+        "let sum = 0;",
+        "for (let i = 0; i < 20; i++) sum += size(points);",
+        'console.log("reads " + reads + " sum " + sum);',
+        "",
+      ].join("\n"),
+    });
+    const r = await recordIn(["getters.js", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe(`reads 0 sum 40\nTrace written to: ${r.traceDir}\n`);
+    // The values are still in the trace, as the placeholders it keeps.
+    const bundle = decoded(r);
+    const shown = new Set<string>();
+    for (const e of bundle.events) {
+      if (e.kind !== "step") continue;
+      for (const v of e.vars) {
+        if (v.varname === "point" || v.varname === "points") {
+          shown.add(`${v.varname}=${(v.value as { r?: string }).r}`);
+        }
+      }
+    }
+    expect([...shown].sort()).toEqual(["point={...}", "points=[...]"]);
+  });
+});
+
 describe("record_event_buffer", () => {
   it("keeps every event of a run longer than one event buffer", async () => {
     // The runner buffers 4096 events before handing them to the native
