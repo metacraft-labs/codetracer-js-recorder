@@ -4,18 +4,22 @@
  * A step is where the debugger can stop, so every statement that runs
  * gets one, however deeply it is nested in other statements, and only
  * statements that run do (`isExecutableModuleItem` /
- * `isExecutableStatement` in `packages/instrumenter/src/visitor.ts`):
- * an empty statement does nothing, and a TypeScript interface or type
- * alias is erased before the program runs. A step on either would stop
- * the debugger on a line where nothing happens. That holds for the forms
- * pinned below; an exported interface or type alias, an ambient
- * declaration and a function overload signature are erased too but still
- * get a module-level step (the EXPECTED FAILURE tests at the end).
+ * `isExecutableStatement` in `packages/instrumenter/src/visitor.ts`).
+ * An empty statement does nothing. So does every TypeScript construct
+ * the compiler erases before the program runs: a step on either would
+ * stop the debugger on a line where nothing happens.
+ *
+ * Erased, whether or not an `export` wraps it: interfaces and type
+ * aliases, `import type` and `export type { ... }`, ambient `declare`
+ * (including `export declare`, `declare module` and `declare global`),
+ * a function overload signature (the declaration with no body),
+ * `const enum` and `declare enum`, and a namespace whose members are
+ * all erased. An `export const`, an `export function` with a body, and
+ * an enum that is neither `declare` nor `const enum` still step.
  */
 
 import { describe, it, expect } from "vitest";
 import { instrument } from "@codetracer/instrumenter";
-import { expectedFailure } from "../helpers/expected-failure";
 
 /** The lines holding a step site, ascending. */
 function stepLines(code: string, filename = "test.js"): number[] {
@@ -199,33 +203,268 @@ describe("statements inside a default export get steps", () => {
   });
 });
 
-describe("erased TypeScript forms that still get a module-level step", () => {
-  // `isExecutableModuleItem` looks only at a module item's own type, so an
-  // `export` wrapper, `declare` or a body-less overload hides the erased
-  // declaration from it.
-  const FORMS: [string, string, number[]][] = [
+describe("erased TypeScript declarations get no step", () => {
+  // Each program ends in `const unit = 1`, and that line is the last
+  // expected step: the declarations before it are erased, so the only
+  // lines listed are statements that actually run.
+  const ERASED: [string, string, number[]][] = [
     [
       "an exported interface",
-      "export interface Shape {\n  area(): number;\n}\n",
+      "export interface Shape {\n  area(): number;\n}\nconst unit = 1;\n",
       [4],
     ],
-    ["an exported type alias", "export type Id = string;\n", [2]],
-    ["an ambient declaration", "declare const ambient: number;\n", [2]],
+    [
+      "an exported type alias",
+      "export type Id = string;\nconst unit = 1;\n",
+      [2],
+    ],
+    [
+      "an exported default interface",
+      "export default interface Shape {\n  area(): number;\n}\nconst unit = 1;\n",
+      [4],
+    ],
+    ["a type-only export", "export type { Id };\nconst unit = 1;\n", [2]],
+    [
+      "an inline type-only export",
+      "export { type Id };\nconst unit = 1;\n",
+      [2],
+    ],
+    [
+      "a type-only import",
+      'import type { Id } from "./m";\nconst unit = 1;\n',
+      [2],
+    ],
+    [
+      "a type-only import-equals",
+      'import type Id = require("./m");\nconst unit = 1;\n',
+      [2],
+    ],
+    [
+      "an ambient const",
+      "declare const ambient: number;\nconst unit = 1;\n",
+      [2],
+    ],
+    [
+      "an ambient function",
+      "declare function f(): void;\nconst unit = 1;\n",
+      [2],
+    ],
+    [
+      "an ambient class",
+      "declare class C {\n  m(): void;\n}\nconst unit = 1;\n",
+      [4],
+    ],
+    [
+      "an ambient module",
+      'declare module "fs" {\n  export function readFile(p: string): void;\n}\nconst unit = 1;\n',
+      [4],
+    ],
+    [
+      "an ambient global",
+      "declare global {\n  interface Window {\n    x: number;\n  }\n}\nconst unit = 1;\n",
+      [6],
+    ],
+    [
+      "an exported ambient const",
+      "export declare const ambient: number;\nconst unit = 1;\n",
+      [2],
+    ],
+    [
+      "an exported ambient function",
+      "export declare function f(): void;\nconst unit = 1;\n",
+      [2],
+    ],
+    [
+      "an exported ambient class",
+      "export declare class C {}\nconst unit = 1;\n",
+      [2],
+    ],
+    [
+      "an exported ambient namespace",
+      "export declare namespace N {\n  export const x: number;\n}\nconst unit = 1;\n",
+      [4],
+    ],
     [
       "a function overload signature",
-      "function f(x: string): void;\nfunction f(x: unknown): void {}\n",
+      "function f(x: string): void;\nfunction f(x: unknown): void {}\nconst unit = 1;\n",
       [2, 3],
     ],
+    [
+      "an exported function overload signature",
+      "export function f(x: string): void;\nexport function f(x: unknown): void {}\nconst unit = 1;\n",
+      [2, 3],
+    ],
+    ["a const enum", "const enum E {\n  A,\n}\nconst unit = 1;\n", [4]],
+    [
+      "an exported const enum",
+      "export const enum E {\n  A,\n}\nconst unit = 1;\n",
+      [4],
+    ],
+    ["an ambient enum", "declare enum E {\n  A,\n}\nconst unit = 1;\n", [4]],
+    [
+      "a type-only exported namespace",
+      "export namespace N {\n  export interface I {}\n}\nconst unit = 1;\n",
+      [4],
+    ],
+    [
+      "an exported namespace of only a const enum",
+      "export namespace N {\n  export const enum E {\n    A,\n  }\n}\nconst unit = 1;\n",
+      [6],
+    ],
+    [
+      "an empty exported namespace",
+      "export namespace N {}\nconst unit = 1;\n",
+      [2],
+    ],
   ];
-  for (const [what, declaration, expected] of FORMS) {
-    it(`EXPECTED FAILURE: skips ${what}`, () => {
-      const code = `${declaration}const unit = 1;\n`;
-      const lines = stepLines(code, "test.ts");
-      // Fixture: the statement after the declaration gets its step.
-      expect(lines).toContain(expected[expected.length - 1]);
-      expectedFailure(`${what} gets no step`, () => {
-        expect(lines).toEqual(expected);
-      });
+
+  for (const [what, code, lines] of ERASED) {
+    it(`skips ${what}`, () => {
+      expect(stepLines(code, "test.ts")).toEqual(lines);
     });
   }
+
+  it("does not name an erased ambient binding on a later step or write", () => {
+    const code = "declare const ambient: number;\nconst unit = 1;\n";
+    const { manifestSlice } = instrument(code, { filename: "test.ts" });
+    const named = manifestSlice.sites.flatMap((site) => [
+      ...(site.vars ?? []),
+      ...(site.target !== undefined ? [site.target] : []),
+    ]);
+    expect(named).not.toContain("ambient");
+    expect(stepLines(code, "test.ts")).toEqual([2]);
+  });
+
+  it("does not record a write of an ambient initializer", () => {
+    const code = "declare const x = 1;\nconst y = 2;\n";
+    const { manifestSlice } = instrument(code, { filename: "test.ts" });
+    const writes = manifestSlice.sites
+      .filter((site) => site.kind === "write")
+      .map((site) => site.target);
+    expect(writes).toEqual(["y"]);
+    expect(stepLines(code, "test.ts")).toEqual([2]);
+  });
+});
+
+describe("erased declarations nested in functions and blocks get no step", () => {
+  it("skips an overload signature in a function body", () => {
+    const code = `function outer() {
+  function f(x: string): void;
+  function f(x: unknown): void {
+    return;
+  }
+  return 1;
+}
+`;
+    // Line 1 is the module step on `outer`. Line 2 is the overload.
+    expect(stepLines(code, "test.ts")).toEqual([1, 3, 4, 6]);
+  });
+
+  it("skips an overload signature in a nested block", () => {
+    const code = `function outer() {
+  if (true) {
+    function f(x: string): void;
+    function f(x: unknown): void {
+      return;
+    }
+  }
+  return 1;
+}
+`;
+    expect(stepLines(code, "test.ts")).toEqual([1, 2, 4, 5, 8]);
+  });
+
+  it("skips a const enum in a function and still steps a plain enum there", () => {
+    const code = `function outer() {
+  const enum E { A }
+  enum F { B }
+  return 1;
+}
+`;
+    expect(stepLines(code, "test.ts")).toEqual([1, 3, 4]);
+  });
+
+  it("skips an ambient declaration in a function body", () => {
+    const code = `function outer() {
+  declare const inner: number;
+  return 1;
+}
+`;
+    const { manifestSlice } = instrument(code, { filename: "test.ts" });
+    const named = manifestSlice.sites.flatMap((site) => site.vars ?? []);
+    expect(named).not.toContain("inner");
+    expect(stepLines(code, "test.ts")).toEqual([1, 3]);
+  });
+
+  it("skips an ambient declaration in a block", () => {
+    const code = `{
+  declare const inner: number;
+  const y = 1;
+}
+`;
+    const { manifestSlice } = instrument(code, { filename: "test.ts" });
+    const named = manifestSlice.sites.flatMap((site) => [
+      ...(site.vars ?? []),
+      ...(site.target !== undefined ? [site.target] : []),
+    ]);
+    expect(named).not.toContain("inner");
+    expect(stepLines(code, "test.ts")).toEqual([1, 3]);
+  });
+});
+
+describe("executable exports and enums still get steps", () => {
+  const LIVE: [string, string, number[]][] = [
+    ["an exported const", "export const unit = 1;\nconst other = 2;\n", [1, 2]],
+    [
+      "an exported function with a body",
+      "export function f() {\n  return 1;\n}\nconst unit = 1;\n",
+      [1, 2, 4],
+    ],
+    [
+      "an exported class",
+      "export class C {\n  m() {\n    return 1;\n  }\n}\nconst unit = 1;\n",
+      [1, 3, 6],
+    ],
+    ["a plain enum", "enum E { A }\nconst unit = 1;\n", [1, 2]],
+    ["an exported enum", "export enum E { A }\nconst unit = 1;\n", [1, 2]],
+    [
+      "an exported namespace with a value",
+      "export namespace N {\n  export const x = 1;\n}\nconst unit = 1;\n",
+      [1, 4],
+    ],
+    [
+      "a nested value namespace",
+      "export namespace N {\n  export namespace M {\n    export const x = 1;\n  }\n}\nconst unit = 1;\n",
+      [1, 6],
+    ],
+    [
+      "a qualified value namespace",
+      "export namespace N.M {\n  export const x = 1;\n}\nconst unit = 1;\n",
+      [1, 4],
+    ],
+    [
+      "an enum inside an exported namespace",
+      "export namespace N {\n  export enum E { A }\n}\nconst unit = 1;\n",
+      [1, 4],
+    ],
+    [
+      "a plain enum inside a function",
+      "function outer() {\n  enum E { A }\n  return 1;\n}\n",
+      [1, 2, 3],
+    ],
+  ];
+
+  for (const [what, code, lines] of LIVE) {
+    it(`steps ${what}`, () => {
+      expect(stepLines(code, "test.ts")).toEqual(lines);
+    });
+  }
+
+  // A bare namespace is not given a step of its own today, value or not.
+  // The following statement still is. Exporting the namespace is what
+  // makes the namespace line itself a step (see the case above).
+  it("keeps the step on the statement after a bare value namespace", () => {
+    const code = "namespace N {\n  export const x = 1;\n}\nconst unit = 1;\n";
+    expect(stepLines(code, "test.ts")).toEqual([4]);
+  });
 });

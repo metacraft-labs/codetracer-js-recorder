@@ -352,6 +352,10 @@ function walkStatement(
 
   switch (node.type) {
     case "VariableDeclaration": {
+      // `declare const x` is erased. Recording `x` would put that name
+      // on the next step, and the emitted `__ct.step` would throw
+      // ReferenceError once the declaration is gone.
+      if (node.declare === true) return;
       const decls = (node.declarations as Node[] | undefined) ?? [];
       // Initialisers first: a nested function in an initialiser gets its
       // own frame, and the binder must not be visible inside its own RHS.
@@ -364,11 +368,15 @@ function walkStatement(
 
     case "FunctionDeclaration":
       // Hoisted binding, deliberately not recorded as a local (see the
-      // module docstring); still walked so its body is analysed.
+      // module docstring); still walked so its body is analysed. An
+      // overload signature and `declare function` have no runtime body.
+      if (node.declare === true || node.body == null) return;
       walkFunctionLike(node, map);
       return;
 
     case "ClassDeclaration":
+      // `declare class` is erased, so its methods are not frames.
+      if (node.declare === true) return;
       walkClassBody(node, map);
       return;
 
@@ -403,7 +411,7 @@ function walkStatement(
       frame.pushBlock();
       const init = node.init as Node | undefined;
       if (init) {
-        if (init.type === "VariableDeclaration") {
+        if (init.type === "VariableDeclaration" && init.declare !== true) {
           const decls = (init.declarations as Node[] | undefined) ?? [];
           for (const decl of decls) {
             if (decl.init) walkExpression(decl.init, map);
@@ -504,6 +512,9 @@ function walkStatement(
  * still visible on the function's `return` line while a `let` is not.
  */
 function declareVariableDeclaration(node: Node, frame: FrameScope): void {
+  // Ambient bindings do not exist at runtime (a `for` head can carry
+  // one too). See the VariableDeclaration case in {@link walkStatement}.
+  if (node.declare === true) return;
   const isVar = node.kind === "var";
   const decls = (node.declarations as Node[] | undefined) ?? [];
   for (const decl of decls) {
