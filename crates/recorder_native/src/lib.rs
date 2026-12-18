@@ -672,6 +672,12 @@ impl TypeRegistry {
 /// map names to variable_id indices.
 struct VariableNameRegistry {
     map: HashMap<String, usize>,
+    /// Each registered name, at its id: the reverse of `map`. Writing the
+    /// trace names the variable of every value it writes, so this lookup
+    /// runs once per value; a scan of `map` there made writing a recording
+    /// O(values x variable names), which for a compiled bundle (thousands of
+    /// names, millions of values) took longer than the program ran.
+    names: Vec<String>,
     next_id: usize,
 }
 
@@ -679,8 +685,14 @@ impl VariableNameRegistry {
     fn new() -> Self {
         VariableNameRegistry {
             map: HashMap::new(),
+            names: Vec::new(),
             next_id: 0,
         }
+    }
+
+    /// The name registered under `id`, if any.
+    fn name_of(&self, id: usize) -> Option<&str> {
+        self.names.get(id).map(String::as_str)
     }
 
     /// Get or register a variable name, returning (variable_id, optional TraceEvent::VariableName to emit).
@@ -691,6 +703,7 @@ impl VariableNameRegistry {
             let id = self.next_id;
             self.next_id += 1;
             self.map.insert(name.to_string(), id);
+            self.names.push(name.to_string());
             (id, Some(TraceEvent::VariableName(name.to_string())))
         }
     }
@@ -758,6 +771,23 @@ fn assignment_rvalue_from_site(
 #[cfg(test)]
 mod assignment_rvalue_tests {
     use super::*;
+
+    /// Writing the trace names each value's variable through `name_of`, so
+    /// it must find every registered name by its id, and nothing else.
+    #[test]
+    fn variable_name_registry_names_every_id_it_registered() {
+        let mut registry = VariableNameRegistry::new();
+        let names: Vec<String> = (0..5000).map(|i| format!("v{i}")).collect();
+        for name in &names {
+            registry.get_or_register(name);
+        }
+        // Registering a name again returns its id and adds nothing.
+        assert_eq!(registry.get_or_register("v42").0, 42);
+        for (id, name) in names.iter().enumerate() {
+            assert_eq!(registry.name_of(id), Some(name.as_str()));
+        }
+        assert_eq!(registry.name_of(names.len()), None);
+    }
 
     fn write_site(target: &str, rvalue_kind: &str) -> ManifestSite {
         ManifestSite {
@@ -2262,10 +2292,8 @@ fn write_binary_trace(
                 for a in &cr.args {
                     let var_name = state
                         .var_name_registry
-                        .map
-                        .iter()
-                        .find(|(_, &id)| id == a.variable_id)
-                        .map(|(name, _)| name.clone())
+                        .name_of(a.variable_id)
+                        .map(str::to_string)
                         .unwrap_or_else(|| format!("_param{}", a.variable_id));
                     let v = local_value_to_upstream(&a.value, &state.type_registry, &mut writer);
                     // `arg` stages the value for the upcoming call record's
@@ -2286,18 +2314,13 @@ fn write_binary_trace(
                 writer.register_return(v);
             }
             TraceEvent::Value(fvr) => {
-                // Look up variable name — we need the name string, not just the ID.
-                // The var_name_registry maps name->id; we need the reverse lookup.
-                // Since we don't have the reverse map readily available during
-                // replay, we store the variable name as "var_{id}". A more precise
-                // approach would be to store a reverse map, but the Nim writer
-                // handles variable IDs internally.
+                // The writer takes the variable's name, not its id: look it
+                // up in the registry's id-indexed table ("var_{id}" for an id
+                // it never registered).
                 let var_name = state
                     .var_name_registry
-                    .map
-                    .iter()
-                    .find(|(_, &id)| id == fvr.variable_id)
-                    .map(|(name, _)| name.clone())
+                    .name_of(fvr.variable_id)
+                    .map(str::to_string)
                     .unwrap_or_else(|| format!("var_{}", fvr.variable_id));
                 let v = local_value_to_upstream(&fvr.value, &state.type_registry, &mut writer);
                 writer.register_variable_with_full_value(&var_name, v);
@@ -2318,10 +2341,8 @@ fn write_binary_trace(
                 // started reaching the trace.
                 let var_name = state
                     .var_name_registry
-                    .map
-                    .iter()
-                    .find(|(_, &id)| id == ar.to.0)
-                    .map(|(name, _)| name.clone())
+                    .name_of(ar.to.0)
+                    .map(str::to_string)
                     .unwrap_or_else(|| format!("var_{}", ar.to.0));
                 writer.assign(&var_name, ar.from.clone(), ar.pass_by.clone());
             }
