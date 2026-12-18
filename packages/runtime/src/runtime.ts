@@ -155,6 +155,36 @@ export function numberTypeKind(value: number): "Int" | "Float" {
 }
 
 /**
+ * Whether `encodeValue` has produced a Float of `-0` since the last flush.
+ *
+ * `JSON.stringify(-0)` is `"0"`, so a batch that holds one is serialized
+ * with a replacer that sends the string `"-0"`. The replacer calls back
+ * into JS for every key, and almost no batch holds a `-0` (a 4096-entry
+ * batch measured 12.9 ms with plain `JSON.stringify` against 27.1 ms with
+ * the replacer, Node 22), so the flush uses plain `JSON.stringify` unless
+ * this is set. Cleared at the end of every flush. One flag for the
+ * process: a recording encodes and flushes on a single runtime.
+ *
+ * Encoding a value can run the program's own code (a getter, a proxy
+ * trap), and that code can fill the buffer and flush it, clearing this,
+ * before the event carrying an already-encoded `-0` is pushed. The push
+ * sites therefore re-arm it with {@link armIfEncodedNegativeZero}.
+ */
+let batchHasNegativeZero = false;
+
+/** How many `-0` Floats `encodeValue` has produced; never reset. */
+let negativeZeroEncodes = 0;
+
+/**
+ * Re-arm {@link batchHasNegativeZero} for the event about to be pushed when
+ * its values, encoded since `encodesBefore` was read from
+ * {@link negativeZeroEncodes}, hold a `-0`.
+ */
+function armIfEncodedNegativeZero(encodesBefore: number): void {
+  if (negativeZeroEncodes !== encodesBefore) batchHasNegativeZero = true;
+}
+
+/**
  * `JSON.stringify` for the batches handed to the native addon, keeping the
  * sign of negative zero.
  *
@@ -164,8 +194,10 @@ export function numberTypeKind(value: number): "Int" | "Float" {
  * string `"-0"`, which the addon decodes back to `-0.0` for a `Float`
  * (`decode_js_number` in `crates/recorder_native/src/lib.rs`). Only a
  * recorded value can be `-0`: the batches' indices and ids are counters.
+ * The replacer runs only when {@link batchHasNegativeZero} is set.
  */
 export function stringifyBatchJson(data: unknown): string {
+  if (!batchHasNegativeZero) return JSON.stringify(data);
   return JSON.stringify(data, (_key, v: unknown) =>
     typeof v === "number" && Object.is(v, -0) ? "-0" : v,
   );
@@ -223,6 +255,13 @@ function encodeValueInner(
             value: value > 0 ? "Infinity" : "-Infinity",
             typeKind: "Raw",
           };
+        }
+        // A Float of -0 is the one number plain JSON.stringify cannot
+        // round-trip. Remember it so this batch's flush uses the replacer;
+        // the flush clears the flag after both side channels are serialized.
+        if (Object.is(value, -0)) {
+          batchHasNegativeZero = true;
+          negativeZeroEncodes++;
         }
         return { value, typeKind: numberTypeKind(value) };
 
@@ -886,6 +925,7 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         // `encodeValue`'s depth/size limits and by the instrumenter's
         // per-step name cap, so a pathological object graph cannot make
         // a single step unbounded.
+        const encodesBefore = negativeZeroEncodes;
         let encoded: EncodedValue[] | undefined;
         if (locals !== undefined && locals.length > 0) {
           encoded = new Array(locals.length);
@@ -893,6 +933,7 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
             encoded[i] = encodeValue(locals[i], stepLocalsEncodeOptions);
           }
         }
+        armIfEncodedNegativeZero(encodesBefore);
         buffer.push(
           EVENT_STEP,
           siteId,
@@ -907,10 +948,12 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       try {
         asyncTracker.checkContext(buffer);
         // Capture argument values in the side channel
+        const encodesBefore = negativeZeroEncodes;
         const encodedArgs: EncodedValue[] = [];
         for (let i = 0; i < argsLike.length; i++) {
           encodedArgs.push(encodeValue(argsLike[i]));
         }
+        armIfEncodedNegativeZero(encodesBefore);
         buffer.push(EVENT_ENTER, fnId, { value: { args: encodedArgs } });
       } catch {
         // Never crash the user's program
@@ -921,9 +964,10 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       try {
         asyncTracker.checkContext(buffer);
         // Capture return value in the side channel
-        buffer.push(EVENT_RET, fnId, {
-          value: { returnValue: encodeValue(value) },
-        });
+        const encodesBefore = negativeZeroEncodes;
+        const returnValue = encodeValue(value);
+        armIfEncodedNegativeZero(encodesBefore);
+        buffer.push(EVENT_RET, fnId, { value: { returnValue } });
       } catch {
         // Never crash the user's program
       }
@@ -941,9 +985,10 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       // step-level value-snapshot pass.
       try {
         asyncTracker.checkContext(buffer);
-        buffer.push(EVENT_ASSIGNMENT, siteId, {
-          value: { assignmentValue: encodeValue(value) },
-        });
+        const encodesBefore = negativeZeroEncodes;
+        const assignmentValue = encodeValue(value);
+        armIfEncodedNegativeZero(encodesBefore);
+        buffer.push(EVENT_ASSIGNMENT, siteId, { value: { assignmentValue } });
       } catch {
         // Never crash the user's program
       }
@@ -1199,29 +1244,36 @@ export function startRecording(
 
   let stopped = false;
 
-  // Wire the buffer's onFlush callback to forward batches to the addon
+  // Wire the buffer's onFlush callback to forward batches to the addon.
+  // The -0 flag stays set while both side channels are serialized, then
+  // cleared whether or not the addon took the batch, so the next batch is
+  // not stuck paying for the replacer.
   runtime.buffer.onFlush = (batch: EventBatch) => {
-    if (!stopped) {
-      try {
-        const valuesJson =
-          batch.values.length > 0 ? stringifyBatchJson(batch.values) : "[]";
-        const writesJson =
-          batch.writes.length > 0 ? stringifyBatchJson(batch.writes) : "[]";
-        const markersJson =
-          batch.markers.length > 0 ? JSON.stringify(batch.markers) : "[]";
-        addon.appendEvents(
-          handle,
-          batch.eventKinds,
-          batch.ids,
-          valuesJson,
-          writesJson,
-          markersJson,
-        );
-      } catch (err) {
-        process.stderr.write(
-          `[codetracer] Warning: failed to append events: ${err}\n`,
-        );
+    try {
+      if (!stopped) {
+        try {
+          const valuesJson =
+            batch.values.length > 0 ? stringifyBatchJson(batch.values) : "[]";
+          const writesJson =
+            batch.writes.length > 0 ? stringifyBatchJson(batch.writes) : "[]";
+          const markersJson =
+            batch.markers.length > 0 ? JSON.stringify(batch.markers) : "[]";
+          addon.appendEvents(
+            handle,
+            batch.eventKinds,
+            batch.ids,
+            valuesJson,
+            writesJson,
+            markersJson,
+          );
+        } catch (err) {
+          process.stderr.write(
+            `[codetracer] Warning: failed to append events: ${err}\n`,
+          );
+        }
       }
+    } finally {
+      batchHasNegativeZero = false;
     }
   };
 
