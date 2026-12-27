@@ -42,9 +42,8 @@ jobs:
 
   reprobuild:
     needs: choose-linux-arm64
-    # Every leg reads only: the checkout uses this token, and everything
-    # else authenticates with the App token minted below. The Linux arm64
-    # leg may run on a machine GitHub hosts, so the token stays read-only.
+    # Every leg reads only, and every repository it reads is public. The
+    # Linux arm64 leg may run on a machine GitHub hosts.
     permissions:
       contents: read
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
@@ -72,28 +71,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Mint a GitHub App installation token via the CI Token Provider
-      # app so the reprobuild flake/sibling steps can clone private
-      # metacraft-labs repos (codetracer-native-recorder, runquota,
-      # repo-workspaces, etc.) and so the workspace-lock checkout below
-      # can read metacraft-manifests.  GitHub free plan restricts
-      # org-level secrets with visibility ALL from being readable in
-      # private repos, so we mint per-run tokens from the app secrets
-      # stored at repo level (CI_TOKEN_PROVIDER_APP_ID +
-      # CI_TOKEN_PROVIDER_PRIVATE_KEY).
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup dev env (reprobuild flavor)
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
-          gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           # The Linux arm64 leg may run on a machine GitHub hosts, so it
@@ -102,24 +83,6 @@ jobs:
           attic-token: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
-          # The job's Nix GitHub credential has to outlive the hour, because
-          # this job does. An App installation token expires one hour after
-          # it is minted, and on a cold Linux runner setup-dev-env alone takes
-          # about that long: it builds the pinned repro from source (~47 min)
-          # and then realises the dev env. Without these two inputs
-          # setup-dev-env skips its job credential broker, and Nix keeps
-          # presenting `gh-token` after it expires. A 401 from an expired
-          # token is fatal even for a public tarball. In PR #25's linux-x64 job
-          # the token was minted at 14:52:57 and, at 15:52:58, the dev-env
-          # evaluation's fetch of the public `nix-community/fenix` tarball got
-          # `HTTP error 401 "Bad credentials"`. With the App's id and key the
-          # broker re-mints a `contents: read` token before expiry and
-          # rewrites the job's credential files in place, so every later
-          # `nix` and `repro exec` reads a live token. See the `app-id` input
-          # of setup-dev-env. The broker does not run on Windows, so the
-          # Windows legs are unaffected.
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: repro build
         # Builds the conventional `build` collection declared in
@@ -306,10 +269,10 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          # No write credential for the Linux arm64 leg (see attic-token
-          # above): with empty keys the action skips the upload and succeeds.
-          access-key-id: ${{ !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
+          # No write credential on a pull request or on a machine GitHub
+          # hosts: with empty keys the action skips the upload and succeeds.
+          access-key-id: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
 
       - name: Mirror reprobuild logs to S3 (non-blocking)
         if: failure()
@@ -321,7 +284,7 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          # No write credential for the Linux arm64 leg (see attic-token
-          # above): with empty keys the action skips the upload and succeeds.
-          access-key-id: ${{ !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
+          # No write credential on a pull request or on a machine GitHub
+          # hosts: with empty keys the action skips the upload and succeeds.
+          access-key-id: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
