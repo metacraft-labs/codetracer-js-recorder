@@ -14,7 +14,7 @@
 
 // ── Re-exports ──────────────────────────────────────────────────────
 
-export { readConfig } from "./config.js";
+export { parseGlobList, readConfig } from "./config.js";
 export type { RuntimeConfig } from "./config.js";
 
 export {

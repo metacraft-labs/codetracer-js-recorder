@@ -37,6 +37,7 @@ import {
   sortedFilesUnder,
 } from "@codetracer/instrumenter";
 import type { ManifestSlice, FilterOptions } from "@codetracer/instrumenter";
+import { globsFromFlagOrEnv } from "./filter-globs.js";
 
 /**
  * Collect all instrumentable files under a directory, as paths relative
@@ -125,8 +126,14 @@ function parseArgs(args: string[]): {
     outDir: outDir!,
     sourceMaps,
     relativePaths,
-    include,
-    exclude,
+    include: globsFromFlagOrEnv(
+      include,
+      process.env.CODETRACER_JS_RECORDER_INCLUDE,
+    ),
+    exclude: globsFromFlagOrEnv(
+      exclude,
+      process.env.CODETRACER_JS_RECORDER_EXCLUDE,
+    ),
     browser,
     endpoint,
   };

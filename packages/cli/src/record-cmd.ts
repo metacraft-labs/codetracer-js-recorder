@@ -20,6 +20,8 @@
  *
  * Environment variables (each a fallback for the flag it names; the flag wins):
  *   CODETRACER_JS_RECORDER_OUT_DIR    Fallback for --out-dir.
+ *   CODETRACER_JS_RECORDER_INCLUDE    Fallback for --include (comma-separated).
+ *   CODETRACER_JS_RECORDER_EXCLUDE    Fallback for --exclude (comma-separated).
  *   CODETRACER_JS_RECORDER_DISABLED   When set to "1" / "true", write no trace
  *                                     but still run the target program,
  *                                     uninstrumented, with plain `node`, and
@@ -43,6 +45,7 @@ import {
 // dependency-free CommonJS script), but the *budgets* it encodes with
 // are imported from the real runtime so the two cannot drift.
 import { DEFAULT_STEP_LOCALS_MAX_SIZE } from "@codetracer/runtime";
+import { globsFromFlagOrEnv } from "./filter-globs.js";
 import type {
   ManifestSlice,
   FilterOptions,
@@ -287,8 +290,14 @@ JSON / text conversion of the produced bundle.`,
     entryFile: entryFile!,
     outDir,
     appArgs,
-    include,
-    exclude,
+    include: globsFromFlagOrEnv(
+      include,
+      process.env.CODETRACER_JS_RECORDER_INCLUDE,
+    ),
+    exclude: globsFromFlagOrEnv(
+      exclude,
+      process.env.CODETRACER_JS_RECORDER_EXCLUDE,
+    ),
     columnAware,
     autoformat,
   };
