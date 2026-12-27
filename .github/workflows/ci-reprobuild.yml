@@ -29,6 +29,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # macOS arm64: temporary exception, runs on GitHub's hosted runner.
+  # Owner: promotions. Follow-up: the leg returns to our own runners when
+  # their capacity is back.
+  choose-macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: macos-26
+      fallback: '["self-hosted","macos","arm64"]'
+
   # The Linux arm64 leg runs on the runner this job chooses: GitHub's hosted
   # ubuntu-24.04-arm for a public repository, our own arm64 runners otherwise.
   choose-linux-arm64:
@@ -41,9 +53,9 @@ jobs:
       fallback: '["self-hosted","linux","arm64"]'
 
   reprobuild:
-    needs: choose-linux-arm64
+    needs: [choose-linux-arm64, choose-macos]
     # Every leg reads only, and every repository it reads is public. The
-    # Linux arm64 leg may run on a machine GitHub hosts.
+    # Linux and macOS arm64 legs may run on machines GitHub hosts.
     permissions:
       contents: read
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
@@ -67,7 +79,7 @@ jobs:
             arch: arm64
             runner: [self-hosted, windows, arm64]
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ matrix.runner || fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner || fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -77,10 +89,10 @@ jobs:
           env-flavor: reprobuild
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          # The Linux arm64 leg may run on a machine GitHub hosts, so it
-          # gets the pull token alone, in every event; the other legs keep
-          # the push token outside pull requests.
-          attic-token: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
+          # The Linux arm64 leg, and the macOS leg on a machine GitHub hosts,
+          # get the pull token alone, in every event; the other legs keep the
+          # push token outside pull requests.
+          attic-token: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
 
@@ -271,8 +283,8 @@ jobs:
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
           # No write credential on a pull request or on a machine GitHub
           # hosts: with empty keys the action skips the upload and succeeds.
-          access-key-id: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
+          access-key-id: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
 
       - name: Mirror reprobuild logs to S3 (non-blocking)
         if: failure()
@@ -286,5 +298,5 @@ jobs:
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
           # No write credential on a pull request or on a machine GitHub
           # hosts: with empty keys the action skips the upload and succeeds.
-          access-key-id: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
+          access-key-id: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
