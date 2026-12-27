@@ -1030,13 +1030,32 @@ export function transformModule(module: Module, ctx: TransformContext): void {
   newBody.push(mkModuleEnterCall(moduleFnId) as unknown as ModuleItem);
 
   // Process remaining items
+  let pendingOverload: PendingOverloadStep | undefined;
   for (let i = directiveCount; i < module.body.length; i++) {
     const item = module.body[i];
     transformModuleItem(item, ctx);
 
+    pendingOverload = noteOverloadGroupStart(
+      module.body,
+      i,
+      newBody.length,
+      pendingOverload,
+    );
+
     // A step only where a statement runs: imports, re-exports and erased
-    // TypeScript (see isExecutableModuleItem) get none.
-    if (isExecutableModuleItem(item)) {
+    // TypeScript (see isExecutableModuleItem) get none. An overload
+    // group's implementation step is spliced before the first signature
+    // ({@link placeOverloadImplementationStep}).
+    if (
+      !placeOverloadImplementationStep(
+        pendingOverload,
+        i,
+        item,
+        ctx,
+        newBody,
+      ) &&
+      isExecutableModuleItem(item)
+    ) {
       const span = (item as unknown as { span: Span }).span;
       const resolved = resolveSpan(span.start, ctx);
       const locals = stepLocalsFor(item, ctx);
@@ -1047,6 +1066,9 @@ export function transformModule(module: Module, ctx: TransformContext): void {
         locals,
       );
       newBody.push(mkStepCall(siteId, locals) as unknown as ModuleItem);
+    }
+    if (pendingOverload && i === pendingOverload.implIndex) {
+      pendingOverload = undefined;
     }
 
     newBody.push(item);
@@ -1095,6 +1117,7 @@ interface AstNode {
   typeOnly?: boolean;
   body?: unknown;
   id?: { type?: string };
+  identifier?: { value?: string };
   declaration?: unknown;
   decl?: unknown;
   specifiers?: Array<{ isTypeOnly?: boolean }>;
@@ -1485,12 +1508,32 @@ function transformStatement(stmt: Statement, ctx: TransformContext): void {
  */
 function transformBlockBody(stmts: Statement[], ctx: TransformContext): void {
   const newStmts: Statement[] = [];
-  for (const stmt of stmts) {
+  let pendingOverload: PendingOverloadStep | undefined;
+  for (let i = 0; i < stmts.length; i++) {
+    const stmt = stmts[i];
     // Recurse into the statement first to handle nested functions, etc.
     transformStatement(stmt, ctx);
 
-    // Insert step call before executable statements
-    if (isExecutableStatement(stmt)) {
+    pendingOverload = noteOverloadGroupStart(
+      stmts,
+      i,
+      newStmts.length,
+      pendingOverload,
+    );
+
+    // Insert step call before executable statements. An overload
+    // group's implementation step goes before the first signature
+    // ({@link placeOverloadImplementationStep}).
+    if (
+      !placeOverloadImplementationStep(
+        pendingOverload,
+        i,
+        stmt,
+        ctx,
+        newStmts,
+      ) &&
+      isExecutableStatement(stmt)
+    ) {
       const span = (stmt as unknown as { span: Span }).span;
       const resolved = resolveSpan(span.start, ctx);
       const locals = stepLocalsFor(stmt, ctx);
@@ -1501,6 +1544,9 @@ function transformBlockBody(stmts: Statement[], ctx: TransformContext): void {
         locals,
       );
       newStmts.push(mkStepCall(siteId, locals));
+    }
+    if (pendingOverload && i === pendingOverload.implIndex) {
+      pendingOverload = undefined;
     }
     newStmts.push(stmt);
 
@@ -1702,6 +1748,151 @@ function isExecutableStatement(stmt: Statement): boolean {
     return false;
   }
   return !isErasedTypeScript(asAst(stmt));
+}
+
+/**
+ * A pending overload group: the output index of its first signature,
+ * and the input index of its implementation.
+ *
+ * TypeScript requires the implementation to follow its signatures
+ * immediately
+ * (https://www.typescriptlang.org/docs/handbook/2/functions.html#function-overloads).
+ * A step between the last signature and the implementation is
+ * `TS2391`. The implementation is hoisted, so the step is emitted
+ * before the first signature and still names the implementation.
+ */
+interface PendingOverloadStep {
+  insertAt: number;
+  implIndex: number;
+}
+
+type OverloadForm = "plain" | "export" | "export-default";
+
+interface FunctionOverloadHead {
+  form: OverloadForm;
+  name: string;
+  role: "signature" | "implementation";
+}
+
+/**
+ * The overload role of a named function declaration, including
+ * `export function` and `export default function`. Ambient
+ * `declare function` is not part of an overload group.
+ */
+function functionOverloadHead(item: unknown): FunctionOverloadHead | undefined {
+  const node = asAst(item);
+  if (!node) return undefined;
+
+  if (node.type === "ExportDeclaration") {
+    const inner = functionOverloadHead(node.declaration);
+    if (!inner || inner.form !== "plain") return undefined;
+    return { ...inner, form: "export" };
+  }
+
+  if (node.type === "ExportDefaultDeclaration") {
+    const decl = asAst(node.decl);
+    if (decl?.type !== "FunctionExpression" || decl.declare === true) {
+      return undefined;
+    }
+    const name = declaredFunctionName(decl);
+    if (!name) return undefined;
+    return {
+      form: "export-default",
+      name,
+      role: decl.body == null ? "signature" : "implementation",
+    };
+  }
+
+  if (node.type !== "FunctionDeclaration" || node.declare === true) {
+    return undefined;
+  }
+  const name = declaredFunctionName(node);
+  if (!name) return undefined;
+  return {
+    form: "plain",
+    name,
+    role: node.body == null ? "signature" : "implementation",
+  };
+}
+
+function declaredFunctionName(node: AstNode): string | undefined {
+  const value = node.identifier?.value;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * If `items[index]` is the first signature of a contiguous overload
+ * group of the same name and form, immediately followed by that
+ * function's implementation, return the implementation's index.
+ *
+ * Signatures with no implementation, a `declare function`, and an
+ * ordinary function with a body are not a group.
+ */
+function overloadGroupImplementationIndex(
+  items: readonly unknown[],
+  index: number,
+): number | undefined {
+  const first = functionOverloadHead(items[index]);
+  if (!first || first.role !== "signature") return undefined;
+  if (index > 0) {
+    const prev = functionOverloadHead(items[index - 1]);
+    if (
+      prev &&
+      prev.role === "signature" &&
+      prev.form === first.form &&
+      prev.name === first.name
+    ) {
+      return undefined;
+    }
+  }
+
+  for (let i = index + 1; i < items.length; i++) {
+    const head = functionOverloadHead(items[i]);
+    if (!head || head.form !== first.form || head.name !== first.name) {
+      return undefined;
+    }
+    if (head.role === "implementation") return i;
+  }
+  return undefined;
+}
+
+/**
+ * Remember a group that starts at `index`, so the implementation's
+ * step can be spliced in front of the first signature later.
+ */
+function noteOverloadGroupStart(
+  items: readonly unknown[],
+  index: number,
+  outputLength: number,
+  pending: PendingOverloadStep | undefined,
+): PendingOverloadStep | undefined {
+  if (pending) return pending;
+  const implIndex = overloadGroupImplementationIndex(items, index);
+  if (implIndex === undefined) return undefined;
+  return { insertAt: outputLength, implIndex };
+}
+
+/**
+ * When `index` is the pending group's implementation, mint that
+ * implementation's step (its own line, column and locals) and splice
+ * the call in front of the first signature. Returns whether the step
+ * was placed, so the caller does not also emit it before the
+ * implementation.
+ *
+ * The site is minted here, after the implementation has been
+ * transformed, so site ids stay in the same order as before.
+ */
+function placeOverloadImplementationStep(
+  pending: PendingOverloadStep | undefined,
+  index: number,
+  item: unknown,
+  ctx: TransformContext,
+  output: Array<Statement | ModuleItem>,
+): boolean {
+  if (!pending || index !== pending.implIndex) return false;
+  const step = mkStepCallForStmt(item as Statement, ctx);
+  output.splice(pending.insertAt, 0, step);
+  return true;
 }
 
 // ---------- expression transformer (descend into nested functions) ----------
@@ -2332,9 +2523,28 @@ function instrumentFunctionBody(
   withSteps.push(mkEntry(fnId));
   emitParamWrites();
 
+  let pendingOverload: PendingOverloadStep | undefined;
   for (let i = dirCount; i < stmts.length; i++) {
-    if (isExecutableStatement(stmts[i])) {
+    pendingOverload = noteOverloadGroupStart(
+      stmts,
+      i,
+      withSteps.length,
+      pendingOverload,
+    );
+    if (
+      !placeOverloadImplementationStep(
+        pendingOverload,
+        i,
+        stmts[i],
+        ctx,
+        withSteps,
+      ) &&
+      isExecutableStatement(stmts[i])
+    ) {
       withSteps.push(mkStepCallForStmt(stmts[i], ctx));
+    }
+    if (pendingOverload && i === pendingOverload.implIndex) {
+      pendingOverload = undefined;
     }
     withSteps.push(emit(stmts[i]));
     // See transformBlockBody: an erased statement gets no write.
