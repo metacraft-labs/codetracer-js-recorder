@@ -29,7 +29,24 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The Linux arm64 leg runs on the runner this job chooses: GitHub's hosted
+  # ubuntu-24.04-arm for a public repository, our own arm64 runners otherwise.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
   reprobuild:
+    needs: choose-linux-arm64
+    # Every leg reads only: the checkout uses this token, and everything
+    # else authenticates with the App token minted below. The Linux arm64
+    # leg may run on a machine GitHub hosts, so the token stays read-only.
+    permissions:
+      contents: read
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     strategy:
       fail-fast: false
@@ -40,7 +57,7 @@ jobs:
             runner: [self-hosted, linux, x64]
           - os: linux
             arch: arm64
-            runner: [self-hosted, linux, arm64]
+            # no `runner`: choose-linux-arm64 names it
           - os: macos
             arch: arm64
             runner: [self-hosted, macos, arm64]
@@ -51,7 +68,7 @@ jobs:
             arch: arm64
             runner: [self-hosted, windows, arm64]
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner || fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -79,7 +96,10 @@ jobs:
           gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
+          # The Linux arm64 leg may run on a machine GitHub hosts, so it
+          # gets the pull token alone, in every event; the other legs keep
+          # the push token outside pull requests.
+          attic-token: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
           # The job's Nix GitHub credential has to outlive the hour, because
@@ -286,8 +306,10 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          # No write credential for the Linux arm64 leg (see attic-token
+          # above): with empty keys the action skips the upload and succeeds.
+          access-key-id: ${{ !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
 
       - name: Mirror reprobuild logs to S3 (non-blocking)
         if: failure()
@@ -299,5 +321,7 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          # No write credential for the Linux arm64 leg (see attic-token
+          # above): with empty keys the action skips the upload and succeeds.
+          access-key-id: ${{ !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
