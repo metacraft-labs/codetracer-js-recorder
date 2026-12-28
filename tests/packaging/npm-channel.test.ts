@@ -25,8 +25,11 @@
  * `scripts/npm-package.mjs`, which packs and verifies the artifact.
  */
 
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
@@ -663,6 +666,8 @@ describe("scripts/npm-package.mjs", () => {
         path.join(bin, "npm"),
         [
           "#!/bin/sh",
+          // Like a program that reads its standard input to the end.
+          'case "$1" in view|publish) cat >/dev/null;; esac',
           'if [ "$1" = view ]; then case "$HAVE" in "$2 "*) echo "${HAVE#* }"; exit 0;; esac; exit 1; fi',
           'if [ "$1" = publish ]; then echo "$2" >> "$LOG"; case "$2" in *"$BREAK"*) exit 1;; esac; exit 0; fi',
           `exec '${realNpm}' "$@"`,
@@ -699,6 +704,7 @@ describe("scripts/npm-package.mjs", () => {
       expect(all.run.status, transcript(all.run)).toBe(0);
       expect(all.uploads).toHaveLength(7);
       expect(all.uploads[6]).toMatch(/^codetracer-cli-/);
+      expect(all.run.stdout).toContain("all 7 packages are on the registry");
       const stopped = await publish("", "codetracer-runtime-browser");
       expect(stopped.run.status).not.toBe(0);
       expect(stopped.uploads.length).toBeLessThan(7);
@@ -715,9 +721,186 @@ describe("scripts/npm-package.mjs", () => {
       const other = await publish(`${name} sha512-AAAA`, "");
       expect(other.run.status).not.toBe(0);
       expect(other.run.stderr).toContain("published with other contents");
+      // A last line that `read` does not deliver must not go unnoticed.
+      fs.writeFileSync(orderFile, order.stdout.trimEnd());
+      const cut = await publish("", "");
+      expect(cut.run.status, transcript(cut.run)).not.toBe(0);
+      expect(cut.run.stderr).toContain("6 of 7 packages");
       fs.rmSync(orderFile);
     },
   );
+
+  // The release the workflow publishes holds the Linux x64 addon.
+  it.runIf(process.platform === "linux" && process.arch === "x64")(
+    "checks the packages by their own manifests before they are uploaded",
+    async () => {
+      const order = await script("order", DIST);
+      expect(order.status, transcript(order)).toBe(0);
+      const lines = order.stdout
+        .trim()
+        .split("\n")
+        .map((line) => line.replace(/\t.*\//, "\t"));
+      const version = /@([\d.]+)\t/.exec(lines[6])![1];
+      let count = 0;
+      /** A copy of the release, changed by `change`, and the check's answer. */
+      const check = async (
+        change: (dir: string, lines: string[]) => string[] | void = () => {},
+        asked = version,
+      ) => {
+        const dir = scratch(`release-${count++}`);
+        for (const line of lines) {
+          const file = line.split("\t")[1];
+          fs.copyFileSync(path.join(DIST, file), path.join(dir, file));
+        }
+        const changed = change(dir, [...lines]) ?? lines;
+        fs.writeFileSync(
+          path.join(dir, "order.tsv"),
+          changed.map((line) => `${line}\n`).join(""),
+        );
+        return runCommand(
+          process.execPath,
+          [path.join(REPO_ROOT, "scripts", "check-release.mjs"), dir, asked],
+          { cwd: REPO_ROOT, timeoutMs: TIMEOUT_MS },
+        );
+      };
+      /** Repack `file` in `dir` with its manifest edited. */
+      const edit = (
+        dir: string,
+        file: string,
+        change: (manifest: Record<string, unknown>) => void,
+      ): void => {
+        const out = fs.mkdtempSync(path.join(work, "repack-"));
+        const tar = (...args: string[]) => execFileSync("tar", args);
+        tar("-xzf", path.join(dir, file), "-C", out);
+        const at = path.join(out, "package", "package.json");
+        const manifest = JSON.parse(fs.readFileSync(at, "utf-8"));
+        change(manifest);
+        fs.writeFileSync(at, JSON.stringify(manifest));
+        tar("-czf", path.join(dir, file), "-C", out, "package");
+      };
+      const runtime = lines
+        .find((line) => line.startsWith("@codetracer/runtime@"))!
+        .split("\t")[1];
+
+      const real = await check();
+      expect(real.status, transcript(real)).toBe(0);
+      expect(real.stdout).toContain(`7 packages at ${version}`);
+
+      const refused = async (
+        why: string | RegExp,
+        ...args: Parameters<typeof check>
+      ) => {
+        const run = await check(...args);
+        expect(run.status, `${why}\n${transcript(run)}`).toBe(1);
+        expect(run.stderr).toMatch(why);
+      };
+      await refused(/is @codetracer\/evil, order\.tsv says/, (dir) =>
+        edit(dir, runtime, (m) => (m.name = "@codetracer/evil")),
+      );
+      await refused(/is left-pad, order\.tsv says/, (dir) =>
+        edit(dir, runtime, (m) => (m.name = "left-pad")),
+      );
+      await refused(/is version 9\.9\.9/, (dir) =>
+        edit(dir, runtime, (m) => (m.version = "9.9.9")),
+      );
+      await refused(/asked for is 9\.9\.9/, undefined, "9.9.9");
+      await refused(/missing: @codetracer\/runtime$/m, (_, l) =>
+        l.filter((line) => !line.includes(runtime)),
+      );
+      await refused(/is not named in order\.tsv/, (_, l) =>
+        l.filter((line) => !line.includes(runtime)),
+      );
+      await refused(/names .* twice/, (_, l) => [l[0], ...l]);
+      await refused(/unexpected line/, (_, l) => [
+        `left-pad@${version}\t${runtime}`,
+        ...l,
+      ]);
+      await refused(/unexpected line/, (_, l) => [
+        ...l.slice(0, 6),
+        l[6].replace("\t", "\t../"),
+      ]);
+      await refused(/@codetracer\/cli is not the last/, (_, l) => [
+        l[6],
+        ...l.slice(0, 6),
+      ]);
+      await refused(/stowaway\.tgz is not named/, (dir) =>
+        fs.writeFileSync(path.join(dir, "stowaway.tgz"), ""),
+      );
+    },
+  );
+
+  it("refuses an npm environment that anybody or any branch could use", async () => {
+    const reviewers = [
+      { type: "required_reviewers", reviewers: [{ type: "User" }] },
+    ];
+    const custom = { protected_branches: false, custom_branch_policies: true };
+    const vTags = [{ name: "v*", type: "tag" }];
+    const ask = async (
+      environment: unknown,
+      policies: unknown[] | undefined,
+    ): Promise<RunResult> => {
+      const server = http.createServer((request, response) => {
+        const url = request.url ?? "";
+        const body = url.endsWith("/repos/o/r/environments/npm")
+          ? environment
+          : url.includes("/npm/deployment-branch-policies") && policies
+            ? { total_count: policies.length, branch_policies: policies }
+            : undefined;
+        response.writeHead(body ? 200 : 404);
+        response.end(JSON.stringify(body ?? {}));
+      });
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+      try {
+        return await runCommand(
+          process.execPath,
+          [path.join(REPO_ROOT, "scripts", "check-npm-environment.mjs")],
+          {
+            cwd: REPO_ROOT,
+            env: {
+              ...process.env,
+              GITHUB_API_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+              GITHUB_REPOSITORY: "o/r",
+              GH_TOKEN: "none",
+            },
+            timeoutMs: TIMEOUT_MS,
+          },
+        );
+      } finally {
+        server.close();
+      }
+    };
+    const guarded = {
+      protection_rules: reviewers,
+      deployment_branch_policy: custom,
+    };
+    const good = await ask(guarded, vTags);
+    expect(good.status, transcript(good)).toBe(0);
+    for (const [why, environment, policies] of [
+      ["no required reviewers", { ...guarded, protection_rules: [] }, vTags],
+      [
+        "no required reviewers",
+        {
+          ...guarded,
+          protection_rules: [{ type: "required_reviewers", reviewers: [] }],
+        },
+        vTags,
+      ],
+      [
+        "no rule for tags",
+        { ...guarded, deployment_branch_policy: null },
+        vTags,
+      ],
+      ["no rule for tags", guarded, []],
+      ["admits the branch", guarded, [...vTags, { name: "*", type: "branch" }]],
+      ["admits the tag", guarded, [{ name: "*", type: "tag" }]],
+      ["cannot be read", guarded, undefined],
+      ["cannot be read", undefined, vTags],
+    ] as const) {
+      const run = await ask(environment, policies as unknown[] | undefined);
+      expect(run.status, `${why}\n${transcript(run)}`).toBe(1);
+      expect(run.stderr).toContain(why);
+    }
+  });
 
   it("accepts a package whose runtime dependencies npm can install", async () => {
     const pkg = cliCopy("installable", (m) => {
@@ -783,10 +966,87 @@ describe("publish-npm.yml", () => {
     expect(job("released-codetracer")).toContain(
       "scripts/released-codetracer.sh",
     );
-    expect(job("approval-required")).toContain("required_reviewers");
+    expect(job("approval-required")).toContain(
+      "scripts/check-npm-environment.mjs",
+    );
     expect(text.match(/secrets\./g)).toHaveLength(1);
     expect(publish).toContain("secrets.NPM_TOKEN");
     expect(text.match(/npm-publish\.sh/g)).toHaveLength(1);
+  });
+
+  it("publishes from a v* tag only", () => {
+    expect(job("publish")).toContain(
+      "if: ${{ startsWith(github.ref, 'refs/tags/v') && " +
+        "(github.event_name == 'push' || inputs.dry_run == false) }}\n",
+    );
+  });
+
+  it("uploads on a fresh machine that builds nothing", () => {
+    const publish = job("publish");
+    expect(publish).toMatch(/^    runs-on: ubuntu-24\.04$/m);
+    expect(publish).not.toMatch(/self-hosted|setup-dev-env|dev-exec|npm ci/);
+    // The files are checked before the step that sees the token.
+    const order = [
+      "download-artifact",
+      "sha256sum --check --strict SHA256SUMS",
+      "scripts/check-release.mjs",
+      "secrets.NPM_TOKEN",
+    ].map((part) => publish.indexOf(part));
+    expect(order).not.toContain(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+
+  it("pins GitHub's actions by commit", () => {
+    const uses = [...text.matchAll(/uses: (\S+)/g)].map((m) => m[1]);
+    const own = "metacraft-labs/metacraft-github-actions/setup-dev-env@dev";
+    expect(uses.length).toBeGreaterThanOrEqual(7);
+    for (const action of uses.filter((name) => name !== own)) {
+      expect(action).toMatch(/^actions\/[a-z-]+@[0-9a-f]{40}$/);
+    }
+    // Ours moves with its branch, so it stays in the job without the token.
+    expect(text.split(own)).toHaveLength(2);
+    expect(job("build")).toContain(own);
+  });
+
+  /** The script of the step called `name`, up to the next empty line. */
+  const stepScript = (name: string): string => {
+    const at = text.indexOf(`- name: ${name}\n`);
+    if (at === -1) throw new Error(`no step ${name}`);
+    const from = text.indexOf("run: |\n", at) + 7;
+    return text.slice(from, text.indexOf("\n\n", from)).replace(/^ {10}/gm, "");
+  };
+
+  it("hands the files over by a digest that did not travel with them", async () => {
+    expect(job("build")).toContain("digest: ${{ steps.order.outputs.digest }}");
+    expect(job("publish")).toContain("WANT: ${{ needs.build.outputs.digest }}");
+    const dir = work();
+    fs.mkdirSync(path.join(dir, "dist"));
+    const put = (name: string, content: string) =>
+      fs.writeFileSync(path.join(dir, "dist", name), content);
+    const sha = (content: string) =>
+      createHash("sha256").update(content).digest("hex");
+    const sums = `${sha("one")}  a.tgz\n${sha("two")}  order.tsv\n`;
+    const receive = (WANT: string) =>
+      runCommand(
+        "bash",
+        ["-c", stepScript("Check that these are the files the build made")],
+        {
+          cwd: dir,
+          env: { ...process.env, WANT },
+          timeoutMs: TIMEOUT_MS,
+        },
+      );
+    put("a.tgz", "one");
+    put("order.tsv", "two");
+    put("SHA256SUMS", sums);
+    const good = await receive(sha(sums));
+    expect(good.status, transcript(good)).toBe(0);
+    expect((await receive("")).status, "no digest").not.toBe(0);
+    expect((await receive(sha("other"))).status, "other").not.toBe(0);
+    put("a.tgz", "changed");
+    expect((await receive(sha(sums))).status, "changed file").not.toBe(0);
+    put("SHA256SUMS", sums.replace(sha("one"), sha("changed")));
+    expect((await receive(sha(sums))).status, "changed both").not.toBe(0);
   });
 
   it("puts no expression into a script", () => {
@@ -806,21 +1066,52 @@ describe("publish-npm.yml", () => {
   });
 
   it("refuses a version that is not a version, or not the packages'", async () => {
-    const at = text.indexOf("- name: Check the version");
-    const script = text
-      .slice(text.indexOf("run: |\n", at) + 7, text.indexOf("\n\n", at))
-      .replace(/^ {10}/gm, "");
-    const ask = (EVENT: string, TAG: string, INPUT_VERSION: string) =>
-      runCommand("bash", ["-c", script], {
-        cwd: REPO_ROOT,
-        env: { ...process.env, EVENT, TAG, INPUT_VERSION },
-        timeoutMs: TIMEOUT_MS,
-      });
+    const output = path.join(work(), "output");
+    const ask = async (
+      EVENT: string,
+      REF: string,
+      INPUT_VERSION = "",
+      DRY_RUN = "",
+    ) => {
+      fs.writeFileSync(output, "");
+      const run = await runCommand(
+        "bash",
+        ["-c", stepScript("Check the version")],
+        {
+          cwd: REPO_ROOT,
+          env: {
+            ...process.env,
+            EVENT,
+            REF,
+            INPUT_VERSION,
+            DRY_RUN,
+            GITHUB_OUTPUT: output,
+          },
+          timeoutMs: TIMEOUT_MS,
+        },
+      );
+      return { status: run.status, output: fs.readFileSync(output, "utf-8") };
+    };
     const { version } = JSON.parse(
       fs.readFileSync(path.join(CLI_PACKAGE, "package.json"), "utf-8"),
     ) as { version: string };
-    expect((await ask("push", `v${version}`, "")).status).toBe(0);
-    expect((await ask("workflow_dispatch", "agents", version)).status).toBe(0);
+    const accepted = { status: 0, output: `version=${version}\n` };
+    const refused = { status: 1, output: "" };
+    const tag = `refs/tags/v${version}`;
+    const manual = "workflow_dispatch";
+    expect(await ask("push", tag)).toEqual(accepted);
+    expect(await ask(manual, tag, version, "false")).toEqual(accepted);
+    expect(await ask(manual, "refs/heads/agents", version, "true")).toEqual(
+      accepted,
+    );
+    // Publishing by hand: from the version's own tag, not from a branch.
+    for (const ref of [
+      "refs/heads/agents",
+      `refs/heads/v${version}`,
+      "refs/tags/v99.0.0",
+    ]) {
+      expect(await ask(manual, ref, version, "false"), ref).toEqual(refused);
+    }
     const pwned = path.join(work(), "pwned");
     for (const bad of [
       "99.0.0",
@@ -829,11 +1120,8 @@ describe("publish-npm.yml", () => {
       `${version}\nx`,
       "1.0",
     ]) {
-      expect((await ask("push", `v${bad}`, version)).status, bad).toBe(1);
-      expect(
-        (await ask("workflow_dispatch", `v${version}`, bad)).status,
-        bad,
-      ).toBe(1);
+      expect(await ask("push", `refs/tags/v${bad}`), bad).toEqual(refused);
+      expect(await ask(manual, tag, bad, "true"), bad).toEqual(refused);
     }
     expect(fs.existsSync(pwned)).toBe(false);
   });

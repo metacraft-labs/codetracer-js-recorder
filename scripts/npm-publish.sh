@@ -20,18 +20,29 @@ trap 'rm -f "$npmrc"' EXIT
 printf '//%s:_authToken=${NODE_AUTH_TOKEN}\n' "${registry#*://}" >"$npmrc"
 export NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG="$npmrc"
 
+# Every command in the loop reads /dev/null: one that read the loop's own input
+# would take the rest of order.tsv, and the upload would end early in silence.
+expected="$(grep -c '' "$dist/order.tsv")"
+on_registry=0
 while IFS=$'\t' read -r package file; do
 	tarball="$(cd "$dist" && pwd)/$(basename "$file")" # npm takes a relative x/y.tgz for a GitHub repository
-	have="$(npm view "$package" dist.integrity --registry "$registry" 2>/dev/null || true)"
+	have="$(npm view "$package" dist.integrity --registry "$registry" 2>/dev/null </dev/null || true)"
 	if [[ -n "$have" ]]; then
-		want="sha512-$(node -p 'require("node:crypto").createHash("sha512").update(require("node:fs").readFileSync(process.argv[1])).digest("base64")' "$tarball")"
+		want="sha512-$(node -p 'require("node:crypto").createHash("sha512").update(require("node:fs").readFileSync(process.argv[1])).digest("base64")' "$tarball" </dev/null)"
 		if [[ "$have" != "$want" ]]; then
 			echo "npm-publish: $package is published with other contents; raise the version" >&2
 			exit 1
 		fi
 		echo "npm-publish: $package is already published"
+		on_registry=$((on_registry + 1))
 		continue
 	fi
-	npm publish "$tarball" --access public --registry "$registry"
+	npm publish "$tarball" --access public --ignore-scripts --registry "$registry" </dev/null
 	echo "npm-publish: published $package"
+	on_registry=$((on_registry + 1))
 done <"$dist/order.tsv"
+if [[ "$on_registry" != "$expected" || "$expected" == 0 ]]; then
+	echo "npm-publish: $on_registry of $expected packages are on the registry" >&2
+	exit 1
+fi
+echo "npm-publish: all $expected packages are on the registry"

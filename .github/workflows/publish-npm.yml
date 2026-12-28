@@ -10,11 +10,16 @@ name: publish-npm
 #   * the version asked for is the one the packages carry;
 #   * a released CodeTracer that opens the recordings is named
 #     (OPENED_BY_CODETRACER in scripts/npm-package.mjs) and exists;
+#   * the run is from a `v*` tag, pushed or chosen for a manual run;
 #   * somebody approved the run: the `npm` environment must have required
-#     reviewers, and a run fails when it has none.
+#     reviewers and admit `v*` tags only, and a run fails otherwise;
+#   * the files are the ones the build job made, and their own manifests name
+#     exactly the release's packages at that version.
 #
 # The secret NPM_TOKEN, an npm token that may publish in the `@codetracer`
 # scope, belongs to the `npm` environment, so only the approved job sees it.
+#
+# GitHub's own actions are pinned by commit: a tag of theirs can be moved.
 #
 # No `${{ }}` stands inside a `run:` script: a tag's or an input's text would
 # become shell code there. Values reach scripts through `env:`.
@@ -28,7 +33,7 @@ on:
         description: 'Version to publish: the one the packages carry'
         required: true
       dry_run:
-        description: 'Build and verify only'
+        description: 'Build and verify only; publishing needs a v* tag as the ref'
         required: false
         type: boolean
         default: true
@@ -43,21 +48,27 @@ concurrency:
 jobs:
   build:
     runs-on: [self-hosted, nixos]
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      digest: ${{ steps.order.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
 
       # A published version can never be replaced, so the tag must name the one
       # the packages carry (`just bump-version`).
       - name: Check the version
+        id: version
         env:
           EVENT: ${{ github.event_name }}
-          TAG: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
           INPUT_VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT" == push ]]; then asked="${TAG#v}"; else asked="$INPUT_VERSION"; fi
+          tag="${REF#refs/tags/v}"
+          if [[ "$EVENT" == push ]]; then asked="$tag"; else asked="$INPUT_VERSION"; fi
           if ! [[ "$asked" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::the version asked for is not of the form 1.2.3"
             exit 1
@@ -67,6 +78,11 @@ jobs:
             echo "::error::asked for $asked, but the packages are at $have"
             exit 1
           fi
+          if [[ "$DRY_RUN" != true && "$REF" != "refs/tags/v$asked" ]]; then
+            echo "::error::only a run from the tag v$asked publishes it"
+            exit 1
+          fi
+          echo "version=$asked" >>"$GITHUB_OUTPUT"
 
       # As in ci.yml: the siblings the addon is built from, and the dev shell
       # with Rust, Nim, just and Node.
@@ -90,14 +106,24 @@ jobs:
         run: dev-exec just verify-package npm
 
       - name: Write the publishing order
+        id: order
         # `<name>@<version>`, a tab and the file name, the recorder last. The
         # publishing job reads it, so that it runs no code but the upload's.
         run: |
           set -euo pipefail
           dev-exec node scripts/npm-package.mjs order dist | sed -E 's#\t.*/#\t#' >dist/order.tsv
-          (cd dist && sha256sum ./*.tgz order.tsv) | tee dist/SHA256SUMS
+          (cd dist && sha256sum -- *.tgz order.tsv >SHA256SUMS)
+          digest="$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)"
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          {
+            echo "SHA-256 of SHA256SUMS: \`$digest\`"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npm-packages
           path: dist/
@@ -110,7 +136,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
       - name: Check that a CodeTracer that opens the recordings is released
@@ -119,45 +145,57 @@ jobs:
         run: bash scripts/released-codetracer.sh
 
   # A pushed tag alone must not publish: this fails when the `npm` environment
-  # would let the job below start without anybody's approval.
+  # would let the job below start without anybody's approval, or would admit a
+  # run that is not from a `v*` tag.
   approval-required:
-    runs-on: [self-hosted, nixos]
+    runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: read
     steps:
-      - name: Check that the npm environment has required reviewers
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          API: ${{ github.api_url }}
-        run: |
-          set -euo pipefail
-          answer="$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$API/repos/$REPOSITORY/environments/npm")"
-          if ! grep -Eq '"type": *"required_reviewers"' <<<"$answer"; then
-            echo "::error::the npm environment has no required reviewers: nobody would approve this upload"
-            exit 1
-          fi
-
-  publish:
-    needs: [build, released-codetracer, approval-required]
-    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
-    runs-on: [self-hosted, nixos]
-    environment: npm
-    steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - name: Check the npm environment's reviewers and tag rules
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/check-npm-environment.mjs
+
+  # The one job that sees the npm token. It runs on a machine of GitHub's that
+  # nothing else has used, with only bash, node and npm, and builds nothing.
+  publish:
+    needs: [build, released-codetracer, approval-required]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.dry_run == false) }}
+    runs-on: ubuntu-24.04
+    environment: npm
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: npm-packages
           path: dist/
-      - name: Setup dev env
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
-        with:
-          env-flavor: nix
-          nix-develop-args: --impure
+      # The digest came from the build job itself, not with the files.
+      - name: Check that these are the files the build made
+        env:
+          WANT: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          have="$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)"
+          if [[ ! "$WANT" =~ ^[0-9a-f]{64}$ || "$have" != "$WANT" ]]; then
+            echo "::error::SHA256SUMS is not the one the build made"
+            exit 1
+          fi
+          cd dist
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Check the packages
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: node scripts/check-release.mjs dist "$VERSION"
+
       - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: dev-exec bash scripts/npm-publish.sh dist
+        run: bash scripts/npm-publish.sh dist
