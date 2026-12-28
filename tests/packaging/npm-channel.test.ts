@@ -861,6 +861,23 @@ if (b === "list") {
         ],
         ["is staged already; look at", { published: placeholder }, "list"],
         ["gave no list; look at", { published: placeholder }, "no list"],
+        // An entry that does not say what it is may be this very version.
+        ...(["packageName", "version", "shasum"] as const).map((field) => {
+          const { [field]: _, ...rest } = entry(last);
+          return [
+            `without a ${field}; look at`,
+            { published: placeholder, staged: [rest] },
+            "",
+          ];
+        }),
+        [
+          "with an entry of @codetracer/other; look at",
+          {
+            published: placeholder,
+            staged: [{ ...entry(last), packageName: "@codetracer/other" }],
+          },
+          "",
+        ],
         ["are published (HTTP 503); look at", {}, "registry"],
       ] as [string, Held, string][]) {
         const stopped = await stage({ [last.name]: held }, fail);

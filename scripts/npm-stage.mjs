@@ -105,13 +105,26 @@ function staged(name, version) {
   } catch {
     entries = undefined;
   }
-  if (
-    !Array.isArray(entries) ||
-    entries.some((e) => typeof e?.version !== "string")
-  ) {
+  if (!Array.isArray(entries)) {
     throw new Stop(`npm stage list ${name} gave no list; ${look}`);
   }
-  return entries.filter((e) => e.packageName === name && e.version === version);
+  // An entry that does not say what it is may be this very version: passing it
+  // over would stage the version a second time.
+  for (const entry of entries) {
+    for (const field of ["packageName", "version", "shasum"]) {
+      if (typeof entry?.[field] !== "string") {
+        throw new Stop(
+          `npm stage list ${name} gave an entry without a ${field}; ${look}`,
+        );
+      }
+    }
+    if (entry.packageName !== name) {
+      throw new Stop(
+        `npm stage list ${name} answered with an entry of ${entry.packageName}; ${look}`,
+      );
+    }
+  }
+  return entries.filter((entry) => entry.version === version);
 }
 
 /** Submit one tarball; the id under which it waits for approval. */
