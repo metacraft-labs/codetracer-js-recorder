@@ -20,6 +20,12 @@
 
 import { describe, it, expect } from "vitest";
 import { instrument } from "@codetracer/instrumenter";
+import type { SiteEntry } from "@codetracer/instrumenter";
+import * as fs from "node:fs";
+import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import ts from "typescript";
 
 /** The lines holding a step site, ascending. */
 function stepLines(code: string, filename = "test.js"): number[] {
@@ -479,3 +485,329 @@ describe("executable exports and enums still get steps", () => {
     expect(stepLines(code, "test.ts")).toEqual([4]);
   });
 });
+
+/**
+ * TypeScript requires a function's implementation to follow its overload
+ * signatures immediately
+ * (https://www.typescriptlang.org/docs/handbook/2/functions.html#function-overloads).
+ * A `__ct.step` between the last signature and the implementation is
+ * `error TS2391: Function implementation is missing or not immediately
+ * following the declaration.` The implementation is hoisted, so the
+ * step belongs before the first signature of the group and still names
+ * the implementation's own line, column and locals.
+ */
+describe("an overload group's implementation step sits before its first signature", () => {
+  const MODULE = `function f(x: string): number;
+function f(x: number): number;
+function f(x: unknown): number {
+  return 1;
+}
+`;
+
+  it("emits the module-level implementation step before the first signature", () => {
+    assertOverloadStepBeforeGroup(MODULE, {
+      firstSignature: "function f(x: string): number;",
+      implementation: "function f(x: unknown): number",
+      implLine: 3,
+      implCol: 0,
+    });
+  });
+
+  it("emits an exported implementation step before the first exported signature", () => {
+    const code = `export function f(x: string): number;
+export function f(x: unknown): number {
+  return 1;
+}
+`;
+    assertOverloadStepBeforeGroup(code, {
+      firstSignature: "export function f(x: string): number;",
+      implementation: "export function f(x: unknown): number",
+      implLine: 2,
+      implCol: 0,
+    });
+  });
+
+  it("emits a default-export implementation step before the first default-export signature", () => {
+    const code = `export default function f(x: string): number;
+export default function f(x: unknown): number {
+  return 1;
+}
+`;
+    assertOverloadStepBeforeGroup(code, {
+      firstSignature: "export default function f(x: string): number;",
+      implementation: "export default function f(x: unknown): number",
+      implLine: 2,
+      implCol: 0,
+    });
+  });
+
+  it("emits the implementation step before the first signature in a function body", () => {
+    const code = `function outer() {
+  const seen = 1;
+  function f(x: string): number;
+  function f(x: unknown): number {
+    return seen;
+  }
+  return f("a");
+}
+`;
+    assertOverloadStepBeforeGroup(code, {
+      firstSignature: "function f(x: string): number;",
+      implementation: "function f(x: unknown): number",
+      implLine: 4,
+      implCol: 2,
+      locals: ["seen"],
+    });
+  });
+
+  it("emits the implementation step before the first signature in a block", () => {
+    const code = `function outer() {
+  if (true) {
+    function f(x: string): number;
+    function f(x: unknown): number {
+      return 1;
+    }
+  }
+}
+`;
+    assertOverloadStepBeforeGroup(code, {
+      firstSignature: "function f(x: string): number;",
+      implementation: "function f(x: unknown): number",
+      implLine: 4,
+      implCol: 4,
+    });
+  });
+
+  it("places each of two overload groups' steps before that group's first signature", () => {
+    const code = `function f(x: string): number;
+function f(x: unknown): number {
+  return 1;
+}
+function g(x: string): number;
+function g(x: unknown): number {
+  return 2;
+}
+`;
+    const { code: emitted } = instrument(code, { filename: "test.ts" });
+    assertOverloadStepBeforeGroup(code, {
+      firstSignature: "function f(x: string): number;",
+      implementation: "function f(x: unknown): number",
+      implLine: 2,
+      implCol: 0,
+    });
+    assertOverloadStepBeforeGroup(code, {
+      firstSignature: "function g(x: string): number;",
+      implementation: "function g(x: unknown): number",
+      implLine: 6,
+      implCol: 0,
+    });
+    const lines = emittedLines(emitted);
+    const fImpl = lines.findIndex((line) =>
+      line.startsWith("function f(x: unknown): number"),
+    );
+    const gSig = lines.findIndex((line) =>
+      line.startsWith("function g(x: string): number;"),
+    );
+    expect(fImpl).toBeGreaterThan(-1);
+    expect(gSig).toBeGreaterThan(fImpl);
+    expect(
+      lines.slice(fImpl, gSig).some((line) => line.startsWith("__ct.step(")),
+    ).toBe(true);
+  });
+
+  it("places an overload group's step after an ordinary statement and before the first signature", () => {
+    const code = `const unit = 1;
+function f(x: string): number;
+function f(x: unknown): number {
+  return unit;
+}
+`;
+    const { code: emitted, manifestSlice } = instrument(code, {
+      filename: "test.ts",
+    });
+    const lines = emittedLines(emitted);
+    const unit = lines.findIndex((line) => line.startsWith("const unit"));
+    const firstSig = lines.findIndex((line) =>
+      line.startsWith("function f(x: string): number;"),
+    );
+    expect(unit).toBeGreaterThan(-1);
+    expect(firstSig).toBeGreaterThan(unit);
+    expect(stepCallBefore(lines, unit)).toBeDefined();
+    expect(stepCallBefore(lines, firstSig)).toBeDefined();
+    const implStep = stepOnLine(manifestSlice.sites, 3);
+    expect(implStep.col).toBe(0);
+    expect(implStep.vars).toEqual(["unit"]);
+  });
+
+  it("type-checks the instrumented overload output with the lockfile typescript package", () => {
+    const requireFromRepo = createRequire(
+      path.join(path.resolve(__dirname, "..", ".."), "package.json"),
+    );
+    const tsPackage = requireFromRepo.resolve("typescript/package.json");
+    expect(tsPackage).toBe(
+      path.join(
+        path.resolve(__dirname, "..", ".."),
+        "node_modules",
+        "typescript",
+        "package.json",
+      ),
+    );
+
+    const source = `function f(x: string): number;
+function f(x: number): number;
+function f(x: unknown): number {
+  return 1;
+}
+const n: number = f("a");
+`;
+    expect(
+      typecheckDiagnostics(source).map((d) => `${d.code}: ${d.message}`),
+    ).toEqual([]);
+
+    const { code } = instrument(source, { filename: "overloads.ts" });
+    const diagnostics = typecheckDiagnostics(code);
+    expect(diagnostics.filter((d) => d.code === 2391)).toEqual([]);
+    expect(diagnostics.map((d) => `${d.code}: ${d.message}`)).toEqual([]);
+  });
+
+  it("leaves a declare function and an ordinary function as they are", () => {
+    const declared = `declare function f(x: string): number;
+const unit = 1;
+`;
+    const declaredOut = instrument(declared, { filename: "test.ts" }).code;
+    const declaredLines = emittedLines(declaredOut);
+    const declareIdx = declaredLines.findIndex((line) =>
+      line.startsWith("declare function f"),
+    );
+    expect(declareIdx).toBeGreaterThan(-1);
+    expect(stepCallBefore(declaredLines, declareIdx)).toBeUndefined();
+
+    const ordinary = `function f(x: unknown): number {
+  return 1;
+}
+`;
+    const ordinaryOut = instrument(ordinary, { filename: "test.ts" }).code;
+    const ordinaryLines = emittedLines(ordinaryOut);
+    const implIdx = ordinaryLines.findIndex((line) =>
+      line.startsWith("function f(x: unknown): number"),
+    );
+    expect(implIdx).toBeGreaterThan(-1);
+    expect(stepCallBefore(ordinaryLines, implIdx)).toBeDefined();
+  });
+});
+
+/** Non-empty trimmed lines of instrumented output. */
+function emittedLines(code: string): string[] {
+  return code
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+function stepOnLine(sites: SiteEntry[], line: number): SiteEntry {
+  const matches = sites.filter(
+    (site) => site.kind === "step" && site.line === line,
+  );
+  expect(matches).toHaveLength(1);
+  return matches[0]!;
+}
+
+/**
+ * The implementation's step is emitted before the group's first
+ * signature, nothing stands between the last signature and the
+ * implementation, and the site still names the implementation.
+ */
+function assertOverloadStepBeforeGroup(
+  source: string,
+  expected: {
+    firstSignature: string;
+    implementation: string;
+    implLine: number;
+    implCol: number;
+    locals?: string[];
+  },
+): void {
+  const { code, manifestSlice } = instrument(source, { filename: "test.ts" });
+  const lines = emittedLines(code);
+  const firstSig = lines.findIndex((line) =>
+    line.startsWith(expected.firstSignature),
+  );
+  const impl = lines.findIndex(
+    (line, index) =>
+      index > firstSig && line.startsWith(expected.implementation),
+  );
+  expect(firstSig).toBeGreaterThan(-1);
+  expect(impl).toBeGreaterThan(firstSig);
+  const step = stepCallBefore(lines, firstSig);
+  expect(step).toBeDefined();
+  expect(
+    lines.slice(firstSig, impl).some((line) => line.startsWith("__ct.step(")),
+  ).toBe(false);
+
+  const site = stepOnLine(manifestSlice.sites, expected.implLine);
+  expect(site.col).toBe(expected.implCol);
+  if (expected.locals) {
+    expect(site.vars).toEqual(expected.locals);
+    expect(step).toContain(expected.locals.join(", "));
+  }
+}
+
+/**
+ * The `__ct.step` call immediately before `lines[index]`. A step that
+ * captures locals is printed across several lines, so the call is the
+ * nearest preceding line that starts with `__ct.step(`.
+ */
+function stepCallBefore(lines: string[], index: number): string | undefined {
+  for (let i = index - 1; i >= 0; i--) {
+    if (lines[i]!.startsWith("__ct.step(")) {
+      return lines.slice(i, index).join(" ");
+    }
+    if (
+      !lines[i]!.startsWith("__ct.") &&
+      lines[i] !== "]);" &&
+      !/^[\w$]+,?$/.test(lines[i]!)
+    ) {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Ambient `__ct` declarations matching the calls the instrumenter emits,
+ * so a type-check of instrumented output reports only defects in that
+ * output. `ret` is `any` because it returns the program's own value.
+ */
+const CT_STUB = `declare const __ct: {
+  step(siteId: number, locals?: readonly unknown[]): void;
+  enter(fnId: number, args: IArguments | readonly unknown[]): void;
+  ret(fnId: number, value?: unknown): any;
+  write(siteId: number, value?: unknown): void;
+};
+`;
+
+/** Flattened diagnostics from `typescript` (`strict`, `noEmit`) on `source`. */
+function typecheckDiagnostics(
+  source: string,
+): Array<{ code: number; message: string }> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ct-overload-"));
+  try {
+    const file = path.join(dir, "overloads.ts");
+    const stub = path.join(dir, "ct-runtime.d.ts");
+    fs.writeFileSync(file, source);
+    fs.writeFileSync(stub, CT_STUB);
+    const program = ts.createProgram([file, stub], {
+      strict: true,
+      noEmit: true,
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ES2022,
+      moduleResolution: ts.ModuleResolutionKind.Node10,
+    });
+    return ts.getPreEmitDiagnostics(program).map((diagnostic) => ({
+      code: diagnostic.code,
+      message: ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"),
+    }));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
