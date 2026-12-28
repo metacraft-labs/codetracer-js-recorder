@@ -1,25 +1,23 @@
 name: publish-npm
 
-# Publishes the JS recorder to npm: the package packages/cli
-# (`@codetracer/cli`), whose `codetracer-js-recorder` bin is the recorder's
-# entry point, never the repository root (the private npm workspace root).
-# Fires on `v*` tag pushes (the primary release path) and also accepts a
-# manual workflow_dispatch (the fallback for manually re-running a single
-# channel after a transient registry outage).
+# Publishes the JS recorder to npm: `@codetracer/cli`, whose
+# `codetracer-js-recorder` bin is the recorder's entry point, the internal
+# `@codetracer/*` packages it needs, and the native addon of the runner's
+# platform; never the repository root (the private npm workspace root).
 #
-# Required secrets:
-#   NPM_TOKEN          npm access token with publish permission on
-#                      the `@codetracer/cli` package.
+# A `v*` tag or a manual run builds and verifies the packages. Nothing is
+# uploaded before all of these hold:
+#   * the version asked for is the one the packages carry;
+#   * a released CodeTracer that opens the recordings is named
+#     (OPENED_BY_CODETRACER in scripts/npm-package.mjs) and exists;
+#   * somebody approved the run: the `npm` environment must have required
+#     reviewers, and a run fails when it has none.
 #
-# When NPM_TOKEN is unset the workflow performs a dry-run (build +
-# verification only) without publishing. The verification runs either way,
-# and it is what fails on a package npm would refuse: npm's own dry runs do
-# not (`npm publish --dry-run` never checks `private`, and
-# `npm publish --workspace` skips a private workspace and exits 0).
+# The secret NPM_TOKEN, an npm token that may publish in the `@codetracer`
+# scope, belongs to the `npm` environment, so only the approved job sees it.
 #
-# Until the recorder's workspace dependencies can be installed from the
-# registry, `scripts/npm-package.mjs installable` fails every run, dry runs
-# included: the package depends on private workspace packages.
+# No `${{ }}` stands inside a `run:` script: a tag's or an input's text would
+# become shell code there. Values reach scripts through `env:`.
 
 on:
   push:
@@ -27,65 +25,139 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Semver to publish (overrides tag for manual runs)'
+        description: 'Version to publish: the one the packages carry'
         required: true
-        default: '0.1.0'
       dry_run:
-        description: 'Build the tarball but skip the upload'
+        description: 'Build and verify only'
         required: false
         type: boolean
-        default: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
 
 jobs:
-  publish:
+  build:
     runs-on: [self-hosted, nixos]
-    environment: npm
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Resolve release version
-        id: ver
+      # A published version can never be replaced, so the tag must name the one
+      # the packages carry (`just bump-version`).
+      - name: Check the version
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [[ "$EVENT" == push ]]; then asked="${TAG#v}"; else asked="$INPUT_VERSION"; fi
+          if ! [[ "$asked" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::the version asked for is not of the form 1.2.3"
+            exit 1
+          fi
+          have="$(sed -nE 's/^  "version": "([^"]+)".*/\1/p' packages/cli/package.json)"
+          if [[ "$have" != "$asked" ]]; then
+            echo "::error::asked for $asked, but the packages are at $have"
+            exit 1
           fi
 
-      - uses: actions/setup-node@v4
+      # As in ci.yml: the siblings the addon is built from, and the dev shell
+      # with Rust, Nim, just and Node.
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
-          node-version: '20'
-          registry-url: 'https://registry.npmjs.org'
-
-      - uses: extractions/setup-just@v2
+          env-flavor: nix
+          nix-develop-args: --impure
 
       - name: Install dependencies
-        run: npm ci
+        run: dev-exec npm ci
 
       - name: Build package
-        # `just build`, then the recorder package packed into dist/.
-        run: just build-package npm
+        # `just build` for a release, then every package packed into dist/.
+        run: dev-exec just build-package npm
 
       - name: Verify package
         # Strict, so that a missing tarball fails rather than skips.
         env:
           CT_VERIFY_STRICT: '1'
-        run: just verify-package npm
+        run: dev-exec just verify-package npm
 
-      # Fail closed until npm could install what it would upload: the
-      # recorder package depends on private workspace packages, which no
-      # registry holds, and a published version can never be replaced.
-      - name: Check the package can be installed
-        run: node scripts/npm-package.mjs installable
+      - name: Write the publishing order
+        # `<name>@<version>`, a tab and the file name, the recorder last. The
+        # publishing job reads it, so that it runs no code but the upload's.
+        run: |
+          set -euo pipefail
+          dev-exec node scripts/npm-package.mjs order dist | sed -E 's#\t.*/#\t#' >dist/order.tsv
+          (cd dist && sha256sum ./*.tgz order.tsv) | tee dist/SHA256SUMS
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: dist/
+          if-no-files-found: error
+
+  # Publishing needs a CodeTracer that opens the recordings, on the release
+  # page where a customer finds it.
+  released-codetracer:
+    runs-on: [self-hosted, nixos]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check that a CodeTracer that opens the recordings is released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/released-codetracer.sh
+
+  # A pushed tag alone must not publish: this fails when the `npm` environment
+  # would let the job below start without anybody's approval.
+  approval-required:
+    runs-on: [self-hosted, nixos]
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check that the npm environment has required reviewers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          API: ${{ github.api_url }}
+        run: |
+          set -euo pipefail
+          answer="$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$API/repos/$REPOSITORY/environments/npm")"
+          if ! grep -Eq '"type": *"required_reviewers"' <<<"$answer"; then
+            echo "::error::the npm environment has no required reviewers: nobody would approve this upload"
+            exit 1
+          fi
+
+  publish:
+    needs: [build, released-codetracer, approval-required]
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: [self-hosted, nixos]
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: dist/
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          nix-develop-args: --impure
       - name: Publish to npm
-        if: ${{ github.event_name == 'push' || inputs.dry_run != true }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
-            echo "::warning::NPM_TOKEN not set; skipping publish (dry-run)."
-            exit 0
-          fi
-          # The tarball verified above, byte for byte: dist/ holds it alone.
-          npm publish dist/*.tgz --access public
+        run: dev-exec bash scripts/npm-publish.sh dist

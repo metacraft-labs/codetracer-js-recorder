@@ -25,6 +25,7 @@
  * `scripts/npm-package.mjs`, which packs and verifies the artifact.
  */
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -651,6 +652,73 @@ describe("scripts/npm-package.mjs", () => {
     expect(lines[6]).toMatch(/^@codetracer\/cli@/);
   });
 
+  it.runIf(process.platform !== "win32")(
+    "uploads in that order, leaves out what is published, and stops at a failure",
+    async () => {
+      // An npm that answers `view` with the integrity in $HAVE for the names in it, fails to publish
+      // $BREAK, and hands everything else to the real one.
+      const bin = scratch("fake-npm");
+      const realNpm = findOnPath("npm");
+      fs.writeFileSync(
+        path.join(bin, "npm"),
+        [
+          "#!/bin/sh",
+          'if [ "$1" = view ]; then case "$HAVE" in "$2 "*) echo "${HAVE#* }"; exit 0;; esac; exit 1; fi',
+          'if [ "$1" = publish ]; then echo "$2" >> "$LOG"; case "$2" in *"$BREAK"*) exit 1;; esac; exit 0; fi',
+          `exec '${realNpm}' "$@"`,
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const publish = async (have: string, broken: string) => {
+        const log = path.join(scratch("uploads"), "log");
+        fs.writeFileSync(log, "");
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+          NODE_AUTH_TOKEN: "none",
+          HAVE: have,
+          BREAK: broken || "nothing",
+          LOG: log,
+        };
+        // So that npm-package.mjs also takes npm from PATH.
+        delete env.npm_execpath;
+        const run = await runCommand(
+          "bash",
+          [path.join(REPO_ROOT, "scripts", "npm-publish.sh"), DIST],
+          { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT_MS },
+        );
+        const uploads = fs.readFileSync(log, "utf-8").trim().split("\n");
+        return { run, uploads: uploads.map((t) => path.basename(t)) };
+      };
+      const order = await script("order", DIST);
+      expect(order.status, transcript(order)).toBe(0);
+      const orderFile = path.join(DIST, "order.tsv");
+      fs.writeFileSync(orderFile, order.stdout);
+      const all = await publish("", "");
+      expect(all.run.status, transcript(all.run)).toBe(0);
+      expect(all.uploads).toHaveLength(7);
+      expect(all.uploads[6]).toMatch(/^codetracer-cli-/);
+      const stopped = await publish("", "codetracer-runtime-browser");
+      expect(stopped.run.status).not.toBe(0);
+      expect(stopped.uploads.length).toBeLessThan(7);
+      const [name, tarball] = order.stdout
+        .split("\n")
+        .find((line) => line.includes("/instrumenter@"))!
+        .split("\t");
+      const integrity = `sha512-${createHash("sha512").update(fs.readFileSync(tarball)).digest("base64")}`;
+      const resumed = await publish(`${name} ${integrity}`, "");
+      expect(resumed.run.status, transcript(resumed.run)).toBe(0);
+      expect(resumed.uploads).toHaveLength(6);
+      expect(resumed.uploads.join()).not.toContain("instrumenter");
+      // Published before with other contents: not to be passed over.
+      const other = await publish(`${name} sha512-AAAA`, "");
+      expect(other.run.status).not.toBe(0);
+      expect(other.run.stderr).toContain("published with other contents");
+      fs.rmSync(orderFile);
+    },
+  );
+
   it("accepts a package whose runtime dependencies npm can install", async () => {
     const pkg = cliCopy("installable", (m) => {
       m.dependencies = { "left-pad": "1.3.0" };
@@ -686,81 +754,92 @@ describe("scripts/npm-package.mjs", () => {
   });
 });
 
-/**
- * The steps of the workflow's job, each as its lines without full-line
- * comments. A reader of the one layout publish-npm.yml has (one job whose
- * `steps:` items start with `- ` at one indentation), enough to tell which
- * commands a step runs and whether it has an `if:`; not a YAML parser.
- */
-function workflowSteps(text: string): string[][] {
-  const lines = text.split(/\r?\n/).filter((line) => !/^\s*#/.test(line));
-  const start = lines.findIndex((line) => /^\s*steps:\s*$/.test(line));
-  if (start === -1) throw new Error(`${PUBLISH_WORKFLOW} has no steps:`);
-  const steps: string[][] = [];
-  let indent: number | undefined;
-  for (const line of lines.slice(start + 1)) {
-    const item = /^(\s*)- /.exec(line);
-    if (item && (indent === undefined || item[1].length === indent)) {
-      indent = item[1].length;
-      steps.push([line]);
-    } else if (steps.length > 0) {
-      steps[steps.length - 1].push(line);
-    }
-  }
-  return steps;
-}
-
 describe("publish-npm.yml", () => {
-  const steps = workflowSteps(fs.readFileSync(PUBLISH_WORKFLOW, "utf-8"));
-  const stepRunning = (pattern: RegExp): number =>
-    steps.findIndex((step) => step.some((line) => pattern.test(line)));
-  const hasIf = (step: string[]): boolean =>
-    step.some((line) => /^\s*(- +)?if:/.test(line));
-  const continuesOnError = (step: string[]): boolean =>
-    step.some((line) => /^\s*(- +)?continue-on-error:/.test(line));
-
-  it("builds and verifies the package with the channel's recipes, token or not", () => {
-    const build = stepRunning(/\bjust build-package npm\b/);
-    const verify = stepRunning(/\bjust verify-package npm\b/);
-    expect(build, "no step runs `just build-package npm`").not.toBe(-1);
-    expect(verify, "no step runs `just verify-package npm`").not.toBe(-1);
-    expect(verify).toBeGreaterThan(build);
-    expect(hasIf(steps[build]), steps[build].join("\n")).toBe(false);
-    expect(hasIf(steps[verify]), steps[verify].join("\n")).toBe(false);
-  });
-
-  it("publishes only after the checks passed", () => {
-    const verify = stepRunning(/\bjust verify-package npm\b/);
-    const installable = stepRunning(/\bnpm-package\.mjs installable\b/);
-    const publish = stepRunning(/\bnpm publish\b/);
-    expect(installable, "no step runs the installable check").not.toBe(-1);
-    expect(installable).toBeGreaterThan(verify);
-    expect(publish).toBeGreaterThan(installable);
-    for (const at of [verify, installable]) {
-      // A failed check must fail the job, so no later step can upload.
-      expect(hasIf(steps[at]), steps[at].join("\n")).toBe(false);
-      expect(continuesOnError(steps[at]), steps[at].join("\n")).toBe(false);
-    }
-    // Publish runs only on success: no status function lets it run after a
-    // failed check.
-    const condition = steps[publish].join("\n");
-    expect(condition).not.toMatch(/\b(always|failure|cancelled)\s*\(/);
-    expect(continuesOnError(steps[publish]), condition).toBe(false);
-  });
-
-  it("publishes the tarball it verified, never a pack of the workspace", () => {
-    const verify = stepRunning(/\bjust verify-package npm\b/);
-    const publishes = steps.flatMap((step, at) =>
-      step
-        .filter((line) => /\bnpm publish\b/.test(line))
-        .map((line) => ({ at, line: line.trim() })),
+  const text = fs.readFileSync(PUBLISH_WORKFLOW, "utf-8");
+  /** The text of one job: from its two-space key to the next one. */
+  const job = (name: string): string => {
+    const found = new RegExp(
+      `\\n  ${name}:\\n([\\s\\S]*?)(?=\\n  [\\w-]+:\\n|$)`,
+    ).exec(text.slice(text.indexOf("\njobs:\n")));
+    if (!found) throw new Error(`${PUBLISH_WORKFLOW} has no job ${name}`);
+    return found[1];
+  };
+  it("builds and verifies before anything else can happen", () => {
+    const build = job("build");
+    expect(build).toMatch(
+      /just build-package npm[\s\S]*just verify-package npm/,
     );
-    expect(publishes, "no step runs npm publish").not.toEqual([]);
-    for (const { at, line } of publishes) {
-      expect(line).toMatch(/^npm publish dist\/\*\.tgz --access public$/);
-      expect(at, line).toBeGreaterThan(verify);
+    expect(build).not.toMatch(/continue-on-error|NPM_TOKEN|environment:/);
+  });
+
+  it("publishes only after the build, a released CodeTracer and an approval", () => {
+    const publish = job("publish");
+    expect(publish).toContain(
+      "needs: [build, released-codetracer, approval-required]",
+    );
+    expect(publish).toMatch(/^    environment: npm$/m);
+    expect(publish).not.toMatch(/\b(always|failure|cancelled)\s*\(/);
+    expect(publish).not.toContain("continue-on-error");
+    expect(job("released-codetracer")).toContain(
+      "scripts/released-codetracer.sh",
+    );
+    expect(job("approval-required")).toContain("required_reviewers");
+    expect(text.match(/secrets\./g)).toHaveLength(1);
+    expect(publish).toContain("secrets.NPM_TOKEN");
+    expect(text.match(/npm-publish\.sh/g)).toHaveLength(1);
+  });
+
+  it("puts no expression into a script", () => {
+    const scripts = text
+      .split(/\n(?=\s*(?:- )?run:)/)
+      .slice(1)
+      .map((part) => {
+        const lines = part.split("\n");
+        const indent = lines[0].search(/\S/);
+        const end = lines.findIndex(
+          (l, i) => i > 0 && l.trim() !== "" && l.search(/\S/) <= indent,
+        );
+        return lines.slice(0, end === -1 ? undefined : end).join("\n");
+      });
+    expect(scripts.length).toBeGreaterThanOrEqual(8);
+    for (const script of scripts) expect(script).not.toContain("${{");
+  });
+
+  it("refuses a version that is not a version, or not the packages'", async () => {
+    const at = text.indexOf("- name: Check the version");
+    const script = text
+      .slice(text.indexOf("run: |\n", at) + 7, text.indexOf("\n\n", at))
+      .replace(/^ {10}/gm, "");
+    const ask = (EVENT: string, TAG: string, INPUT_VERSION: string) =>
+      runCommand("bash", ["-c", script], {
+        cwd: REPO_ROOT,
+        env: { ...process.env, EVENT, TAG, INPUT_VERSION },
+        timeoutMs: TIMEOUT_MS,
+      });
+    const { version } = JSON.parse(
+      fs.readFileSync(path.join(CLI_PACKAGE, "package.json"), "utf-8"),
+    ) as { version: string };
+    expect((await ask("push", `v${version}`, "")).status).toBe(0);
+    expect((await ask("workflow_dispatch", "agents", version)).status).toBe(0);
+    const pwned = path.join(work(), "pwned");
+    for (const bad of [
+      "99.0.0",
+      "",
+      `1.0.0$(touch ${pwned})`,
+      `${version}\nx`,
+      "1.0",
+    ]) {
+      expect((await ask("push", `v${bad}`, version)).status, bad).toBe(1);
+      expect(
+        (await ask("workflow_dispatch", `v${version}`, bad)).status,
+        bad,
+      ).toBe(1);
     }
-    const packs = steps.flat().filter((line) => /\bnpm pack\b/.test(line));
-    expect(packs, "packing is just build-package npm's job").toEqual([]);
+    expect(fs.existsSync(pwned)).toBe(false);
   });
 });
+
+/** A scratch directory of its own, removed with the process's others. */
+function work(): string {
+  return fs.mkdtempSync(path.join(ADDON_DIR, "work-"));
+}
