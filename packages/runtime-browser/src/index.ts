@@ -474,7 +474,7 @@ function encodeInner(
         return { value: value.toString(), typeKind: "Raw" };
       case "function":
         return {
-          value: (value as { name?: string }).name || "anonymous",
+          value: asText((value as { name?: string }).name || "anonymous"),
           typeKind: "FunctionKind",
         };
       case "object":
@@ -485,6 +485,18 @@ function encodeInner(
   } catch {
     return { value: "[encoding error]", typeKind: "Raw" };
   }
+}
+
+/**
+ * A function's name or an error's message as text. A program may set either
+ * to anything; a BigInt or a cyclic object there would make `JSON.stringify`
+ * throw and cost the queue of messages this value is sent with. An object is
+ * not turned into text, which could run the program's own `toString`.
+ */
+function asText(text: unknown): string {
+  if (typeof text === "string") return text;
+  if (typeof text === "function") return "[function]";
+  return typeof text === "object" && text !== null ? "[object]" : String(text);
 }
 
 function encodeObject(
@@ -505,7 +517,7 @@ function encodeObject(
       return { value: obj.toString(), typeKind: "Raw" };
     }
     if (obj instanceof Error) {
-      return { value: obj.message, typeKind: "Error" };
+      return { value: asText(obj.message), typeKind: "Error" };
     }
     if (Array.isArray(obj)) {
       const total = obj.length;

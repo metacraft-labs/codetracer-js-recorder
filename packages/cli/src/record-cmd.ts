@@ -507,6 +507,13 @@ function takeNodes(total, limits) {
   limits.nodesLeft -= n;
   return n;
 }
+// asText() in packages/runtime/src/runtime.ts: a name or a message, which a
+// program may set to anything, as text JSON.stringify cannot fail on.
+function asText(text) {
+  if (typeof text === "string") return text;
+  if (typeof text === "function") return "[function]";
+  return typeof text === "object" && text !== null ? "[object]" : String(text);
+}
 function encodeValue(value, depth, seen, limits) {
   if (depth === undefined) depth = 0;
   if (seen === undefined) seen = new WeakSet();
@@ -529,7 +536,7 @@ function encodeValue(value, depth, seen, limits) {
         return { value: value.length > MAX_STRING_LENGTH ? value.slice(0, MAX_STRING_LENGTH) : value, typeKind: "String" };
       case "bigint": return { value: value.toString(), typeKind: "BigInt" };
       case "symbol": return { value: value.toString(), typeKind: "Raw" };
-      case "function": return { value: value.name || "anonymous", typeKind: "FunctionKind" };
+      case "function": return { value: asText(value.name || "anonymous"), typeKind: "FunctionKind" };
       case "object": {
         if (seen.has(value)) return { value: "[circular]", typeKind: "Raw" };
         if (depth >= DEFAULT_MAX_DEPTH) return { value: "[depth limit]", typeKind: "Raw" };
@@ -537,7 +544,7 @@ function encodeValue(value, depth, seen, limits) {
         try {
           if (value instanceof Date) return { value: value.toISOString(), typeKind: "Raw" };
           if (value instanceof RegExp) return { value: value.toString(), typeKind: "Raw" };
-          if (value instanceof Error) return { value: value.message, typeKind: "Error" };
+          if (value instanceof Error) return { value: asText(value.message), typeKind: "Error" };
           // The addon writes an array or an object as the placeholder
           // "[...]" / "{...}" and drops what is in it
           // (local_value_to_upstream() in crates/recorder_native/src/lib.rs),

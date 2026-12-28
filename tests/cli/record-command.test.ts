@@ -898,6 +898,86 @@ describe("record_step_locals_budget", () => {
   });
 });
 
+describe("record_half_surrogates", () => {
+  it("costs only the half character, not the values recorded around it", async () => {
+    // Half of a surrogate pair in one value made the addon drop the values
+    // of the whole batch, up to 4,096 events.
+    writeTree(tmp, {
+      "main.js": [
+        "const before = 11;",
+        'const half = "x" + "\ud83d\ude00"[0];',
+        "const after = 22;",
+        "const gone = new Error();",
+        "Object.defineProperty(gone, 'message', { value: undefined });",
+        "const last = 33;",
+        "console.log(half);",
+        "",
+      ].join("\n"),
+    });
+    const r = await recordIn(["main.js", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    const { events } = decoded(r);
+    const shown = (name: string): string[] => [
+      ...new Set(
+        events.flatMap((e) =>
+          e.kind === "step"
+            ? e.vars
+                .filter((v) => v.varname === name)
+                .map((v) => JSON.stringify(v.value))
+            : [],
+        ),
+      ),
+    ];
+    expect(shown("before").join()).toContain("11");
+    expect(shown("half").join()).toContain("x\ufffd");
+    expect(shown("after").join()).toContain("22");
+    expect(shown("last").join()).toContain("33");
+    expect(events.some((e) => e.kind === "io" && e.text === "x\ufffd\n")).toBe(
+      true,
+    );
+  });
+});
+
+describe("record_names_and_messages_that_are_not_text", () => {
+  it("keeps the values recorded around them", async () => {
+    // JSON.stringify throws on a BigInt and on a cycle, which cost the whole
+    // batch: its steps, calls and values.
+    writeTree(tmp, {
+      "main.js": [
+        "const before = 11;",
+        "const cyclic = new Error();",
+        "cyclic.message = { note: 1 };",
+        "cyclic.message.self = cyclic.message;",
+        "const big = new Error();",
+        "big.message = 5n;",
+        "const named = class { static name = 7n; };",
+        "const method = class { static name() {} };",
+        "const after = 22;",
+        "console.log(before + after);",
+        "",
+      ].join("\n"),
+    });
+    const r = await recordIn(["main.js", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stderr).not.toContain("failed to append events");
+    const { events } = decoded(r);
+    const shown = (name: string): string =>
+      JSON.stringify(
+        events.flatMap((e) =>
+          e.kind === "step"
+            ? e.vars.filter((v) => v.varname === name).map((v) => v.value)
+            : [],
+        ),
+      );
+    expect(shown("before")).toContain("11");
+    expect(shown("cyclic")).toContain("[object]");
+    expect(shown("big")).toContain('"5"');
+    expect(shown("named")).toContain('"7"');
+    expect(shown("method")).toContain("[function]");
+    expect(shown("after")).toContain("22");
+  });
+});
+
 describe("record_objects_and_arrays", () => {
   it("does not read into them, which would run the program's getters", async () => {
     // The trace keeps no contents of an object or an array, so nothing may

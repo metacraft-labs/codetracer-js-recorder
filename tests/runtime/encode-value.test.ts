@@ -12,6 +12,7 @@
 
 import { describe, it, expect } from "vitest";
 import { encodeValue } from "@codetracer/runtime";
+import { encodeValue as encodeBrowserValue } from "../../packages/runtime-browser/src/index.js";
 import type { EncodedValue } from "@codetracer/runtime";
 
 type TableEntry = { key: EncodedValue; value: EncodedValue };
@@ -147,6 +148,32 @@ describe("test_encode_value_unreadable_values", () => {
       value: "anonymous",
       typeKind: "FunctionKind",
     });
+  });
+
+  it("shows a name or a message that is not text as text", () => {
+    // Left as they are, a BigInt and a cycle make `JSON.stringify` throw for
+    // everything sent together with the value.
+    const cyclic: { self?: unknown } = {};
+    cyclic.self = cyclic;
+    const failed = (message: unknown): Error =>
+      Object.defineProperty(new Error(), "message", { value: message });
+    const named = (name: unknown): unknown =>
+      Object.defineProperty(() => 1, "name", { value: name });
+    for (const encode of [encodeValue, encodeBrowserValue]) {
+      const texts = [cyclic, 5n, undefined, null, () => 1, Symbol("s"), "m"];
+      expect(texts.map((t) => encode(failed(t)).value)).toEqual([
+        "[object]",
+        "5",
+        "undefined",
+        "null",
+        "[function]",
+        "Symbol(s)",
+        "m",
+      ]);
+      expect(encode(named(cyclic)).value).toBe("[object]");
+      expect(encode(named(7n)).value).toBe("7");
+      expect(encode(named(undefined)).value).toBe("anonymous");
+    }
   });
 
   it("shows an object whose keys cannot be listed as `[object]`, not as an empty object", () => {

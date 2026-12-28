@@ -221,7 +221,11 @@ struct Manifest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EncodedValue {
+    /// `JSON.stringify` leaves out a member that is `undefined` (an `Error`
+    /// whose `message` was deleted), which must not cost the batch.
+    #[serde(default)]
     value: serde_json::Value,
+    #[serde(default)]
     type_kind: String,
 }
 
@@ -1397,6 +1401,124 @@ pub fn read_span_stream(container_path: String, settled: bool) -> Result<String>
         .map_err(|e| Error::new(Status::GenericFailure, format!("{e}")))
 }
 
+/// Decode one side channel of a batch: a JSON array of entries, up to one
+/// per event (4,096 of them).
+///
+/// One bad entry must cost only itself. A JavaScript string may hold half of
+/// a surrogate pair, which `JSON.stringify` writes as the escape `\ud83d`
+/// and `serde_json` refuses together with the whole array; it is decoded as
+/// U+FFFD, as Node prints it. An entry of another shape is left out. What is
+/// lost is reported: a trace that silently misses data misleads.
+fn parse_side_channel<T: serde::de::DeserializeOwned>(json: &str, channel: &str) -> Vec<T> {
+    if json.is_empty() || json == "[]" {
+        return vec![];
+    }
+    if let Ok(entries) = serde_json::from_str(json) {
+        return entries;
+    }
+    let json = replace_lone_surrogates(json);
+    if let Ok(entries) = serde_json::from_str(&json) {
+        return entries;
+    }
+    let items: Vec<serde_json::Value> = match serde_json::from_str(&json) {
+        Ok(items) => items,
+        Err(err) => {
+            eprintln!(
+                "[codetracer-js-recorder] could not decode the {channel} side channel \
+                 ({err}); {} bytes were dropped from this batch",
+                json.len(),
+            );
+            return vec![];
+        }
+    };
+    let total = items.len();
+    let mut last_error = None;
+    let entries: Vec<T> = items
+        .into_iter()
+        .filter_map(|item| {
+            serde_json::from_value(item)
+                .map_err(|e| last_error = Some(e))
+                .ok()
+        })
+        .collect();
+    if let Some(err) = last_error {
+        eprintln!(
+            "[codetracer-js-recorder] could not decode {} of {total} entries of the {channel} \
+             side channel ({err}); they were dropped",
+            total - entries.len(),
+        );
+    }
+    entries
+}
+
+/// `json` with every escape that is half of a surrogate pair replaced by the
+/// escape of U+FFFD, the replacement character.
+fn replace_lone_surrogates(json: &str) -> String {
+    /// The code unit of the `\uXXXX` escape at the start of `s`, if one is.
+    fn unit(s: &str) -> Option<u32> {
+        let hex = s.strip_prefix("\\u")?.get(..4)?;
+        u32::from_str_radix(hex, 16).ok()
+    }
+    let mut out = String::with_capacity(json.len());
+    let mut rest = json;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let len = match unit(rest) {
+            Some(0xD800..=0xDBFF)
+                if matches!(rest.get(6..).and_then(unit), Some(0xDC00..=0xDFFF)) =>
+            {
+                12
+            }
+            Some(0xD800..=0xDFFF) => {
+                out.push_str("\\ufffd");
+                rest = &rest[6..];
+                continue;
+            }
+            Some(_) => 6,
+            // `\\`, `\"`, `\n`: two characters, the second is ASCII
+            None => 2.min(rest.len()),
+        };
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod side_channel_tests {
+    use super::*;
+
+    #[test]
+    fn one_bad_entry_costs_only_itself() {
+        let json = r#"[
+            {"eventIndex": 0, "assignmentValue": {"value": "\ud83d", "typeKind": "String"}},
+            {"eventIndex": 1, "assignmentValue": {"typeKind": "Error"}},
+            {"eventIndex": 2, "assignmentValue": 5},
+            {"eventIndex": 3, "assignmentValue": {"value": "\ud83d\ude00", "typeKind": "String"}}
+        ]"#;
+        let entries: Vec<ValueEntry> = parse_side_channel(json, "value");
+        let kept: Vec<usize> = entries.iter().map(|e| e.event_index).collect();
+        assert_eq!(kept, [0, 1, 3]);
+        let text = |i: usize| entries[i].assignment_value.as_ref().unwrap().value.clone();
+        assert_eq!(text(0), "\u{fffd}");
+        assert_eq!(text(2), "\u{1f600}");
+    }
+
+    #[test]
+    fn only_lone_surrogate_escapes_are_replaced() {
+        for (json, expected) in [
+            (r#""\ud83dx""#, r#""\ufffdx""#),
+            (r#""\ude00\ud83d""#, r#""\ufffd\ufffd""#),
+            (r#""\ud83d\ud83d\ude00""#, r#""\ufffd\ud83d\ude00""#),
+            (r#""\\ud83d \u00e9 \" é""#, r#""\\ud83d \u00e9 \" é""#),
+        ] {
+            assert_eq!(replace_lone_surrogates(json), expected);
+        }
+    }
+}
+
 #[napi]
 pub fn append_events(
     handle: u32,
@@ -1417,20 +1539,9 @@ pub fn append_events(
         )
     })?;
 
-    // Parse values JSON — an array of ValueEntry objects
-    let value_entries: Vec<ValueEntry> = if values_json.is_empty() || values_json == "[]" {
-        vec![]
-    } else {
-        serde_json::from_str(&values_json).unwrap_or_default()
-    };
-
-    // Parse writes JSON — an array of WriteEntryInput objects
-    let write_entries: Vec<WriteEntryInput> = match &writes_json {
-        Some(json) if !json.is_empty() && json != "[]" => {
-            serde_json::from_str(json).unwrap_or_default()
-        }
-        _ => vec![],
-    };
+    let value_entries: Vec<ValueEntry> = parse_side_channel(&values_json, "value");
+    let write_entries: Vec<WriteEntryInput> =
+        parse_side_channel(writes_json.as_deref().unwrap_or(""), "output");
 
     // Build a lookup: event_index -> ValueEntry for quick access
     let mut value_map: HashMap<usize, &ValueEntry> = HashMap::new();
@@ -1444,27 +1555,8 @@ pub fn append_events(
         write_map.insert(entry.event_index, entry);
     }
 
-    // Parse markers JSON — an array of MarkerEntryInput objects.
-    //
-    // Unlike the value / write side channels above this reports a parse
-    // failure instead of defaulting to an empty batch: a marker is a
-    // deliberate declaration by user code, and dropping the whole batch
-    // in silence is exactly the "invisible rather than broken" failure
-    // the shared marker API exists to prevent.
-    let marker_entries: Vec<MarkerEntryInput> = match &markers_json {
-        Some(json) if !json.is_empty() && json != "[]" => match serde_json::from_str(json) {
-            Ok(entries) => entries,
-            Err(err) => {
-                eprintln!(
-                    "[codetracer-js-recorder] could not decode the correlation-marker \
-                     side channel ({err}); {} bytes of markers were dropped from this batch",
-                    json.len(),
-                );
-                vec![]
-            }
-        },
-        _ => vec![],
-    };
+    let marker_entries: Vec<MarkerEntryInput> =
+        parse_side_channel(markers_json.as_deref().unwrap_or(""), "correlation-marker");
     let mut marker_map: HashMap<usize, &MarkerEntryInput> = HashMap::new();
     for entry in &marker_entries {
         marker_map.insert(entry.event_index(), entry);
