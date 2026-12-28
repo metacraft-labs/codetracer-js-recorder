@@ -43,7 +43,10 @@ import {
 // The generated runner re-implements the runtime inline (it must be a
 // dependency-free CommonJS script), but the *budgets* it encodes with
 // are imported from the real runtime so the two cannot drift.
-import { DEFAULT_STEP_LOCALS_MAX_SIZE } from "@codetracer/runtime";
+import {
+  DEFAULT_STEP_LOCALS_MAX_SIZE,
+  readStepLocalsMaxNodes,
+} from "@codetracer/runtime";
 import type {
   ManifestSlice,
   FilterOptions,
@@ -439,6 +442,7 @@ function generateRunner(opts: {
    * the recorded program's own environment cannot change it midway.
    */
   stepLocalsMaxSize: number;
+  stepLocalsMaxNodes: number;
 }): string {
   // Escape paths for embedding in JS strings (handle backslashes on Windows)
   const esc = (s: string) => JSON.stringify(s);
@@ -474,8 +478,11 @@ var DEFAULT_MAX_SIZE = 100;
 // sync with DEFAULT_STEP_LOCALS_MAX_SIZE in packages/runtime/src/runtime.ts
 // and resolved from the same environment variable.
 var STEP_LOCALS_MAX_SIZE = ${JSON.stringify(opts.stepLocalsMaxSize)};
+// How many nested values one step snapshot may hold, over all its locals:
+// DEFAULT_STEP_LOCALS_MAX_NODES in packages/runtime/src/runtime.ts.
+var STEP_LOCALS_MAX_NODES = ${JSON.stringify(opts.stepLocalsMaxNodes)};
 
-// \`maxSize\` is the per-collection breadth budget.  It is a parameter
+// \`limits.maxSize\` is the per-collection breadth budget.  It is a parameter
 // rather than a constant because the M37 per-step visible-locals
 // snapshot re-encodes every live binding on every step: a collection a
 // loop grows would otherwise cost O(steps x size), and encoding it would
@@ -493,10 +500,17 @@ var negativeZeroEncodes = 0;
 function armIfEncodedNegativeZero(encodesBefore) {
   if (negativeZeroEncodes !== encodesBefore) batchHasNegativeZero = true;
 }
-function encodeValue(value, depth, seen, maxSize) {
+// takeNodes() in packages/runtime/src/runtime.ts: how many members of a
+// collection to encode, paid for before any of them is.
+function takeNodes(total, limits) {
+  var n = Math.min(total, limits.maxSize, limits.nodesLeft);
+  limits.nodesLeft -= n;
+  return n;
+}
+function encodeValue(value, depth, seen, limits) {
   if (depth === undefined) depth = 0;
   if (seen === undefined) seen = new WeakSet();
-  if (maxSize === undefined) maxSize = DEFAULT_MAX_SIZE;
+  if (limits === undefined) limits = { maxSize: DEFAULT_MAX_SIZE, nodesLeft: Infinity };
   try {
     if (value === undefined) return { value: null, typeKind: "None" };
     if (value === null) return { value: null, typeKind: "None" };
@@ -526,53 +540,53 @@ function encodeValue(value, depth, seen, maxSize) {
           if (value instanceof Error) return { value: value.message, typeKind: "Error" };
           if (Array.isArray(value)) {
             var total = value.length;
-            var limit = Math.min(total, maxSize);
+            var limit = takeNodes(total, limits);
             var elements = [];
-            for (var i = 0; i < limit; i++) elements.push(encodeValue(value[i], depth + 1, seen, maxSize));
-            if (total > maxSize) elements.push({ value: "[... " + (total - maxSize) + " more]", typeKind: "Raw" });
+            for (var i = 0; i < limit; i++) elements.push(encodeValue(value[i], depth + 1, seen, limits));
+            if (total > limit) elements.push({ value: "[... " + (total - limit) + " more]", typeKind: "Raw" });
             return { value: elements, typeKind: "Seq" };
           }
           if (value instanceof Map) {
             var mapTotal = value.size;
-            var mapLimit = Math.min(mapTotal, maxSize);
+            var mapLimit = takeNodes(mapTotal, limits);
             var mapEntries = [];
             var mapCount = 0;
             value.forEach(function(v, k) {
               if (mapCount < mapLimit) {
-                mapEntries.push({ key: encodeValue(k, depth + 1, seen, maxSize), value: encodeValue(v, depth + 1, seen, maxSize) });
+                mapEntries.push({ key: encodeValue(k, depth + 1, seen, limits), value: encodeValue(v, depth + 1, seen, limits) });
                 mapCount++;
               }
             });
-            if (mapTotal > maxSize) mapEntries.push({ key: { value: "[... " + (mapTotal - maxSize) + " more]", typeKind: "Raw" }, value: { value: null, typeKind: "None" } });
+            if (mapTotal > mapLimit) mapEntries.push({ key: { value: "[... " + (mapTotal - mapLimit) + " more]", typeKind: "Raw" }, value: { value: null, typeKind: "None" } });
             return { value: mapEntries, typeKind: "TableKind" };
           }
           if (value instanceof Set) {
             var setTotal = value.size;
-            var setLimit = Math.min(setTotal, maxSize);
+            var setLimit = takeNodes(setTotal, limits);
             var setElements = [];
             var setCount = 0;
             value.forEach(function(v) {
               if (setCount < setLimit) {
-                setElements.push(encodeValue(v, depth + 1, seen, maxSize));
+                setElements.push(encodeValue(v, depth + 1, seen, limits));
                 setCount++;
               }
             });
-            if (setTotal > maxSize) setElements.push({ value: "[... " + (setTotal - maxSize) + " more]", typeKind: "Raw" });
+            if (setTotal > setLimit) setElements.push({ value: "[... " + (setTotal - setLimit) + " more]", typeKind: "Raw" });
             return { value: setElements, typeKind: "Set" };
           }
           // Plain object
           var keys;
           try { keys = Object.keys(value); } catch(e) { return { value: "[object]", typeKind: "Raw" }; }
           var objTotal = keys.length;
-          var objLimit = Math.min(objTotal, maxSize);
+          var objLimit = takeNodes(objTotal, limits);
           var fields = [];
           for (var j = 0; j < objLimit; j++) {
             var k = keys[j];
             var v;
             try { v = value[k]; } catch(e) { v = "[access error]"; }
-            fields.push({ name: k, value: encodeValue(v, depth + 1, seen, maxSize) });
+            fields.push({ name: k, value: encodeValue(v, depth + 1, seen, limits) });
           }
-          if (objTotal > maxSize) fields.push({ name: "[... " + (objTotal - maxSize) + " more]", value: { value: null, typeKind: "None" } });
+          if (objTotal > objLimit) fields.push({ name: "[... " + (objTotal - objLimit) + " more]", value: { value: null, typeKind: "None" } });
           return { value: { fields: fields }, typeKind: "Struct" };
         } finally {
           seen.delete(value);
@@ -716,8 +730,13 @@ globalThis.__ct = {
       var encodedLocals;
       if (locals !== undefined && locals.length > 0) {
         encodedLocals = new Array(locals.length);
+        // encodeStepLocals() in packages/runtime/src/runtime.ts
+        var nodesLeft = STEP_LOCALS_MAX_NODES;
         for (var i = 0; i < locals.length; i++) {
-          encodedLocals[i] = encodeValue(locals[i], 0, undefined, STEP_LOCALS_MAX_SIZE);
+          var share = Math.ceil(nodesLeft / (locals.length - i));
+          var limits = { maxSize: STEP_LOCALS_MAX_SIZE, nodesLeft: share };
+          encodedLocals[i] = encodeValue(locals[i], 0, undefined, limits);
+          nodesLeft -= share - limits.nodesLeft;
         }
       }
       armIfEncodedNegativeZero(encodesBefore);
@@ -1390,6 +1409,7 @@ export function recordCommand(args: string[]): void {
       appArgs,
       columnAware,
       stepLocalsMaxSize: resolveStepLocalsMaxSize(),
+      stepLocalsMaxNodes: readStepLocalsMaxNodes(),
     });
 
     // `.cjs`, because the runner is CommonJS whatever the program is: a

@@ -898,6 +898,45 @@ describe("record_step_locals_budget", () => {
   });
 });
 
+describe("record_step_locals_nodes", () => {
+  it("cuts a tree in scope to the step's node budget", async () => {
+    // Sets: the addon flattens an array or an object to a placeholder.
+    writeTree(tmp, {
+      "tree.js": [
+        "function walk(tree, last) {",
+        "  let n = 0;",
+        "  return n;",
+        "}",
+        "const make = (d) => (d === 0 ? 7 : new Set(Array.from({ length: 9 }, (_, i) => (d === 1 ? i : make(d - 1)))));",
+        "walk(make(3), 5);",
+        "",
+      ].join("\n"),
+    });
+    const bundle = decoded(
+      await recordIn(["tree.js", "-o", "out"], {
+        env: { CODETRACER_JS_STEP_LOCALS_MAX_NODES: "60" },
+      }),
+    );
+    const step = bundle.events.find((e) => e.kind === "step" && e.line === 3);
+    if (step === undefined || step.kind !== "step") throw new Error("no step");
+    const count = (v: RunnerValue): number =>
+      Array.isArray(v.value)
+        ? (v.value as RunnerValue[])
+            .filter((e) => !String(e.value).startsWith("[... "))
+            .reduce((sum, e) => sum + 1 + count(e), 0)
+        : 0;
+    const shown = (name: string): RunnerValue[] =>
+      runnerEncoding(
+        step.vars.find((v) => v.varname === name)!.value,
+      ) as RunnerValue[];
+    const tree = shown("tree");
+    expect(tree).toHaveLength(9); // its own elements all stay
+    const total = tree.reduce((sum, e) => sum + 1 + count(e), 0);
+    expect(total).toBeGreaterThan(9);
+    expect(total).toBeLessThanOrEqual(60);
+  });
+});
+
 describe("record_event_buffer", () => {
   it("keeps every event of a run longer than one event buffer", async () => {
     // The runner buffers 4096 events before handing them to the native

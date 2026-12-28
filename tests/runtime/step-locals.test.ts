@@ -115,3 +115,60 @@ describe("test_step_locals_budget", () => {
     expect(batch.values[0].locals).toEqual([truncatedList(32, 40)]);
   });
 });
+
+// =============================================
+// test_step_locals_node_budget
+// =============================================
+describe("test_step_locals_node_budget", () => {
+  const NODES = "CODETRACER_JS_STEP_LOCALS_MAX_NODES";
+  const orig = process.env[NODES];
+  afterEach(() => {
+    if (orig === undefined) delete process.env[NODES];
+    else process.env[NODES] = orig;
+  });
+
+  /** A tree of arrays, `breadth` wide at each of `depth` levels. */
+  function tree(breadth: number, depth: number): unknown {
+    return depth === 0
+      ? 7
+      : Array.from({ length: breadth }, () => tree(breadth, depth - 1));
+  }
+
+  /** How many values an encoding holds below its root. */
+  function nodes(v: EncodedValue): number {
+    if (!Array.isArray(v.value)) return 0;
+    return (v.value as EncodedValue[])
+      .filter((e) => !String(e.value).startsWith("[... "))
+      .reduce((sum, e) => sum + 1 + nodes(e), 0);
+  }
+
+  it("bounds one step whatever its locals hold, and still shows every local", () => {
+    delete process.env[NODES];
+    const big = tree(12, 4); // 22,620 values, each level under the breadth cap
+    const batch = recordSteps((rt) => rt.step(1, [big, 1, big, "last"]));
+    const locals = batch.values[0].locals!;
+    const count = locals.reduce((sum, v) => sum + nodes(v), 0);
+    // 512 / 4 for the first tree; the number uses none of its share, so the
+    // second tree gets half of the 384 left
+    expect(count).toBe(128 + 192);
+    expect(locals[1]).toEqual({ value: 1, typeKind: "Int" });
+    expect(locals[3]).toEqual({ value: "last", typeKind: "String" });
+    // both trees keep all 12 of their own elements
+    expect(locals[0].value).toHaveLength(12);
+    expect(locals[2].value).toHaveLength(12);
+  });
+
+  it("takes the budget from the environment, and leaves writes and arguments whole", () => {
+    process.env[NODES] = "4";
+    const list = range(10);
+    const batch = recordSteps((rt) => {
+      rt.step(1, [list, list]);
+      rt.write(2, list);
+    });
+    expect(batch.values[0].locals).toEqual([
+      truncatedList(2, 10),
+      truncatedList(2, 10),
+    ]);
+    expect(batch.values[1].assignmentValue!.value).toHaveLength(10);
+  });
+});

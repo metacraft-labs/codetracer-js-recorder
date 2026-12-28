@@ -125,6 +125,74 @@ function readStepLocalsMaxSize(): number {
   return DEFAULT_STEP_LOCALS_MAX_SIZE;
 }
 
+/**
+ * How many nested values one step snapshot may hold, over all its locals.
+ *
+ * Breadth ({@link DEFAULT_STEP_LOCALS_MAX_SIZE}) and depth each have a cap,
+ * but their product does not help: 32 elements at 5 levels are millions of
+ * values. A program whose functions hold a tree (a parsed document, a UI
+ * model) would encode it again at every step. Locals share this budget
+ * evenly, and what one does not use goes to those after it, so every local
+ * is always present, a scalar in full, a large object cut short with the
+ * usual `[... n more]`.
+ *
+ * Override with `CODETRACER_JS_STEP_LOCALS_MAX_NODES`.
+ */
+export const DEFAULT_STEP_LOCALS_MAX_NODES = 512;
+
+/**
+ * Resolve the per-step node budget from the environment. The `record`
+ * command uses it too, for the runner it generates.
+ */
+export function readStepLocalsMaxNodes(): number {
+  const raw = process.env.CODETRACER_JS_STEP_LOCALS_MAX_NODES;
+  if (raw !== undefined) {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return DEFAULT_STEP_LOCALS_MAX_NODES;
+}
+
+/** What is left to spend while one value is encoded. */
+interface EncodeLimits {
+  readonly maxSize: number;
+  nodesLeft: number;
+}
+
+/**
+ * How many of a collection's `total` members to encode. They are paid for
+ * here, before any of them is encoded, so a deep first member cannot use up
+ * what its siblings need.
+ */
+function takeNodes(total: number, limits: EncodeLimits): number {
+  const n = Math.min(total, limits.maxSize, limits.nodesLeft);
+  limits.nodesLeft -= n;
+  return n;
+}
+
+/** Encode the locals of one step within `maxNodes` nested values. */
+function encodeStepLocals(
+  locals: readonly unknown[],
+  maxSize: number,
+  maxNodes: number,
+): EncodedValue[] {
+  const encoded: EncodedValue[] = new Array(locals.length);
+  let left = maxNodes;
+  for (let i = 0; i < locals.length; i++) {
+    const share = Math.ceil(left / (locals.length - i));
+    const limits: EncodeLimits = { maxSize, nodesLeft: share };
+    encoded[i] = encodeValueInner(
+      locals[i],
+      0,
+      DEFAULT_MAX_DEPTH,
+      limits,
+      new WeakSet(),
+    );
+    left -= share - limits.nodesLeft;
+  }
+  return encoded;
+}
+
 /** Options for controlling deep value encoding behavior. */
 export interface EncodeValueOptions {
   /** Maximum nesting depth before values are encoded as "[depth limit]". Default: 5. */
@@ -220,7 +288,8 @@ export function encodeValue(
   const maxSize = options?.maxSize ?? DEFAULT_MAX_SIZE;
   const seen = new WeakSet<object>();
 
-  return encodeValueInner(value, 0, maxDepth, maxSize, seen);
+  const limits: EncodeLimits = { maxSize, nodesLeft: Infinity };
+  return encodeValueInner(value, 0, maxDepth, limits, seen);
 }
 
 /**
@@ -230,7 +299,7 @@ function encodeValueInner(
   value: unknown,
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   try {
@@ -286,7 +355,7 @@ function encodeValueInner(
         };
 
       case "object":
-        return encodeObject(value as object, depth, maxDepth, maxSize, seen);
+        return encodeObject(value as object, depth, maxDepth, limits, seen);
 
       default:
         return { value: typeof value, typeKind: "Raw" };
@@ -304,7 +373,7 @@ function encodeObject(
   obj: object,
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   // Circular reference detection
@@ -338,21 +407,21 @@ function encodeObject(
 
     // Array
     if (Array.isArray(obj)) {
-      return encodeArray(obj, depth, maxDepth, maxSize, seen);
+      return encodeArray(obj, depth, maxDepth, limits, seen);
     }
 
     // Map
     if (obj instanceof Map) {
-      return encodeMap(obj, depth, maxDepth, maxSize, seen);
+      return encodeMap(obj, depth, maxDepth, limits, seen);
     }
 
     // Set
     if (obj instanceof Set) {
-      return encodeSet(obj, depth, maxDepth, maxSize, seen);
+      return encodeSet(obj, depth, maxDepth, limits, seen);
     }
 
     // Plain object (or other object types)
-    return encodeStruct(obj, depth, maxDepth, maxSize, seen);
+    return encodeStruct(obj, depth, maxDepth, limits, seen);
   } finally {
     // Remove from seen set after encoding so the same object can appear
     // in different branches of the object graph (just not recursively)
@@ -367,20 +436,20 @@ function encodeArray(
   arr: unknown[],
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   const total = arr.length;
-  const limit = Math.min(total, maxSize);
+  const limit = takeNodes(total, limits);
   const elements: EncodedValue[] = [];
 
   for (let i = 0; i < limit; i++) {
-    elements.push(encodeValueInner(arr[i], depth + 1, maxDepth, maxSize, seen));
+    elements.push(encodeValueInner(arr[i], depth + 1, maxDepth, limits, seen));
   }
 
-  if (total > maxSize) {
+  if (total > limit) {
     elements.push({
-      value: `[... ${total - maxSize} more]`,
+      value: `[... ${total - limit} more]`,
       typeKind: "Raw",
     });
   }
@@ -395,26 +464,26 @@ function encodeMap(
   map: Map<unknown, unknown>,
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   const total = map.size;
-  const limit = Math.min(total, maxSize);
+  const limit = takeNodes(total, limits);
   const entries: Array<{ key: EncodedValue; value: EncodedValue }> = [];
 
   let count = 0;
   for (const [key, val] of map) {
     if (count >= limit) break;
     entries.push({
-      key: encodeValueInner(key, depth + 1, maxDepth, maxSize, seen),
-      value: encodeValueInner(val, depth + 1, maxDepth, maxSize, seen),
+      key: encodeValueInner(key, depth + 1, maxDepth, limits, seen),
+      value: encodeValueInner(val, depth + 1, maxDepth, limits, seen),
     });
     count++;
   }
 
-  if (total > maxSize) {
+  if (total > limit) {
     entries.push({
-      key: { value: `[... ${total - maxSize} more]`, typeKind: "Raw" },
+      key: { value: `[... ${total - limit} more]`, typeKind: "Raw" },
       value: { value: null, typeKind: "None" },
     });
   }
@@ -429,23 +498,23 @@ function encodeSet(
   set: Set<unknown>,
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   const total = set.size;
-  const limit = Math.min(total, maxSize);
+  const limit = takeNodes(total, limits);
   const elements: EncodedValue[] = [];
 
   let count = 0;
   for (const val of set) {
     if (count >= limit) break;
-    elements.push(encodeValueInner(val, depth + 1, maxDepth, maxSize, seen));
+    elements.push(encodeValueInner(val, depth + 1, maxDepth, limits, seen));
     count++;
   }
 
-  if (total > maxSize) {
+  if (total > limit) {
     elements.push({
-      value: `[... ${total - maxSize} more]`,
+      value: `[... ${total - limit} more]`,
       typeKind: "Raw",
     });
   }
@@ -460,7 +529,7 @@ function encodeStruct(
   obj: object,
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   let keys: string[];
@@ -472,7 +541,7 @@ function encodeStruct(
   }
 
   const total = keys.length;
-  const limit = Math.min(total, maxSize);
+  const limit = takeNodes(total, limits);
   const fields: Array<{ name: string; value: EncodedValue }> = [];
 
   for (let i = 0; i < limit; i++) {
@@ -485,13 +554,13 @@ function encodeStruct(
     }
     fields.push({
       name: key,
-      value: encodeValueInner(val, depth + 1, maxDepth, maxSize, seen),
+      value: encodeValueInner(val, depth + 1, maxDepth, limits, seen),
     });
   }
 
-  if (total > maxSize) {
+  if (total > limit) {
     fields.push({
-      name: `[... ${total - maxSize} more]`,
+      name: `[... ${total - limit} more]`,
       value: { value: null, typeKind: "None" },
     });
   }
@@ -829,9 +898,8 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
   const buffer = new EventBuffer(opts.bufferCapacity ?? 4096);
   // Resolved once per runtime: the budget must not change between steps
   // or the same binding would encode to different shapes over time.
-  const stepLocalsEncodeOptions: EncodeValueOptions = {
-    maxSize: readStepLocalsMaxSize(),
-  };
+  const stepLocalsMaxSize = readStepLocalsMaxSize();
+  const stepLocalsMaxNodes = readStepLocalsMaxNodes();
 
   if (opts.onFlush) {
     buffer.onFlush = opts.onFlush;
@@ -921,17 +989,16 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         asyncTracker.checkContext(buffer);
         // M37: attach the frame's visible locals so the trace answers
         // "what is in scope here" at every step, not only at the steps
-        // that happen to write a binding.  Encoding is bounded by
-        // `encodeValue`'s depth/size limits and by the instrumenter's
-        // per-step name cap, so a pathological object graph cannot make
-        // a single step unbounded.
+        // that happen to write a binding.  The node budget bounds what one
+        // step can cost, whatever object graph its locals hold.
         const encodesBefore = negativeZeroEncodes;
         let encoded: EncodedValue[] | undefined;
         if (locals !== undefined && locals.length > 0) {
-          encoded = new Array(locals.length);
-          for (let i = 0; i < locals.length; i++) {
-            encoded[i] = encodeValue(locals[i], stepLocalsEncodeOptions);
-          }
+          encoded = encodeStepLocals(
+            locals,
+            stepLocalsMaxSize,
+            stepLocalsMaxNodes,
+          );
         }
         armIfEncodedNegativeZero(encodesBefore);
         buffer.push(
