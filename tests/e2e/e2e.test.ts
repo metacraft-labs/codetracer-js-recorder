@@ -580,8 +580,8 @@ describe("e2e_record_simple_program", () => {
     );
     expect(ioEvents).toHaveLength(1);
     expect(ioEvents[0].io_kind).toBe("Write");
-    expect(ioEvents[0].text).toBe("Hello, World!");
-    expect(ioEvents[0].bytes_len).toBe("Hello, World!".length);
+    expect(ioEvents[0].text).toBe("Hello, World!\n");
+    expect(ioEvents[0].bytes_len).toBe("Hello, World!\n".length);
   });
 
   it("recorded CTFS trace contains Call frames for greet + module", () => {

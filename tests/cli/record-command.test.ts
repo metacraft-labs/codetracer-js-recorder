@@ -636,6 +636,67 @@ describe("record_file_modules", () => {
   });
 });
 
+describe("record_program_output", () => {
+  it("records stdout and stderr exactly as the program wrote them", async () => {
+    writeTree(tmp, {
+      "main.js": [
+        'console.log("line %s", "one", { a: [1] });',
+        'process.stdout.write("two\\n");',
+        'const e = Buffer.from("\u20ac\\n");',
+        "process.stdout.write(e.subarray(0, 1));",
+        "process.stdout.write(e.subarray(1));",
+        'process.stdout.write("dGhyZWUK", "base64");',
+        'console.error("to stderr");',
+        "",
+      ].join("\n"),
+    });
+    const r = await recordIn(["main.js", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    const text = (kind: string): string =>
+      decoded(r)
+        .events.flatMap((e) =>
+          e.kind === "io" && e.io_kind === kind ? [e.text as string] : [],
+        )
+        .join("");
+    const printed = "line one { a: [ 1 ] }\ntwo\n\u20ac\nthree\n";
+    expect(r.stdout.startsWith(printed), r.stdout).toBe(true);
+    expect(text("Write")).toBe(printed);
+    expect(text("WriteStderr")).toBe("to stderr\n");
+  });
+
+  it("leaves the descriptors as they are until the program uses the streams", async () => {
+    // Creating process.stdout makes a pipe non-blocking: a program (or its
+    // child) that writes more than the pipe holds would fail with EAGAIN.
+    const total = 4_000_000;
+    writeTree(tmp, {
+      "writer.js": [
+        'const fs = require("fs");',
+        `const b = Buffer.alloc(${total}, "a");`,
+        "let done = 0;",
+        "while (done < b.length) done += fs.writeSync(1, b, done);",
+        "",
+      ].join("\n"),
+      "main.js": [
+        'const { spawnSync } = require("child_process");',
+        'const file = require("path").join(process.cwd(), "writer.js");',
+        'const child = spawnSync(process.execPath, [file], { stdio: "inherit" });',
+        'require("./writer.js");',
+        "const shape = (name) => { const { get, ...rest } = Object.getOwnPropertyDescriptor(process, name); return { get: typeof get, ...rest }; };",
+        'const own = [shape("stdout"), shape("stderr")];',
+        'console.log("\\nchild", child.status, JSON.stringify(own));',
+        "",
+      ].join("\n"),
+    });
+    const r = await recordIn(["main.js", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stderr).not.toContain("EAGAIN");
+    const line = r.stdout.indexOf("\n");
+    expect(line).toBe(2 * total);
+    const shape = '{"get":"function","enumerable":true,"configurable":true}';
+    expect(r.stdout.slice(line)).toContain(`\nchild 0 [${shape},${shape}]\n`);
+  });
+});
+
 describe("record_failures", () => {
   it("refuses a program none of whose files can be instrumented", async () => {
     writeTree(tmp, { "broken.js": "function (\n" });
@@ -858,7 +919,7 @@ describe("record_event_buffer", () => {
     );
     expect(loopSteps).toHaveLength(3000);
     const io = bundle.events.flatMap((e) => (e.kind === "io" ? [e.text] : []));
-    expect(io).toEqual([String((2999 * 3000) / 2)]);
+    expect(io).toEqual([`${(2999 * 3000) / 2}\n`]);
   });
 });
 

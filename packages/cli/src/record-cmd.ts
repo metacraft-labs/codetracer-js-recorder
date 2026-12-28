@@ -645,7 +645,7 @@ function flushBuffer() {
     var markersJson = markerEntries.length > 0 ? JSON.stringify(markerEntries) : "[]";
     addon.appendEvents(handle, eventKinds.slice(0, bufLen), ids.slice(0, bufLen), valuesJson, writesJson, markersJson);
   } catch(e) {
-    process.stderr.write("[codetracer] Warning: failed to append events: " + e + "\\n");
+    warn("failed to append events: " + e);
   }
   batchHasNegativeZero = false;
   bufLen = 0;
@@ -835,42 +835,73 @@ globalThis.__ct = {
   },
 };
 
-// Install console capture for IO recording
-var _origLog = console.log;
-var _origInfo = console.info;
-var _origWarn = console.warn;
-var _origError = console.error;
-
-function _formatArgs(args) {
-  return Array.prototype.map.call(args, function(a) {
-    return typeof a === "string" ? a : String(a);
-  }).join(" ");
+// Record the program's output where it leaves the program: at the write
+// method of process.stdout / process.stderr. console.* writes through it, so
+// the trace holds what the console printed (its formatting, its newline), and
+// so does everything that does not use the console (process.stdout.write,
+// test reporters). Writes to the descriptors themselves (fs.writeSync(1, …))
+// are not seen.
+var StringDecoder = require("string_decoder").StringDecoder;
+// The method is replaced when the program first asks for the stream, not
+// before: node creates process.stdout on that first read, which switches a
+// pipe to non-blocking mode. In a program that only uses fs.writeSync(1, …),
+// or hands descriptor 1 to a child, that would make a large write fail with
+// EAGAIN. The console reads process.stdout itself when it first prints.
+var capturing = true;
+function captureStream(stream, kind) {
+  var original = stream.write;
+  // A character may be split over two binary writes.
+  var decoder = new StringDecoder("utf8");
+  function write(chunk, encoding) {
+    var result = original.apply(this, arguments);
+    if (!capturing) return result;
+    try {
+      var text;
+      if (typeof chunk === "string") {
+        text = typeof encoding === "string" && !/^utf-?8$/i.test(encoding)
+          ? decoder.write(Buffer.from(chunk, encoding))
+          : chunk;
+      } else {
+        text = decoder.write(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+      }
+      if (text) pushEvent(3, 0, undefined, { kind: kind, content: text });
+    } catch(e) {}
+    return result;
+  }
+  stream.write = write;
+  // Leave a replacement the program installed over ours alone.
+  return function() { if (stream.write === write) stream.write = original; };
 }
-
-console.log = function() {
-  _origLog.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stdout", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
-console.info = function() {
-  _origInfo.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stdout", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
-console.warn = function() {
-  _origWarn.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stderr", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
-console.error = function() {
-  _origError.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stderr", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
+var releases = [];
+function captureOnFirstUse(name) {
+  var property = Object.getOwnPropertyDescriptor(process, name);
+  var getStream = property && property.get;
+  if (!getStream) {   // not node's own any more: a --require module replaced it
+    releases.push(captureStream(process[name], name));
+    return;
+  }
+  var seen = false;
+  // Same kind of property as node's: a getter without a setter.
+  property.get = function() {
+    var stream = getStream.call(process);
+    if (!seen) {
+      seen = true;
+      releases.push(captureStream(stream, name));
+    }
+    return stream;
+  };
+  Object.defineProperty(property.get, "name", { value: getStream.name, configurable: true });
+  Object.defineProperty(process, name, property);
+}
+captureOnFirstUse("stdout");
+captureOnFirstUse("stderr");
+// The recorder's own messages are not the program's output.
+function warn(text) {
+  var before = capturing;
+  capturing = false;
+  try { process.stderr.write("[codetracer] Warning: " + text + "\\n"); } catch(_) {}
+  capturing = before;
+}
 
 // Register exit handler to flush and stop
 var stopped = false;
@@ -879,11 +910,8 @@ process.on("exit", function() {
     stopped = true;
     // Disable async hook
     _asyncHook.disable();
-    // Restore original console methods
-    console.log = _origLog;
-    console.info = _origInfo;
-    console.warn = _origWarn;
-    console.error = _origError;
+    capturing = false;
+    releases.forEach(function(release) { release(); });
     try {
       flushBuffer();
       var traceDir = addon.flushAndStop(handle);
@@ -891,7 +919,7 @@ process.on("exit", function() {
       var markerPath = ${esc(opts.manifestPath)}.replace("codetracer.manifest.json", "__ct_trace_dir.txt");
       fs.writeFileSync(markerPath, traceDir);
     } catch(e) {
-      process.stderr.write("[codetracer] Warning: failed to finalize trace: " + e + "\\n");
+      warn("failed to finalize trace: " + e);
     }
   }
 });

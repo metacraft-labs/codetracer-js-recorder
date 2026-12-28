@@ -213,9 +213,9 @@ describe("record_console_capture", () => {
       e.kind === "io" ? [[e.io_kind, e.text]] : [],
     );
     expect(io).toEqual([
-      ["Write", "info line"],
-      ["WriteStderr", "warn 2"],
-      ["Write", "log line"],
+      ["Write", "info line\n"],
+      ["WriteStderr", "warn 2\n"],
+      ["Write", "log line\n"],
     ]);
   });
 });
