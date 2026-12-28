@@ -121,4 +121,91 @@ describe("shouldInstrument", () => {
       false,
     );
   });
+
+  // The patterns people write for `--include` and `--exclude`, each with the
+  // exact files it takes: an update of the glob library must not change them.
+  const FILES = [
+    "app.js",
+    "app.test.js",
+    "app.ts",
+    "data.json",
+    "lib/x1.js",
+    "lib/x2.mjs",
+    "src/.hidden/h.js",
+    "src/app.jsx",
+    "src/app.test.ts",
+    "src/generated/types.d.ts",
+    "src/pages/[id].tsx",
+    "src/pages/a b.ts",
+    "test/deep/case.js",
+    "vendor/node_modules/dep/index.js",
+  ];
+  const selected = (options: { include?: string[]; exclude?: string[] }) =>
+    FILES.filter((file) => shouldInstrument(file, options));
+
+  it.each<[string, string[]]>([
+    ["*.js", ["app.js", "app.test.js"]],
+    ["src/*", ["src/app.jsx", "src/app.test.ts"]],
+    [
+      "src/**",
+      [
+        "src/.hidden/h.js",
+        "src/app.jsx",
+        "src/app.test.ts",
+        "src/generated/types.d.ts",
+        "src/pages/[id].tsx",
+        "src/pages/a b.ts",
+      ],
+    ],
+    [
+      "{src,lib}/**/*.{js,jsx}",
+      ["lib/x1.js", "src/.hidden/h.js", "src/app.jsx"],
+    ],
+    ["lib/x[0-9].@(js|mjs)", ["lib/x1.js", "lib/x2.mjs"]],
+    ["lib/x?.js", ["lib/x1.js"]],
+    ["*.!(json|ts)", ["app.js", "app.test.js"]],
+    ["@(src|test)/**/*.js", ["src/.hidden/h.js", "test/deep/case.js"]],
+    ["+(app|test|.)*(js)", ["app.js", "app.test.js"]],
+    ["src/pages/\\[id\\].tsx", ["src/pages/[id].tsx"]],
+    ["src/pages/a b.ts", ["src/pages/a b.ts"]],
+    ["./src/*.jsx", ["src/app.jsx"]],
+  ])("--include %s", (pattern, expected) => {
+    expect(selected({ include: [pattern], exclude: [] })).toEqual(expected);
+  });
+
+  it.each<[string, string[]]>([
+    ["**/*.test.*", ["app.test.js", "src/app.test.ts"]],
+    ["**/*.d.ts", ["src/generated/types.d.ts"]],
+    [
+      "**/{test,generated}/**",
+      ["src/generated/types.d.ts", "test/deep/case.js"],
+    ],
+    ["**/.*/**", ["src/.hidden/h.js"]],
+    ["**/node_modules/**", ["vendor/node_modules/dep/index.js"]],
+    [
+      "src/!(pages)/**",
+      [
+        "src/.hidden/h.js",
+        "src/app.jsx",
+        "src/app.test.ts",
+        "src/generated/types.d.ts",
+      ],
+    ],
+    ["{app,app.test}.{js,ts}", ["app.js", "app.test.js", "app.ts"]],
+  ])("--exclude %s", (pattern, removed) => {
+    const all = selected({ exclude: [] });
+    expect(all).toEqual(FILES.filter((f) => !/\.(json|mjs)$/.test(f)));
+    expect(selected({ exclude: [pattern] })).toEqual(
+      all.filter((file) => !removed.includes(file)),
+    );
+  });
+
+  it("takes a file that one of several includes and no exclude matches", () => {
+    expect(
+      selected({
+        include: ["src/**/*.ts", "lib/**"],
+        exclude: ["**/generated/**", "**/*.test.ts"],
+      }),
+    ).toEqual(["lib/x1.js", "lib/x2.mjs", "src/pages/a b.ts"]);
+  });
 });
