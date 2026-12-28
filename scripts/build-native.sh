@@ -45,6 +45,19 @@ if ! rm -f "$addon"; then
 	exit 1
 fi
 
+# A release's addon runs on other machines, so it must name nothing of this
+# one: rustc writes source paths into panic messages, and the dev shell's
+# linker wrapper adds a RUNPATH, which would make the loader look for libraries
+# in a directory that somebody else may own there. scripts/npm-package.mjs
+# refuses an addon that still has either. rustc uses the last prefix that matches.
+if [ "${CT_RELEASE_BUILD:-}" = 1 ]; then
+	siblings="$(cd "$root/.." && pwd)"
+	RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$siblings=/src"
+	export RUSTFLAGS NIX_DONT_SET_RPATH=1 NIX_DONT_SET_RPATH_FOR_TARGET=1
+	NIX_LDFLAGS="$(printf '%s' "${NIX_LDFLAGS:-}" | sed -E 's/-rpath +[^ ]+//g')"
+	export NIX_LDFLAGS
+fi
+
 npx napi build --release \
 	--manifest-path "$crate_dir/Cargo.toml" \
 	--output-dir "$crate_dir/"
@@ -57,3 +70,7 @@ if [ ! -s "$addon" ]; then
 fi
 
 say "built $addon ($(wc -c <"$addon" | tr -d ' ') bytes)"
+
+if [ "${CT_RELEASE_BUILD:-}" = 1 ]; then
+	node scripts/third-party-notices.mjs "$crate_dir/THIRD-PARTY-NOTICES.txt"
+fi

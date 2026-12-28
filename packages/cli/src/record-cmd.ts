@@ -50,6 +50,9 @@ import {
   readStepLocalsMaxNodes,
 } from "@codetracer/runtime";
 import { globsFromFlagOrEnv } from "./filter-globs.js";
+import { addonPath as resolveAddonPath } from "./native-addon.js";
+import { nodeExecutable } from "./node-executable.js";
+import { nodeVersionProblem } from "./node-version.js";
 import type {
   ManifestSlice,
   FilterOptions,
@@ -1121,7 +1124,7 @@ export function recordCommand(args: string[]): void {
       "[codetracer-js-recorder] recording disabled by CODETRACER_JS_RECORDER_DISABLED — running target without instrumentation\n",
     );
     try {
-      execFileSync(process.execPath, [directPath, ...appArgs], {
+      execFileSync(nodeExecutable(), [directPath, ...appArgs], {
         stdio: "inherit",
         cwd: process.cwd(),
         env: process.env,
@@ -1140,6 +1143,14 @@ export function recordCommand(args: string[]): void {
       }
       process.exit(exitErr.status ?? 0);
     }
+  }
+
+  // Before anything else, so that an old Node is named as the cause instead of
+  // whatever fails first under it.
+  const versionProblem = nodeVersionProblem();
+  if (versionProblem) {
+    console.error(`Error: ${versionProblem}`);
+    process.exit(1);
   }
 
   const entryPath = path.resolve(entryFile);
@@ -1393,19 +1404,11 @@ export function recordCommand(args: string[]): void {
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
     // Resolve the native addon path
-    const addonPath = path.resolve(
-      __dirname,
-      "..",
-      "..",
-      "..",
-      "crates",
-      "recorder_native",
-      "index.node",
-    );
-    if (!fs.existsSync(addonPath)) {
-      console.error(
-        `Error: native addon not found at '${addonPath}'. Run 'just build-native' first.`,
-      );
+    let addonPath: string;
+    try {
+      addonPath = resolveAddonPath();
+    } catch (error) {
+      console.error(`Error: ${(error as Error).message}`);
       // As above: let the `finally` remove the staging directory.
       process.exitCode = 1;
       return;
@@ -1444,7 +1447,7 @@ export function recordCommand(args: string[]): void {
     fs.writeFileSync(runnerPath, runnerCode);
 
     // Execute the runner with Node.js
-    const nodeExe = process.execPath;
+    const nodeExe = nodeExecutable();
 
     try {
       execFileSync(nodeExe, [runnerPath, ...appArgs], {

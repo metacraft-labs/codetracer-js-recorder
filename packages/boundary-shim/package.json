@@ -2,10 +2,18 @@
   "name": "@codetracer/boundary-shim",
   "version": "0.1.0",
   "license": "Apache-2.0",
-  "private": true,
   "description": "Generic boundary-recording shim for pages with no cooperating framework (protocol level 0): patches the page's nondeterminism seams and writes the jsbound boundary log",
+  "homepage": "https://codetracer.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/metacraft-labs/codetracer-js-recorder.git",
+    "directory": "packages/boundary-shim"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc && node scripts/bundle.mjs"
   },

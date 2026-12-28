@@ -2,10 +2,18 @@
   "name": "@codetracer/runtime-browser",
   "version": "0.1.0",
   "license": "Apache-2.0",
-  "private": true,
   "description": "Browser-side CodeTracer runtime (__ct) — batched WebSocket producer streaming newline-delimited JSON events to the M26 daemon receiver — HttpBatchTransport, the batched upload transport of boundary recording, the scrubbing and sensitive-field rules it shares with the boundary shim, and the opt-in browser error reporter with W3C trace-context propagation",
+  "homepage": "https://codetracer.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/metacraft-labs/codetracer-js-recorder.git",
+    "directory": "packages/runtime-browser"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc"
   },

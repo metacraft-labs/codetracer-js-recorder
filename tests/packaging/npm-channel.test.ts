@@ -7,6 +7,9 @@
  * `npm pack --dry-run` of the package matches that `.tgz`, and
  * `.github/workflows/publish-npm.yml` publishes it.
  *
+ * The release is several tarballs: the recorder, the workspace packages it
+ * needs at run time, and this platform's native addon.
+ *
  * The repository root is the npm workspace root. It is `"private": true`, so
  * npm refuses to publish it (`EPRIVATE`), and its tarball holds the sources
  * of every workspace but no built entry point. The recorder's entry point is
@@ -48,6 +51,24 @@ const PUBLISH_WORKFLOW = path.join(
   "workflows",
   "publish-npm.yml",
 );
+
+/** The package that holds this platform's native addon. */
+const NATIVE_PACKAGE = `@codetracer/recorder-native-${process.platform}-${process.arch}`;
+
+/**
+ * Stand-ins for the release build's addon and notices, which every run of the
+ * channel here packs: an ordinary build's addon names the machine that built
+ * it, and the release refuses that.
+ */
+const ADDON_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "ct-npm-addon-"));
+fs.writeFileSync(path.join(ADDON_DIR, "index.node"), "stand-in addon\n");
+fs.writeFileSync(path.join(ADDON_DIR, "THIRD-PARTY-NOTICES.txt"), "notices\n");
+process.env.CT_RELEASE_ADDON_DIR = ADDON_DIR;
+afterAll(() => {
+  fs.rmSync(ADDON_DIR, { recursive: true, force: true });
+  // Nobody may find, and publish, a release with the stand-in in it.
+  for (const name of tarballsIn(DIST)) fs.rmSync(path.join(DIST, name));
+});
 
 /** A hang guard, not a speed assertion (see vitest.config.ts). */
 const TIMEOUT_MS = 300_000;
@@ -147,6 +168,11 @@ function readTarball(file: string): Map<string, Buffer> {
 
 interface Manifest {
   name?: string;
+  version?: string;
+  dependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+  os?: string[];
+  cpu?: string[];
   private?: unknown;
   bin?: unknown;
   workspaces?: unknown;
@@ -283,23 +309,104 @@ describe("just build-package npm", () => {
     if (work) fs.rmSync(work, { recursive: true, force: true });
   });
 
-  /** The one tarball the run wrote, read. */
+  /** The recorder's tarball, read. */
   function packed(): Map<string, Buffer> {
-    if (written.length !== 1) {
+    const own = written.filter((name) => name.startsWith("codetracer-cli-"));
+    if (own.length !== 1) {
       throw new Error(
-        `the run wrote ${written.length} tarballs (${written.join(", ")})\n` +
-          transcript(build),
+        `the run wrote ${written.join(", ")}\n${transcript(build)}`,
       );
     }
-    return readTarball(path.join(DIST, written[0]));
+    return readTarball(path.join(DIST, own[0]));
   }
 
-  it("builds the recorder, then packs one tarball into dist/", () => {
+  /** Every tarball the run wrote, read, by package name. */
+  function release(): Map<string, Map<string, Buffer>> {
+    return new Map(
+      written.map((name) => {
+        const files = readTarball(path.join(DIST, name));
+        return [String(packedManifest(files).name), files];
+      }),
+    );
+  }
+
+  it("builds the recorder, then packs the release into dist/", () => {
     expect(build.status, transcript(build)).toBe(0);
     expect(justCalls).toEqual(["build"]);
-    expect(written, `dist/ holds ${tarballsIn(DIST).join(", ")}`).toHaveLength(
-      1,
+    expect([...release().keys()].sort()).toEqual(
+      [
+        "@codetracer/boundary-format",
+        "@codetracer/boundary-shim",
+        "@codetracer/cli",
+        "@codetracer/instrumenter",
+        NATIVE_PACKAGE,
+        "@codetracer/runtime",
+        "@codetracer/runtime-browser",
+      ].sort(),
     );
+    expect(tarballsIn(DIST).sort()).toEqual([...written].sort());
+  });
+
+  it("names every package of the release at its exact version", () => {
+    const all = release();
+    const versions = new Map(
+      [...all].map(([name, files]) => [name, packedManifest(files).version]),
+    );
+    for (const [name, files] of all) {
+      const manifest = packedManifest(files);
+      const needs = {
+        ...manifest.dependencies,
+        ...manifest.optionalDependencies,
+      };
+      for (const [needed, range] of Object.entries(needs)) {
+        if (!needed.startsWith("@codetracer/")) continue;
+        expect(range, `${name} needs ${needed}`).toBe(versions.get(needed));
+      }
+    }
+    const recorder = packedManifest(all.get("@codetracer/cli")!);
+    expect(recorder.optionalDependencies).toEqual({
+      [NATIVE_PACKAGE]: recorder.version,
+    });
+  });
+
+  it("names every outside dependency at the locked version", () => {
+    const lock = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, "package-lock.json"), "utf-8"),
+    ) as { packages: Record<string, { version?: string }> };
+    const outside = [...release().values()].flatMap((files) =>
+      Object.entries(packedManifest(files).dependencies ?? {}).filter(
+        ([name]) => !name.startsWith("@codetracer/"),
+      ),
+    );
+    expect(outside.map(([name]) => name)).toContain("@swc/core");
+    for (const [name, version] of outside) {
+      expect(version, name).toBe(lock.packages[`node_modules/${name}`].version);
+    }
+  });
+
+  it("ships the native addon with its notices, for this platform only", () => {
+    const files = release().get(NATIVE_PACKAGE)!;
+    expect([...files.keys()].sort()).toEqual([
+      "package/LICENSE",
+      "package/THIRD-PARTY-NOTICES.txt",
+      "package/index.node",
+      "package/package.json",
+    ]);
+    const manifest = packedManifest(files);
+    expect(manifest.os).toEqual([process.platform]);
+    expect(manifest.cpu).toEqual([process.arch]);
+  });
+
+  it("names nothing of the building machine", () => {
+    for (const [name, files] of release()) {
+      for (const [file, bytes] of files) {
+        for (const place of [os.homedir(), REPO_ROOT, "/nix/store/"]) {
+          expect(bytes.includes(place), `${name}: ${file} names ${place}`).toBe(
+            false,
+          );
+        }
+      }
+    }
   });
 
   it("packs a package npm publishes, not the private workspace root", () => {
@@ -497,15 +604,51 @@ describe("scripts/npm-package.mjs", () => {
     expect(verify.stderr).toContain("holds no .tgz");
   });
 
-  it("refuses the recorder package while it depends on private workspace packages", async () => {
-    // The guard publish-npm.yml runs before it uploads. Today the CLI's
-    // dependencies are private workspaces, so the channel fails closed; this
-    // test changes when they are published or bundled.
+  it("refuses the recorder only while no released CodeTracer opens its recordings", async () => {
+    // The guard publish-npm.yml runs before it uploads. No dependency of the
+    // recorder is private any more, so this is the one thing left.
     const run = await script("installable");
     expect(run.status, transcript(run)).not.toBe(0);
-    expect(run.stderr).toMatch(
-      /@codetracer\/instrumenter, a private workspace package npm cannot install/,
+    const problems = run.stderr.split("\n").filter((l) => l !== "");
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain("no released CodeTracer opens");
+  });
+
+  it("refuses an addon that names the building machine", async () => {
+    const addon = scratch("dirty-addon");
+    fs.writeFileSync(
+      path.join(addon, "index.node"),
+      `panicked at ${path.join(os.homedir(), ".cargo", "lib.rs")}\n`,
     );
+    fs.writeFileSync(path.join(addon, "THIRD-PARTY-NOTICES.txt"), "notices\n");
+    const dist = scratch("dirty-addon-dist");
+    const pack = await runCommand(
+      process.execPath,
+      [PACKAGE_SCRIPT, "pack", dist],
+      {
+        cwd: REPO_ROOT,
+        env: { ...process.env, CT_RELEASE_ADDON_DIR: addon },
+        timeoutMs: TIMEOUT_MS,
+      },
+    );
+    expect(pack.status, transcript(pack)).not.toBe(0);
+    expect(pack.stderr).toContain("index.node names the building machine");
+    expect(tarballsIn(dist)).toEqual([]);
+  });
+
+  it("orders the release with the recorder last", async () => {
+    const run = await script("order", DIST);
+    expect(run.status, transcript(run)).toBe(0);
+    const lines = run.stdout.trim().split("\n");
+    expect(lines).toHaveLength(7);
+    for (const line of lines) {
+      const [name, tarball] = line.split("\t");
+      expect(name).toMatch(/^@codetracer\/[\w-]+@\d+\.\d+\.\d+/);
+      // npm takes a relative `dist/x.tgz` for a GitHub repository.
+      expect(path.isAbsolute(tarball), tarball).toBe(true);
+      expect(fs.existsSync(tarball), tarball).toBe(true);
+    }
+    expect(lines[6]).toMatch(/^@codetracer\/cli@/);
   });
 
   it("accepts a package whose runtime dependencies npm can install", async () => {
@@ -521,11 +664,13 @@ describe("scripts/npm-package.mjs", () => {
     for (const field of ["optionalDependencies", "peerDependencies"]) {
       const pkg = cliCopy(`installable-${field}`, (m) => {
         m.dependencies = {};
-        m[field] = { "@codetracer/runtime": "*" };
+        m[field] = { "@codetracer/boundary-replay": "*" };
       });
       const run = await script("installable", pkg);
       expect(run.status, `${field}\n${transcript(run)}`).not.toBe(0);
-      expect(run.stderr).toContain(`'s ${field} name @codetracer/runtime`);
+      expect(run.stderr).toContain(
+        `'s ${field} name @codetracer/boundary-replay`,
+      );
     }
   });
 
@@ -536,7 +681,7 @@ describe("scripts/npm-package.mjs", () => {
     const verify = await script("verify", dist);
     expect(verify.status, transcript(verify)).not.toBe(0);
     expect(verify.stderr).toContain(
-      `${tarballsIn(dist)[0]} is not the recorder package's tarball`,
+      `${tarballsIn(dist)[0]} is not one of the recorder package's tarballs`,
     );
   });
 });

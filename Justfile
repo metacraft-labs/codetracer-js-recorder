@@ -169,6 +169,9 @@ bump-version version:
         "packages/cli/package.json",
         "packages/instrumenter/package.json",
         "packages/runtime/package.json",
+        "packages/runtime-browser/package.json",
+        "packages/boundary-format/package.json",
+        "packages/boundary-shim/package.json",
     ] if Path(p).exists()]
     if not pkgs:
         sys.exit("no package.json found")
@@ -198,8 +201,8 @@ bump-version version:
 # repository root: that is the npm workspace root, which is private (npm
 # refuses to publish it) and holds no entry point. scripts/npm-package.mjs
 # packs and verifies the package, and .github/workflows/publish-npm.yml
-# publishes the tarball it verified, only after `npm-package.mjs installable`
-# passes (today it fails: the CLI depends on private workspace packages).
+# publishes the tarballs it verified, only after `npm-package.mjs installable`
+# passes.
 # Pinned by tests/packaging/npm-channel.test.ts.
 
 # Build a release artifact for the given channel.
@@ -214,7 +217,7 @@ build-package channel:
     set -euo pipefail
     case "{{channel}}" in
         npm)
-            just build
+            CT_RELEASE_BUILD=1 just build
             node scripts/npm-package.mjs pack dist
             ;;
         *)
@@ -225,9 +228,10 @@ build-package channel:
 
 # Verify the artifact produced by `build-package <channel>`.
 #
-# npm: dist/ holds the recorder package's tarball alone, `npm pack --dry-run`
-# of the package matches it, and npm publishes the package with its entry
-# point (not private, the bin among its files). See scripts/npm-package.mjs.
+# npm: dist/ holds the release's tarballs alone (the recorder, its internal
+# packages and this platform's native addon), `npm pack --dry-run` of each
+# package matches its tarball, npm publishes the recorder with its entry point,
+# and no file names the building machine. See scripts/npm-package.mjs.
 verify-package channel:
     #!/usr/bin/env bash
     set -euo pipefail

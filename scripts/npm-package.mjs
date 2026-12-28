@@ -6,10 +6,21 @@
  *   node scripts/npm-package.mjs pack   <dist-dir> [<package-dir>]
  *   node scripts/npm-package.mjs verify <dist-dir> [<package-dir>]
  *   node scripts/npm-package.mjs installable [<package-dir>]
+ *   node scripts/npm-package.mjs order  <dist-dir>
  *
- * <package-dir> is the package the channel publishes, by default
- * packages/cli (`@codetracer/cli`): the workspace that holds the recorder's
- * entry point, the `codetracer-js-recorder` bin. Never the repository root:
+ * Without <package-dir> they work on the RELEASE: packages/cli
+ * (`@codetracer/cli`, which holds the recorder's entry point, the
+ * `codetracer-js-recorder` bin), every workspace package it needs at run
+ * time, and this platform's native addon as
+ * `@codetracer/recorder-native-<os>-<cpu>`. Each is packed from a staged copy
+ * whose manifest names the exact versions of the others and of every outside
+ * dependency (the lock file's); the recorder's also
+ * lists the addon's package as an optional dependency. The checkout's own
+ * manifest never does: until that package exists, `npm install` would ask
+ * the registry for a name nobody has published. `order` prints the
+ * release's packages in the order to publish them in, dependencies first and
+ * the recorder last: `<name>@<version>`, a tab, and the tarball's absolute
+ * path (npm reads `dist/x.tgz` as a GitHub repository, not as a file). With <package-dir>, only that package. Never the repository root:
  * that is the npm workspace root, which is private, so npm refuses to publish
  * it (EPRIVATE), and whose tarball holds every workspace's sources and no
  * built entry point.
@@ -44,7 +55,9 @@
  *        package that names one cannot be installed (E404), and a published
  *        version can never be published again. publish-npm.yml runs it
  *        before it uploads, so the channel fails closed until those packages
- *        are published or bundled; neither pack nor verify checks it.
+ *        are published or bundled; neither pack nor verify checks it. For
+ *        the recorder it also fails while no released CodeTracer opens its
+ *        recordings.
  *
  * Both run npm offline and without lifecycle scripts: building is `just
  * build`'s job, and verification never installs, uploads or contacts a
@@ -57,6 +70,7 @@
 
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -71,8 +85,20 @@ const RECORDER_PACKAGE = path.join(REPO_ROOT, "packages", "cli");
 /** The recorder's entry point: the bin the published package must install. */
 const ENTRY_POINT = "codetracer-js-recorder";
 
+/**
+ * The Node versions the release declares. The recorder runs a TypeScript
+ * program's instrumented sources with their types still in them, which Node
+ * strips by default from 22.18 on
+ * (https://nodejs.org/docs/latest-v22.x/api/typescript.html). `record` refuses
+ * an older one itself (packages/cli/src/node-version.ts). The checkout's
+ * manifests do not carry it: package-lock.json would, and the Nix package pins
+ * a hash of that.
+ */
+const NODE_VERSIONS = "^22.18.0 || >=23.6.0";
+
 const USAGE =
   "usage: node scripts/npm-package.mjs <pack|verify> <dist-dir> [<package-dir>]\n" +
+  "       node scripts/npm-package.mjs order <dist-dir>\n" +
   "       node scripts/npm-package.mjs installable [<package-dir>]";
 
 /**
@@ -274,6 +300,308 @@ function fail(problems) {
   return 1;
 }
 
+/**
+ * The addon a release build writes, and the notices that go with it. The
+ * packaging tests put stand-ins elsewhere (CT_RELEASE_ADDON_DIR): what they
+ * check must not depend on how the checkout's addon was built.
+ */
+const ADDON_DIR =
+  process.env.CT_RELEASE_ADDON_DIR ||
+  path.join(REPO_ROOT, "crates", "recorder_native");
+
+/**
+ * The workspace directories of the release, dependencies before the packages
+ * that need them, so the recorder is last.
+ */
+function releaseWorkspaces() {
+  const byName = new Map();
+  for (const workspace of readManifest(REPO_ROOT).workspaces ?? []) {
+    const dir = path.join(REPO_ROOT, workspace);
+    byName.set(readManifest(dir).name, dir);
+  }
+  const ordered = [];
+  const visit = (dir) => {
+    for (const name of Object.keys(readManifest(dir).dependencies ?? {})) {
+      const needed = byName.get(name);
+      if (needed && !ordered.includes(needed)) visit(needed);
+    }
+    if (!ordered.includes(dir)) ordered.push(dir);
+  };
+  visit(RECORDER_PACKAGE);
+  return ordered;
+}
+
+/**
+ * The version of an outside dependency that package-lock.json holds, which is
+ * the one the tests ran with. The release names exactly it: a customer's npm
+ * has no lock file of ours and takes the newest version a range allows, and
+ * the recorder exchanges syntax trees with `@swc/core`, whose shape changes
+ * between minor versions.
+ */
+function lockedVersion(name) {
+  const lock = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "package-lock.json"), "utf-8"),
+  );
+  const version = lock.packages[`node_modules/${name}`]?.version;
+  if (!version) throw new Error(`package-lock.json holds no ${name}`);
+  return version;
+}
+
+function writeManifest(dir, manifest) {
+  fs.writeFileSync(
+    path.join(dir, "package.json"),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+  );
+}
+
+/** Stage the native addon as this platform's package; its name and version. */
+function stageNative(dir, recorder) {
+  const notices = path.join(ADDON_DIR, "THIRD-PARTY-NOTICES.txt");
+  for (const file of [path.join(ADDON_DIR, "index.node"), notices]) {
+    if (!fs.existsSync(file)) {
+      throw new Error(
+        `${file} is missing: run \`CT_RELEASE_BUILD=1 just build-native\``,
+      );
+    }
+  }
+  const manifest = {
+    name: `@codetracer/recorder-native-${process.platform}-${process.arch}`,
+    version: recorder.version,
+    license: recorder.license,
+    description: `The native addon of @codetracer/cli for ${process.platform} ${process.arch}`,
+    homepage: recorder.homepage,
+    repository: { ...recorder.repository, directory: "crates/recorder_native" },
+    main: "index.node",
+    files: ["index.node", "THIRD-PARTY-NOTICES.txt"],
+    os: [process.platform],
+    cpu: [process.arch],
+    ...(process.platform === "linux" ? { libc: ["glibc"] } : {}),
+    // No `engines`: npm silently leaves out an optional dependency whose
+    // engines do not match, and the recorder would then miss its addon
+    // instead of npm warning about the Node version.
+  };
+  fs.mkdirSync(dir, { recursive: true });
+  for (const name of ["index.node", "THIRD-PARTY-NOTICES.txt"]) {
+    fs.copyFileSync(path.join(ADDON_DIR, name), path.join(dir, name));
+    fs.chmodSync(path.join(dir, name), 0o644);
+  }
+  fs.copyFileSync(path.join(REPO_ROOT, "LICENSE"), path.join(dir, "LICENSE"));
+  writeManifest(dir, manifest);
+  return manifest;
+}
+
+/** Stage every package of the release under `root`, in publishing order. */
+function stageRelease(root) {
+  const workspaces = releaseWorkspaces();
+  const versions = new Map(
+    workspaces.map((dir) => [
+      readManifest(dir).name,
+      readManifest(dir).version,
+    ]),
+  );
+  const recorder = readManifest(RECORDER_PACKAGE);
+  const nativeDir = path.join(root, "native");
+  const native = stageNative(nativeDir, recorder);
+  const staged = [nativeDir];
+  for (const workspace of workspaces) {
+    const dir = path.join(root, path.basename(workspace));
+    const manifest = readManifest(workspace);
+    fs.mkdirSync(dir, { recursive: true });
+    for (const name of [...(manifest.files ?? []), "README.md"]) {
+      const from = path.join(workspace, name);
+      if (fs.existsSync(from)) {
+        fs.cpSync(from, path.join(dir, name), { recursive: true });
+      } else if (name !== "README.md") {
+        throw new Error(`${from} is missing: run \`just build\` first`);
+      }
+    }
+    fs.copyFileSync(path.join(REPO_ROOT, "LICENSE"), path.join(dir, "LICENSE"));
+    manifest.engines = { node: NODE_VERSIONS };
+    delete manifest.devDependencies;
+    delete manifest.scripts;
+    for (const name of Object.keys(manifest.dependencies ?? {})) {
+      manifest.dependencies[name] = versions.get(name) ?? lockedVersion(name);
+    }
+    if (workspace === RECORDER_PACKAGE) {
+      manifest.optionalDependencies = { [native.name]: native.version };
+    }
+    writeManifest(dir, manifest);
+    staged.push(dir);
+  }
+  return staged;
+}
+
+/** Run `use` on the staged release, in a directory removed afterwards. */
+function withStagedRelease(use) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ct-npm-release-"));
+  try {
+    return use(stageRelease(root));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** The files a package of the release may hold. */
+const EXPECTED_FILE =
+  /^(package\.json|LICENSE|README\.md|CHANGELOG\.md|THIRD-PARTY-NOTICES\.txt|index\.node|dist\/.+\.(js|d\.ts))$/;
+
+/** Files the packer never expects under dist/, whatever their extension. */
+const TEST_FILE = /(^|\/)(tests?|fixtures?|__tests__)\/|\.(test|spec)\./;
+
+/**
+ * What must not reach a customer in the package staged in `dir`: a file of a
+ * kind the release does not ship, or a file that names the machine it was
+ * built on (its home, this checkout, the Nix store).
+ */
+function contentProblems(dir, report) {
+  const problems = [];
+  const machine = [os.homedir(), path.dirname(REPO_ROOT), "/nix/store/"];
+  for (const { path: file } of report.files) {
+    if (!EXPECTED_FILE.test(file) || TEST_FILE.test(file)) {
+      problems.push(`${report.name} holds ${file}, which is no release file`);
+    }
+    const bytes = fs.readFileSync(path.join(dir, file));
+    for (const place of machine) {
+      if (bytes.includes(place)) {
+        problems.push(
+          `${report.name}'s ${file} names the building machine (${place})`,
+        );
+      }
+    }
+  }
+  return problems;
+}
+
+/** The newest glibc the Linux addon may need, which the README states. */
+const NEWEST_GLIBC = [2, 34];
+
+/**
+ * Why the staged addon would not work for a customer: Node cannot load it, or
+ * it needs a newer glibc than the README says. Not asked of the tests'
+ * stand-ins.
+ */
+function addonProblems(dir) {
+  if (process.env.CT_RELEASE_ADDON_DIR) return [];
+  const addon = path.join(dir, "index.node");
+  const problems = [];
+  const load = spawnSync(
+    process.execPath,
+    [
+      "-e",
+      "if (typeof require(process.argv[1]).startRecording !== 'function') throw new Error('no startRecording')",
+      addon,
+    ],
+    { encoding: "utf-8" },
+  );
+  if (load.status !== 0) {
+    problems.push(`Node cannot load the addon: ${load.stderr.trim()}`);
+  }
+  if (process.platform === "linux") {
+    const text = fs.readFileSync(addon, "latin1");
+    for (const [, major, minor] of text.matchAll(/GLIBC_(\d+)\.(\d+)/g)) {
+      const newer =
+        Number(major) - NEWEST_GLIBC[0] || Number(minor) - NEWEST_GLIBC[1];
+      if (newer > 0) {
+        problems.push(
+          `the addon needs glibc ${major}.${minor}, the README says ${NEWEST_GLIBC.join(".")}`,
+        );
+        break;
+      }
+    }
+  }
+  return problems;
+}
+
+function removeTarballs(distDir) {
+  fs.mkdirSync(distDir, { recursive: true });
+  for (const stale of tarballs(distDir)) fs.rmSync(path.join(distDir, stale));
+}
+
+function packRelease(distDir) {
+  return withStagedRelease((staged) => {
+    const problems = staged.flatMap((dir) => {
+      const manifest = readManifest(dir);
+      const found = contentProblems(dir, packReport(["--dry-run"], dir));
+      if (manifest.private) found.push(`${manifest.name} is private`);
+      return found;
+    });
+    problems.push(...addonProblems(staged[0]));
+    problems.push(...publishProblems(readManifest(staged.at(-1))));
+    if (problems.length > 0) return fail(problems);
+    removeTarballs(distDir);
+    for (const dir of staged) {
+      const report = packReport(
+        ["--pack-destination", path.resolve(distDir)],
+        dir,
+      );
+      console.log(
+        `[pack] ${path.join(distDir, report.filename)}: ` +
+          `${report.name}@${report.version}, ${report.entryCount} files`,
+      );
+    }
+    return 0;
+  });
+}
+
+function verifyRelease(distDir) {
+  return withStagedRelease((staged) => {
+    const problems = addonProblems(staged[0]);
+    const expected = new Set();
+    for (const dir of staged) {
+      const want = packReport(["--dry-run"], dir);
+      expected.add(want.filename);
+      problems.push(...contentProblems(dir, want));
+      if (dir === staged.at(-1)) {
+        const files = new Set(want.files.map((file) => file.path));
+        problems.push(...publishProblems(readManifest(dir), files));
+      }
+      const tarball = path.join(distDir, want.filename);
+      if (!fs.existsSync(tarball)) {
+        problems.push(
+          `${distDir} holds no ${want.filename}: run \`just build-package npm\` first`,
+        );
+        continue;
+      }
+      const got = packReport(
+        ["--dry-run", path.resolve(tarball)],
+        path.resolve(distDir),
+      );
+      const mismatches = differences(want, got);
+      if (mismatches.length > 0) {
+        problems.push(
+          `${tarball} does not match \`npm pack --dry-run\` of ${want.name}: ` +
+            mismatches.join("; "),
+        );
+      }
+    }
+    for (const other of tarballs(distDir).filter((t) => !expected.has(t))) {
+      problems.push(
+        `${path.join(distDir, other)} is not one of the recorder package's ` +
+          `tarballs (${[...expected].join(", ")})`,
+      );
+    }
+    if (problems.length > 0) return fail(problems);
+    console.log(
+      `[verify] ${distDir} OK: ${expected.size} packages, ${ENTRY_POINT} in ` +
+        [...expected].at(-1),
+    );
+    return 0;
+  });
+}
+
+/** Print the release's packages in `distDir` in publishing order. */
+function order(distDir) {
+  return withStagedRelease((staged) => {
+    for (const dir of staged) {
+      const { filename, name, version } = packReport(["--dry-run"], dir);
+      const tarball = path.resolve(distDir, filename);
+      if (!fs.existsSync(tarball)) return fail([`${tarball} is missing`]);
+      console.log(`${name}@${version}\t${tarball}`);
+    }
+    return 0;
+  });
+}
+
 function pack(distDir, packageDir) {
   const problems = publishProblems(readManifest(packageDir));
   if (problems.length > 0) {
@@ -345,9 +673,23 @@ function verify(distDir, packageDir) {
   return 0;
 }
 
+/**
+ * The first released CodeTracer that opens this recorder's recordings, for
+ * example "26.12.0"; null while there is none. 26.10.1 refuses them
+ * ("unsupported CTFS version"), so a recorder published before that release
+ * would be of no use to a customer, and `installable` refuses it.
+ */
+const OPENED_BY_CODETRACER = null;
+
 function installable(packageDir) {
   const manifest = readManifest(packageDir);
   const problems = installProblems(manifest);
+  if (packageDir === RECORDER_PACKAGE && OPENED_BY_CODETRACER === null) {
+    problems.push(
+      `no released CodeTracer opens ${manifest.name}'s recordings yet ` +
+        `(OPENED_BY_CODETRACER in scripts/npm-package.mjs)`,
+    );
+  }
   if (problems.length > 0) return fail(problems);
   console.log(
     `[installable] ${manifest.name}: no runtime dependency is a private ` +
@@ -357,6 +699,17 @@ function installable(packageDir) {
 }
 
 function main(args) {
+  if (args[0] === "order") {
+    if (args.length !== 2) {
+      console.error(USAGE);
+      return 2;
+    }
+    try {
+      return order(args[1]);
+    } catch (error) {
+      return fail([error instanceof Error ? error.message : String(error)]);
+    }
+  }
   if (args[0] === "installable") {
     if (args.length > 2) {
       console.error(USAGE);
@@ -368,13 +721,16 @@ function main(args) {
       return fail([error instanceof Error ? error.message : String(error)]);
     }
   }
-  const [command, distDir, packageDir = RECORDER_PACKAGE, ...extra] = args;
+  const [command, distDir, packageDir, ...extra] = args;
   if (!["pack", "verify"].includes(command) || !distDir || extra.length > 0) {
     console.error(USAGE);
     return 2;
   }
   const run = command === "pack" ? pack : verify;
   try {
+    if (packageDir === undefined) {
+      return command === "pack" ? packRelease(distDir) : verifyRelease(distDir);
+    }
     return run(distDir, path.resolve(packageDir));
   } catch (error) {
     return fail([error instanceof Error ? error.message : String(error)]);

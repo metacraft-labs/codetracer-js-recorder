@@ -21,6 +21,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRequire } from "node:module";
+import { addonPath } from "./native-addon.js";
 
 const _require = createRequire(__filename);
 
@@ -119,19 +120,6 @@ export function resolveContainerPath(target: string): string {
   }
 
   throw new Error(`no .ct container found under ${resolved}`);
-}
-
-/** Absolute path of the built native addon. */
-export function addonPath(): string {
-  return path.resolve(
-    __dirname,
-    "..",
-    "..",
-    "..",
-    "crates",
-    "recorder_native",
-    "index.node",
-  );
 }
 
 /**
