@@ -14,6 +14,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as module from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -440,6 +441,198 @@ describe("record_directory", () => {
       "Error: no index.js or index.ts found in the directory.",
     );
     expect(listTree(tmp)).toEqual(["app/main.js"]);
+  });
+});
+
+/**
+ * Node >= 22.15 lets the runner hook `import` synchronously. Before that, a
+ * relative name computed at run time can be required but not imported.
+ */
+const HOOKS_IMPORT = "registerHooks" in module;
+
+describe("record_file_modules", () => {
+  /** Steps per base name of the source file they are in. */
+  function stepsByFile(bundle: CtFullBundle): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const event of bundle.events) {
+      if (event.kind !== "step") continue;
+      const name = path.basename(event.path as string);
+      counts[name] = (counts[name] ?? 0) + 1;
+    }
+    return counts;
+  }
+
+  it("records the ES modules a file entry imports by a relative path", async () => {
+    writeTree(tmp, {
+      "tests/main.mjs":
+        'import { x } from "./lib.mjs";\nimport { y } from "../src/deep.mjs";\nconsole.log("sum", x + y);\n',
+      "tests/lib.mjs": "export const x = 40;\n",
+      "src/deep.mjs": "export const y = 2;\n",
+    });
+    const r = await recordIn(["tests/main.mjs", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("sum 42\n");
+    const steps = stepsByFile(decoded(r));
+    expect(Object.keys(steps).sort()).toEqual([
+      "deep.mjs",
+      "lib.mjs",
+      "main.mjs",
+    ]);
+  });
+
+  it("records the CommonJS modules a file entry requires, a cycle and JSON included", async () => {
+    writeTree(tmp, {
+      "main.js":
+        'exports.early = 1;\nconst { x } = require("./lib");\nconst d = require("./data.json");\nconsole.log("sum", x + d.y);\n',
+      "lib.js": 'exports.x = 39 + require("./main.js").early;\n',
+      "data.json": '{"y": 2}\n',
+    });
+    const r = await recordIn(["main.js", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("sum 42\n");
+    const steps = stepsByFile(decoded(r));
+    expect(Object.keys(steps).sort()).toEqual(["lib.js", "main.js"]);
+  });
+
+  it("runs a module required by a name computed at run time from its original place", async () => {
+    writeTree(tmp, {
+      "main.js":
+        'const name = "li" + "b";\nconst { x } = require("./" + name + ".js");\nconsole.log("sum", x + 2);\n',
+      "lib.js": "exports.x = 40;\n",
+    });
+    const r = await recordIn(["main.js", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("sum 42\n");
+  });
+
+  it.skipIf(!HOOKS_IMPORT)(
+    "runs a module imported by a name computed at run time from its original place",
+    async () => {
+      writeTree(tmp, {
+        "main.js":
+          'import("./li" + "b.mjs").then((m) => console.log("sum", m.y + 40));\n',
+        "lib.mjs": "export const y = 2;\n",
+      });
+      const r = await recordIn(["main.js", "-o", "out"]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toContain("sum 42\n");
+    },
+  );
+
+  it("loads a module once, whether a staged or an original module asks for it", async () => {
+    // plugins/p.js is named at run time, so it runs from its original path;
+    // what it requires is the module the entry already has.
+    writeTree(tmp, {
+      "main.js": [
+        'const s = require("./state.js");',
+        'const load = (name) => require("./plugins/" + name + ".js");',
+        'load("p");',
+        'load("absolute");',
+        'console.log("registered", s.list.join(" "));',
+        'load("forget");',
+        'console.log("loaded again", require("./state.js") !== s);',
+        "",
+      ].join("\n"),
+      "state.js": "exports.list = [];\n",
+      "plugins/p.js":
+        'require("../state.js").list.push("p", require("../main.js") === module.parent.exports);\n',
+      "plugins/absolute.js":
+        'require(require("path").join(__dirname, "..", "state.js")).list.push("absolute");\n',
+      // The cache is keyed by path: here, the original one.
+      "plugins/forget.js":
+        'const key = require("path").join(__dirname, "..", "state.js");\nconsole.log("cached", key in require.cache, require.cache[key].exports.list.length);\ndelete require.cache[key];\n',
+    });
+    const r = await recordIn(["main.js", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    const direct = await runCommand(process.execPath, ["main.js"], {
+      cwd: tmp,
+      timeoutMs: 60_000,
+    });
+    expect(direct.stdout).toBe(
+      "registered p true absolute\ncached true 3\nloaded again true\n",
+    );
+    expect(r.stdout.startsWith(direct.stdout), r.stdout).toBe(true);
+  });
+
+  it.skipIf(!HOOKS_IMPORT)(
+    "loads a module once that an ES module imports by a name computed at run time",
+    async () => {
+      writeTree(tmp, {
+        "main.mjs":
+          'import { list } from "./state.mjs";\nimport("./plugins/" + "p" + ".mjs").then(() => console.log("registered", list.length));\n',
+        "state.mjs": "export const list = [];\n",
+        "plugins/p.mjs":
+          'import { list } from "../state.mjs";\nlist.push("p");\n',
+      });
+      const r = await recordIn(["main.mjs", "-o", "out"]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toContain("registered 1\n");
+    },
+  );
+
+  it.skipIf(WINDOWS)(
+    "loads a module once that symlinks name differently",
+    async () => {
+      writeTree(tmp, {
+        "app/main.js":
+          'const s = require("./state.js");\nrequire("./alias.js").list.push("alias");\nrequire("./" + "alias" + ".js").list.push("computed");\nrequire("./far.js");\nconsole.log("registered", s.list.join(" "));\n',
+        "app/state.js": "exports.list = [];\n",
+        "lib/far.js": 'require("./near.js").list.push("far");\n',
+        "lib/near.js": 'module.exports = require("../app/state.js");\n',
+      });
+      fs.symlinkSync("state.js", path.join(tmp, "app", "alias.js"));
+      fs.symlinkSync("../lib/far.js", path.join(tmp, "app", "far.js"));
+      fs.symlinkSync("app/main.js", path.join(tmp, "start.js"));
+      for (const entry of ["app/main.js", "start.js"]) {
+        const r = await recordIn([entry, "-o", "out"]);
+        expect(r.status, r.stderr).toBe(0);
+        expect(r.stdout).toContain("registered alias computed far\n");
+      }
+    },
+  );
+
+  it("loads a file the program wrote after it was staged as it is now", async () => {
+    writeTree(tmp, {
+      "main.js": [
+        'const fs = require("fs");',
+        'const file = require("path").join(process.cwd(), "config.json");',
+        'if (false) require("./config.json");',
+        'fs.writeFileSync(file, JSON.stringify({ v: "new" }));',
+        "fs.utimesSync(file, new Date(), new Date(Date.now() + 5000));",
+        "console.log(require(file).v);",
+        "",
+      ].join("\n"),
+      "config.json": '{"v": "old"}\n',
+    });
+    const r = await recordIn(["main.js", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("new\n");
+  });
+
+  it("loads a module once whose file is dated in the future", async () => {
+    writeTree(tmp, {
+      "main.js":
+        'const s = require("./state.js");\nrequire("./plug" + "in.js");\nconsole.log("registered", s.list.length, require("./data.json") === s.data);\n',
+      "state.js":
+        'exports.list = [];\nexports.data = require("./data.json");\n',
+      "data.json": "{}\n",
+      "plugin.js":
+        'const s = require("./state.js");\ns.list.push(1);\ns.data = require("./data.json");\n',
+    });
+    const later = new Date(Date.now() + 86_400_000);
+    for (const name of ["state.js", "data.json"]) {
+      fs.utimesSync(path.join(tmp, name), later, later);
+    }
+    const r = await recordIn(["main.js", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("registered 1 true\n");
+  });
+
+  it("still fails as node does for a module that does not exist", async () => {
+    writeTree(tmp, { "main.js": 'require("./absent.js");\n' });
+    const r = await recordIn(["main.js", "-o", "out"]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("Cannot find module './absent.js'");
   });
 });
 

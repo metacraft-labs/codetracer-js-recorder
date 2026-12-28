@@ -3,7 +3,8 @@
  *
  * Usage: codetracer-js-recorder record <file> [-o|--out-dir <dir>] [-- app-args...]
  *
- * 1. Instruments the entry file (and directory siblings if entry is a dir).
+ * 1. Instruments the entry file (and directory siblings if entry is a dir,
+ *    or the modules a file entry loads by a relative path).
  * 2. Creates a temp directory with:
  *    - Instrumented source code (and, for a directory entry, the
  *      directory's other files, copied as they are)
@@ -98,6 +99,97 @@ function collectFiles(dir: string, outputDir: string): string[] {
 
   walk(dir);
   return results;
+}
+
+/** A JavaScript or TypeScript source file, by its name. */
+const SOURCE_FILE = /\.[cm]?[jt]sx?$/;
+
+/**
+ * A relative module specifier in a source text: `import … from "./x"`,
+ * `export … from "./x"`, `import "./x"`, `import("./x")`, `require("./x")`.
+ * Matching text, not syntax, can only name a file too many (one mentioned
+ * in a comment), which is then staged and never loaded.
+ */
+const RELATIVE_SPECIFIER =
+  /(?:\bfrom|\bimport|\brequire)\s*\(?\s*(["'`])(\.{1,2}\/[^"'`\n]+)\1/g;
+
+/** The file a relative specifier names, as CommonJS and ES modules look it up. */
+function resolveRelativeModule(from: string, specifier: string): string | null {
+  const target = path.resolve(path.dirname(from), specifier);
+  const candidates = [
+    target,
+    ...[".js", ".json", ".mjs", ".cjs", ".ts"].map((ext) => target + ext),
+    ...["index.js", "index.json"].map((name) => path.join(target, name)),
+  ];
+  for (const candidate of candidates) {
+    if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * A file entry and every module it reaches through relative specifiers,
+ * entry first, in the order they are found.
+ *
+ * The program runs from a staging copy, where a specifier like `./lib.js`
+ * finds only what was staged, so these files are staged beside the entry.
+ * Dependencies in `node_modules` are linked (`linkNodeModules`), not
+ * collected. A specifier computed at run time is not found here; the runner
+ * resolves it against the original location (`resolveFromOriginals`).
+ *
+ * Node knows a module by its real path, so files are collected by theirs: a
+ * module reached through a symlink as well is staged once. When they all lie
+ * in the entry's directory they are named the way the caller named that.
+ */
+function collectModules(entry: string): string[] {
+  const found = [fs.realpathSync(entry)];
+  const seen = new Set(found);
+  for (let i = 0; i < found.length; i++) {
+    const file = found[i];
+    if (!SOURCE_FILE.test(file)) continue;
+    let code: string;
+    try {
+      code = fs.readFileSync(file, "utf-8");
+    } catch {
+      continue; // unreadable: `node` reports it if the program loads it
+    }
+    for (const match of code.matchAll(RELATIVE_SPECIFIER)) {
+      const named = resolveRelativeModule(file, match[2]);
+      const target = named === null ? null : fs.realpathSync(named);
+      if (target === null || seen.has(target)) continue;
+      if (target.split(path.sep).includes("node_modules")) continue;
+      seen.add(target);
+      found.push(target);
+    }
+  }
+  const dir = path.dirname(entry);
+  const inDir = found.map((file) => path.relative(fs.realpathSync(dir), file));
+  return inDir.some((rel) => rel.split(path.sep)[0] === "..")
+    ? found
+    : inDir.map((rel) => path.join(dir, rel));
+}
+
+/**
+ * Give a staged copy the modification time of its source. The runner takes a
+ * source newer than its copy for one the program changed (`staged`), which a
+ * file dated in the future would otherwise always be.
+ */
+function keepFileTime(source: string, copy: string): void {
+  const { atime, mtime } = fs.statSync(source);
+  fs.utimesSync(copy, atime, mtime);
+}
+
+/** The deepest directory that holds all of `files`. */
+function commonDirectory(files: string[]): string {
+  let dir = path.dirname(files[0]);
+  for (const file of files) {
+    while (path.relative(dir, file).split(path.sep)[0] === "..") {
+      dir = path.dirname(dir);
+    }
+  }
+  return dir;
 }
 
 /**
@@ -328,6 +420,9 @@ function generateRunner(opts: {
   addonPath: string;
   manifestPath: string;
   instrumentedEntry: string;
+  /** The staging directory, and the directory it is the copy of. */
+  stagingDir: string;
+  baseDir: string;
   outDir: string;
   program: string;
   appArgs: string[];
@@ -801,6 +896,94 @@ process.on("exit", function() {
   }
 });
 
+// Resolve from the ORIGINAL location what the staging copy does not hold: a
+// specifier computed at run time, or a package only a nested node_modules has.
+// Such a module runs from its own path, uninstrumented. What IT loads must
+// still be the copy wherever there is one: a module loaded once from each
+// place would be two modules, each with its own state.
+var STAGING_DIR = ${esc(fs.realpathSync(opts.stagingDir))};
+var BASE_DIR = ${esc(opts.baseDir)};
+var REAL_BASE_DIR = ${esc(fs.realpathSync(opts.baseDir))};
+(function resolveFromOriginals() {
+  var path = require("path");
+  var url = require("url");
+  var Module = require("module");
+  function inside(dir, file) {
+    var rel = path.relative(dir, file);
+    return rel === "" || rel.split(path.sep)[0] === ".." || path.isAbsolute(rel) ? null : rel;
+  }
+  function original(file) {
+    var rel = inside(STAGING_DIR, file);
+    return rel === null ? null : path.join(BASE_DIR, rel);
+  }
+  // The staged copy of an original file, or null. A file the program changed
+  // after it was staged has none: the copy is not what is there now.
+  function staged(file) {
+    if (typeof file !== "string" || !path.isAbsolute(file)) return null;
+    var rel = inside(REAL_BASE_DIR, file);
+    if (rel === null || rel.split(path.sep).includes("node_modules")) return null;
+    var copy = path.join(STAGING_DIR, rel);
+    var copyStat = fs.statSync(copy, { throwIfNoEntry: false });
+    if (!copyStat || !copyStat.isFile()) return null;
+    var fileStat = fs.statSync(file, { throwIfNoEntry: false });
+    // The copy's time is the source's, rounded to a millisecond.
+    return fileStat && fileStat.mtimeMs > copyStat.mtimeMs + 1 ? null : copy;
+  }
+  function notFound(e) {
+    return e && (e.code === "ERR_MODULE_NOT_FOUND" || e.code === "MODULE_NOT_FOUND");
+  }
+  // require() and require.resolve()
+  var resolveFilename = Module._resolveFilename;
+  Module._resolveFilename = function(request, parent) {
+    var found;
+    try {
+      found = resolveFilename.apply(this, arguments);
+    } catch(e) {
+      var from = notFound(e) && parent && parent.filename ? original(parent.filename) : null;
+      if (from === null) throw e;
+      try { found = Module.createRequire(from).resolve(request); } catch(_) { throw e; }
+    }
+    return staged(found) || found;
+  };
+  // A module that runs from its original path names cache entries by it.
+  function cacheKey(cache, key) {
+    return typeof key !== "string" || key in cache ? key : staged(key) || key;
+  }
+  Module._cache = new Proxy(Module._cache, {
+    get: function(cache, key) { return cache[cacheKey(cache, key)]; },
+    has: function(cache, key) { return cacheKey(cache, key) in cache; },
+    set: function(cache, key, value) { cache[cacheKey(cache, key)] = value; return true; },
+    deleteProperty: function(cache, key) { return delete cache[cacheKey(cache, key)]; },
+    getOwnPropertyDescriptor: function(cache, key) {
+      return Object.getOwnPropertyDescriptor(cache, cacheKey(cache, key));
+    },
+  });
+  // import: only Node >= 22.15 lets a program hook it synchronously. Older
+  // versions fail to import a name computed at run time.
+  if (typeof Module.registerHooks !== "function") return;
+  Module.registerHooks({
+    resolve: function(specifier, context, nextResolve) {
+      if ((context.conditions || []).includes("require")) return nextResolve(specifier, context);
+      var found;
+      try {
+        found = nextResolve(specifier, context);
+      } catch(e) {
+        var parent = notFound(e) && /^file:/.test(context.parentURL || "")
+          ? original(url.fileURLToPath(context.parentURL)) : null;
+        if (parent === null) throw e;
+        try {
+          found = nextResolve(specifier, Object.assign({}, context, { parentURL: url.pathToFileURL(parent).href }));
+        } catch(_) { throw e; }
+      }
+      if (!/^file:/.test(found.url)) return found;
+      var target = new URL(found.url);
+      var copy = staged(url.fileURLToPath(target));
+      if (copy === null) return found;
+      return nextResolve(url.pathToFileURL(copy).href + target.search + target.hash, context);
+    },
+  });
+})();
+
 // Run the instrumented entry file
 require(${esc(opts.instrumentedEntry)});
 `;
@@ -931,9 +1114,11 @@ export function recordCommand(args: string[]): void {
     }
     mainEntry = indexFile!;
   } else {
-    baseDir = path.dirname(entryPath);
-    files = [entryPath];
-    mainEntry = entryPath;
+    // The modules the entry loads by a relative path are staged with it,
+    // each at its place relative to the entry.
+    files = collectModules(entryPath);
+    baseDir = commonDirectory(files);
+    mainEntry = files[0];
   }
 
   // Create temp directory for instrumented output
@@ -942,7 +1127,7 @@ export function recordCommand(args: string[]): void {
   // The instrumented copy runs from `tmpDir`, so give Node's module walk the
   // project's real `node_modules` to find there.  Without this a recorded
   // Express app cannot even `require("express")`.
-  linkNodeModules(tmpDir, baseDir);
+  linkNodeModules(tmpDir, path.dirname(mainEntry));
 
   try {
     // Instrument each file.  For files that look minified, run the
@@ -977,14 +1162,20 @@ export function recordCommand(args: string[]): void {
       // source (the default filter) that --include/--exclude select; any
       // other file (a JSON module, a data file, an excluded source) is
       // copied as it is, whatever glob --include gives.
-      if (
-        isDir &&
-        !(shouldInstrument(relPath) && shouldInstrument(relPath, filterOpts))
-      ) {
+      // A module a file entry loads is instrumented when it is a source the
+      // same options select; the entry itself always is.
+      const instrumented = isDir
+        ? shouldInstrument(relPath) && shouldInstrument(relPath, filterOpts)
+        : file === mainEntry ||
+          (SOURCE_FILE.test(file) &&
+            (filterOpts === undefined ||
+              shouldInstrument(relPath, filterOpts)));
+      if (!instrumented) {
         const plainPath = path.join(tmpDir, relPath);
         try {
           fs.mkdirSync(path.dirname(plainPath), { recursive: true });
           fs.copyFileSync(file, plainPath);
+          keepFileTime(file, plainPath);
         } catch (err) {
           // The walk lists files the program may never open: one this user
           // cannot read, or one deleted since it was listed.  Under `node`
@@ -1086,6 +1277,7 @@ export function recordCommand(args: string[]): void {
         const outFileDir = path.dirname(outFilePath);
         fs.mkdirSync(outFileDir, { recursive: true });
         fs.writeFileSync(outFilePath, result.code);
+        keepFileTime(file, outFilePath);
 
         slices.push(result.manifestSlice);
       } catch (err) {
@@ -1163,6 +1355,8 @@ export function recordCommand(args: string[]): void {
       addonPath,
       manifestPath,
       instrumentedEntry,
+      stagingDir: tmpDir,
+      baseDir,
       outDir: traceOutDir,
       program: path.resolve(mainEntry),
       appArgs,
