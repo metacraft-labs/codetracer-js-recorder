@@ -310,7 +310,7 @@
             # npm dependencies (pre-fetched for offline install)
             npmDeps = pkgs.fetchNpmDeps {
               src = ./.;
-              hash = "sha256-UQHs7E5ZJ2puI2JuU5U+ecXerpK8h4Vc2B246jC2Spw=";
+              hash = "sha256-2JPv9kwTkaouzFlhudTYO1pdRpsegY87fonXEKLMhxY=";
             };
 
             # Rust dependencies for the native addon (vendored from Cargo.lock)
