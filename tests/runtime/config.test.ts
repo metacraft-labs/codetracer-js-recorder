@@ -4,23 +4,21 @@
  *
  * The variables are the ones the README lists under "Environment variables":
  * the output directory, defaulting to
- * `./ct-traces/`; `CODETRACER_JS_RECORDER_DISABLED`, which turns the runtime
+ * `./ct-traces/`; and `CODETRACER_JS_RECORDER_DISABLED`, which turns the runtime
  * into a no-op when it is `true` or `1` (`TRUE` too, as the `record` command
- * reads the value case-insensitively); and comma-separated include and
- * exclude glob lists.
+ * reads the value case-insensitively). Include and exclude glob lists are
+ * CLI fallbacks, parsed by `parseGlobList`; the runtime does not filter.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { readConfig, createRuntime } from "@codetracer/runtime";
+import { parseGlobList, readConfig, createRuntime } from "@codetracer/runtime";
 
 const VARS = [
   "CODETRACER_JS_RECORDER_OUT_DIR",
   "CODETRACER_JS_RECORDER_DISABLED",
-  "CODETRACER_JS_RECORDER_INCLUDE",
-  "CODETRACER_JS_RECORDER_EXCLUDE",
 ] as const;
 
 /** Clear the recorder's variables for each test and restore them after. */
@@ -47,12 +45,10 @@ function isolateEnvironment(): void {
 describe("test_read_config", () => {
   isolateEnvironment();
 
-  it("defaults to ./ct-traces/, recording enabled, no include or exclude patterns", () => {
+  it("defaults to ./ct-traces/ and recording enabled", () => {
     expect(readConfig()).toEqual({
       outDir: "./ct-traces/",
       disabled: false,
-      include: [],
-      exclude: [],
     });
   });
 
@@ -77,12 +73,27 @@ describe("test_read_config", () => {
     },
   );
 
-  it("splits include and exclude lists on commas, trimming and dropping empty entries", () => {
-    process.env.CODETRACER_JS_RECORDER_INCLUDE = " src/**/*.js , ,lib/*.ts,";
-    process.env.CODETRACER_JS_RECORDER_EXCLUDE = "**/*.test.js,, dist/** ";
-    const config = readConfig();
-    expect(config.include).toEqual(["src/**/*.js", "lib/*.ts"]);
-    expect(config.exclude).toEqual(["**/*.test.js", "dist/**"]);
+  it("does not expose include or exclude patterns: the runtime does not filter", () => {
+    expect(readConfig()).not.toHaveProperty("include");
+    expect(readConfig()).not.toHaveProperty("exclude");
+  });
+});
+
+describe("test_parse_glob_list", () => {
+  it("splits on commas, trimming and dropping empty entries", () => {
+    expect(parseGlobList(" src/**/*.js , ,lib/*.ts,")).toEqual([
+      "src/**/*.js",
+      "lib/*.ts",
+    ]);
+    expect(parseGlobList("**/*.test.js,, dist/** ")).toEqual([
+      "**/*.test.js",
+      "dist/**",
+    ]);
+  });
+
+  it("yields no patterns for an unset or empty value", () => {
+    expect(parseGlobList(undefined)).toEqual([]);
+    expect(parseGlobList("")).toEqual([]);
   });
 });
 
