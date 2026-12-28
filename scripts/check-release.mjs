@@ -10,12 +10,18 @@
  * at <version>, and order.tsv must name them in an order in which every
  * package comes after those it needs, the recorder last.
  *
- * Needs only node and tar; installs nothing and runs nothing from the packages.
+ * It reads the tarballs itself and accepts only the plainest form, the one npm
+ * packs these packages in: regular files, each once, all under package/. npm
+ * drops the first folder of a path whatever its name, so an entry like
+ * x/package.json would replace the manifest that was checked; and two readers
+ * can disagree about links, long-name records and damaged headers.
+ *
+ * Needs only node; installs nothing and runs nothing from the packages.
  */
 
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as zlib from "node:zlib";
 
 /** The recorder: uploaded last, so it never lacks what it needs. */
 const RECORDER = "@codetracer/cli";
@@ -35,6 +41,56 @@ const [dist, version] = process.argv.slice(2);
 if (!dist || !/^\d+\.\d+\.\d+$/.test(version ?? "")) {
   console.error("usage: node scripts/check-release.mjs <dist-dir> <version>");
   process.exit(2);
+}
+
+/**
+ * The files of a tarball by path; throws on anything but the plain form. The
+ * layout is POSIX ustar's:
+ * https://pubs.opengroup.org/onlinepubs/9799919799/utilities/pax.html#tag_20_94_13_06
+ */
+function readTarball(file) {
+  const tar = zlib.gunzipSync(fs.readFileSync(file));
+  const files = new Map();
+  let at = 0;
+  for (; at + 512 <= tar.length; ) {
+    const header = tar.subarray(at, at + 512);
+    if (header.every((byte) => byte === 0)) break;
+    const text = (from, size) => {
+      const field = header.subarray(from, from + size);
+      const end = field.indexOf(0);
+      return field.toString("latin1", 0, end === -1 ? size : end);
+    };
+    const octal = (from, size) => {
+      const digits = text(from, size).trim();
+      if (!/^[0-7]+$/.test(digits)) throw new Error("a damaged header");
+      return Number.parseInt(digits, 8);
+    };
+    let sum = 0;
+    header.forEach((byte, i) => (sum += i >= 148 && i < 156 ? 32 : byte));
+    if (sum !== octal(148, 8)) throw new Error("a damaged header");
+    const prefix = text(345, 155);
+    const name = (prefix ? `${prefix}/` : "") + text(0, 100);
+    if (header[156] !== 0x30) {
+      throw new Error(`${JSON.stringify(name)} is no regular file`);
+    }
+    const parts = name.split("/");
+    if (
+      parts.length < 2 ||
+      parts[0] !== "package" ||
+      parts.some((part) => !/^[\w@.+-]+$/.test(part) || /^\.\.?$/.test(part))
+    ) {
+      throw new Error(`${JSON.stringify(name)} is no path under package/`);
+    }
+    if (files.has(name)) throw new Error(`${name} is in it twice`);
+    const size = octal(124, 12);
+    if (at + 512 + size > tar.length) throw new Error(`${name} is cut off`);
+    files.set(name, tar.subarray(at + 512, at + 512 + size));
+    at += 512 + Math.ceil(size / 512) * 512;
+  }
+  if (tar.subarray(at).some((byte) => byte !== 0)) {
+    throw new Error("something after its end");
+  }
+  return files;
 }
 
 const problems = [];
@@ -57,16 +113,19 @@ for (const line of lines) {
   files.add(file);
   let manifest;
   try {
-    manifest = JSON.parse(
-      execFileSync(
-        "tar",
-        ["-xzOf", path.join(dist, file), "package/package.json"],
-        { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] },
-      ),
+    const packed = readTarball(path.join(dist, file)).get(
+      "package/package.json",
     );
+    if (!packed) throw new Error("no package/package.json");
+    manifest = JSON.parse(packed.toString("utf-8"));
   } catch (error) {
-    problems.push(`${file} holds no readable package.json: ${error.message}`);
+    problems.push(`${file} is no plain package: ${error.message}`);
     continue;
+  }
+  // npm takes any of its settings from here, the registry and the tag too.
+  const settings = Object.keys(manifest.publishConfig ?? {});
+  if (settings.some((key) => key !== "access")) {
+    problems.push(`${file} has a publishConfig of ${settings.join(", ")}`);
   }
   if (manifest.name !== name) {
     problems.push(`${file} is ${manifest.name}, order.tsv says ${name}`);

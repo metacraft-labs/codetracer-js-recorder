@@ -25,7 +25,6 @@
  * `scripts/npm-package.mjs`, which packs and verifies the artifact.
  */
 
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -168,6 +167,29 @@ function readTarball(file: string): Map<string, Buffer> {
     if (type === "0" || type === "\0") files.set(entry, Buffer.from(body));
   }
   return files;
+}
+
+/** An entry of a tarball to write: path, contents, type (a file without). */
+type TarEntry = [name: string, body: Buffer, type?: string];
+
+/** A gzipped ustar archive of `entries`, as they are. */
+function tarball(entries: TarEntry[]): Buffer {
+  const blocks = entries.flatMap(([name, body, type = "0"]) => {
+    const header = Buffer.alloc(512);
+    header.write(name, 0, 100, "latin1");
+    header.write("000644 ", 100);
+    header.write("000000 ", 108);
+    header.write("000000 ", 116);
+    header.write(`${body.length.toString(8).padStart(11, "0")} `, 124);
+    header.write("00000000000 ", 136);
+    header.write("        ", 148);
+    header.write(type, 156);
+    header.write("ustar\u000000", 257, "latin1");
+    const sum = header.reduce((total, byte) => total + byte, 0);
+    header.write(`${sum.toString(8).padStart(6, "0")} `, 148);
+    return [header, body, Buffer.alloc((512 - (body.length % 512)) % 512)];
+  });
+  return zlib.gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));
 }
 
 interface Manifest {
@@ -656,77 +678,209 @@ describe("scripts/npm-package.mjs", () => {
   });
 
   it.runIf(process.platform !== "win32")(
-    "uploads in that order, leaves out what is published, and stops at a failure",
+    "stages the release in that order, once, and never publishes it",
     async () => {
-      // An npm that answers `view` with the integrity in $HAVE for the names in it, fails to publish
-      // $BREAK, and hands everything else to the real one.
-      const bin = scratch("fake-npm");
-      const realNpm = findOnPath("npm");
-      fs.writeFileSync(
-        path.join(bin, "npm"),
-        [
-          "#!/bin/sh",
-          // Like a program that reads its standard input to the end.
-          'case "$1" in view|publish) cat >/dev/null;; esac',
-          'if [ "$1" = view ]; then case "$HAVE" in "$2 "*) echo "${HAVE#* }"; exit 0;; esac; exit 1; fi',
-          'if [ "$1" = publish ]; then echo "$2" >> "$LOG"; case "$2" in *"$BREAK"*) exit 1;; esac; exit 0; fi',
-          `exec '${realNpm}' "$@"`,
-          "",
-        ].join("\n"),
-        { mode: 0o755 },
-      );
-      const publish = async (have: string, broken: string) => {
-        const log = path.join(scratch("uploads"), "log");
-        fs.writeFileSync(log, "");
-        const env: NodeJS.ProcessEnv = {
-          ...process.env,
-          PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
-          NODE_AUTH_TOKEN: "none",
-          HAVE: have,
-          BREAK: broken || "nothing",
-          LOG: log,
-        };
-        // So that npm-package.mjs also takes npm from PATH.
-        delete env.npm_execpath;
-        const run = await runCommand(
-          "bash",
-          [path.join(REPO_ROOT, "scripts", "npm-publish.sh"), DIST],
-          { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT_MS },
-        );
-        const uploads = fs.readFileSync(log, "utf-8").trim().split("\n");
-        return { run, uploads: uploads.map((t) => path.basename(t)) };
-      };
       const order = await script("order", DIST);
       expect(order.status, transcript(order)).toBe(0);
-      const orderFile = path.join(DIST, "order.tsv");
-      fs.writeFileSync(orderFile, order.stdout);
-      const all = await publish("", "");
-      expect(all.run.status, transcript(all.run)).toBe(0);
-      expect(all.uploads).toHaveLength(7);
-      expect(all.uploads[6]).toMatch(/^codetracer-cli-/);
-      expect(all.run.stdout).toContain("all 7 packages are on the registry");
-      const stopped = await publish("", "codetracer-runtime-browser");
-      expect(stopped.run.status).not.toBe(0);
-      expect(stopped.uploads.length).toBeLessThan(7);
-      const [name, tarball] = order.stdout
+      const all = order.stdout
+        .trim()
         .split("\n")
-        .find((line) => line.includes("/instrumenter@"))!
-        .split("\t");
-      const integrity = `sha512-${createHash("sha512").update(fs.readFileSync(tarball)).digest("base64")}`;
-      const resumed = await publish(`${name} ${integrity}`, "");
+        .map((line) => {
+          const [spec, tarball] = line.split("\t");
+          const bytes = fs.readFileSync(tarball);
+          const at = spec.lastIndexOf("@");
+          return {
+            ...{ spec, name: spec.slice(0, at), version: spec.slice(at + 1) },
+            file: path.basename(tarball),
+            integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+            shasum: createHash("sha1").update(bytes).digest("hex"),
+          };
+        });
+      const files = all.map((p) => p.file);
+      fs.writeFileSync(path.join(DIST, "order.tsv"), order.stdout);
+
+      /** What the registry holds: published integrity and staged entries. */
+      interface Held {
+        published?: Record<string, string>;
+        staged?: Record<string, string>[];
+      }
+      const bin = scratch("fake-npm");
+      // Answers `stage list` and `stage publish`, logs what is submitted, and
+      // fails on anything else, a plain `npm publish` above all.
+      fs.writeFileSync(
+        path.join(bin, "npm"),
+        `#!${process.execPath}
+const fs = require("node:fs");
+const [a, b, c] = process.argv.slice(2);
+const { log, held, fail } = JSON.parse(process.env.FAKE);
+if (a !== "stage") { fs.appendFileSync(log, "PLAIN " + process.argv.slice(2).join(" ") + "\\n"); process.exit(99); }
+if (b === "list") {
+  if (fail === "list") { console.error("npm error code E401"); process.exit(1); }
+  if (fail === "no list") { console.log("Nothing staged."); process.exit(0); }
+  console.log(JSON.stringify((held[c] || {}).staged || []));
+} else if (b === "publish") {
+  if (!process.argv.includes("--ignore-scripts")) process.exit(98);
+  const file = c.split("/").pop();
+  if (fail && file.startsWith(fail)) { console.error("npm error code E500"); process.exit(1); }
+  fs.appendFileSync(log, file + "\\n");
+  console.log(JSON.stringify({ x: { stageId: "id-of-" + file } }));
+} else process.exit(97);
+`,
+        { mode: 0o755 },
+      );
+      const stage = async (held: Record<string, Held>, fail = "") => {
+        const dir = scratch("stage");
+        const log = path.join(dir, "log");
+        const summary = path.join(dir, "summary");
+        fs.writeFileSync(log, "");
+        fs.writeFileSync(summary, "");
+        const server = http.createServer((request, response) => {
+          const name = decodeURIComponent((request.url ?? "").slice(1));
+          if (fail === "registry") {
+            response.writeHead(503).end();
+            return;
+          }
+          const versions = held[name]?.published;
+          response.writeHead(versions ? 200 : 404);
+          response.end(
+            JSON.stringify({
+              versions: Object.fromEntries(
+                Object.entries(versions ?? {}).map(([v, integrity]) => [
+                  v,
+                  { dist: { integrity } },
+                ]),
+              ),
+            }),
+          );
+        });
+        await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+        try {
+          const run = await runCommand(
+            process.execPath,
+            [path.join(REPO_ROOT, "scripts", "npm-stage.mjs"), DIST],
+            {
+              cwd: REPO_ROOT,
+              env: {
+                ...process.env,
+                PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+                NODE_AUTH_TOKEN: "none",
+                NPM_REGISTRY: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+                GITHUB_STEP_SUMMARY: summary,
+                FAKE: JSON.stringify({ log, held, fail }),
+              },
+              timeoutMs: TIMEOUT_MS,
+            },
+          );
+          const lines = fs.readFileSync(log, "utf-8").split("\n");
+          return {
+            run,
+            submitted: lines.filter((line) => line !== ""),
+            summary: fs.readFileSync(summary, "utf-8"),
+          };
+        } finally {
+          server.close();
+        }
+      };
+      const placeholder = { "0.0.0-stage": "sha512-placeholder" };
+      const entry = (p: (typeof all)[number], shasum = p.shasum) => ({
+        ...{ id: `id-${p.file}`, packageName: p.name, version: p.version },
+        shasum,
+      });
+      /** The registry when each package holds what `what` says of it. */
+      const holding = (
+        what: (p: (typeof all)[number], index: number) => Held | undefined,
+      ): Record<string, Held> =>
+        Object.fromEntries(
+          all.flatMap((p, i) => {
+            const held = what(p, i);
+            return held ? [[p.name, held]] : [];
+          }),
+        );
+
+      // New to npm.
+      const fresh = await stage({});
+      expect(fresh.run.status, transcript(fresh.run)).toBe(0);
+      expect(fresh.submitted).toEqual(files);
+      expect(fresh.submitted[6]).toMatch(/^codetracer-cli-/);
+      // The list to compare with: every name, version and sha512, in order.
+      const rows = fresh.summary.split("\n").filter((l) => /^\| \d/.test(l));
+      expect(rows).toHaveLength(7);
+      all.forEach((p, i) => {
+        expect(rows[i]).toContain(
+          `| ${i + 1} | ${p.name} | ${p.version} | \`${p.integrity}\` | \`${p.shasum}\` | staged, id-of-${p.file} |`,
+        );
+      });
+
+      // Only the placeholder is there: that is not the version.
+      const holder = await stage(holding(() => ({ published: placeholder })));
+      expect(holder.run.status, transcript(holder.run)).toBe(0);
+      expect(holder.submitted).toEqual(files);
+
+      // Stopped after three: those are not staged twice.
+      const resumed = await stage(
+        holding((p, i) =>
+          i < 3 ? { published: placeholder, staged: [entry(p)] } : undefined,
+        ),
+      );
       expect(resumed.run.status, transcript(resumed.run)).toBe(0);
-      expect(resumed.uploads).toHaveLength(6);
-      expect(resumed.uploads.join()).not.toContain("instrumenter");
-      // Published before with other contents: not to be passed over.
-      const other = await publish(`${name} sha512-AAAA`, "");
-      expect(other.run.status).not.toBe(0);
-      expect(other.run.stderr).toContain("published with other contents");
-      // A last line that `read` does not deliver must not go unnoticed.
-      fs.writeFileSync(orderFile, order.stdout.trimEnd());
-      const cut = await publish("", "");
-      expect(cut.run.status, transcript(cut.run)).not.toBe(0);
-      expect(cut.run.stderr).toContain("6 of 7 packages");
-      fs.rmSync(orderFile);
+      expect(resumed.submitted).toEqual(files.slice(3));
+      expect(resumed.summary).toContain(`staged already, id-${files[0]}`);
+
+      // Another version waits: it says nothing about this one.
+      const older = await stage(
+        holding((p) => ({
+          published: placeholder,
+          staged: [{ ...entry(p), version: "0.0.1" }],
+        })),
+      );
+      expect(older.submitted).toEqual(files);
+
+      // Approved in part.
+      const approved = await stage(
+        holding((p, i) =>
+          i < 5
+            ? { published: { ...placeholder, [p.version]: p.integrity } }
+            : { published: placeholder, staged: [entry(p)] },
+        ),
+      );
+      expect(approved.run.status, transcript(approved.run)).toBe(0);
+      expect(approved.submitted).toEqual([]);
+
+      // Nothing at all is staged when one of them must stop the run.
+      const last = all[6];
+      for (const [why, held, fail] of [
+        [
+          "is staged with other contents",
+          { published: placeholder, staged: [entry(last, "0".repeat(40))] },
+          "",
+        ],
+        [
+          "is published with other contents",
+          { published: { [last.version]: "sha512-AAAA" } },
+          "",
+        ],
+        ["is staged already; look at", { published: placeholder }, "list"],
+        ["gave no list; look at", { published: placeholder }, "no list"],
+        ["are published (HTTP 503); look at", {}, "registry"],
+      ] as [string, Held, string][]) {
+        const stopped = await stage({ [last.name]: held }, fail);
+        expect(stopped.run.status, transcript(stopped.run)).toBe(1);
+        expect(stopped.run.stderr).toContain(why);
+        expect(stopped.submitted, why).toEqual([]);
+        expect(stopped.summary).toContain("**Stopped:**");
+      }
+
+      // A submission fails: what follows is not tried, the recorder least.
+      const failed = await stage({}, "codetracer-runtime-browser");
+      expect(failed.run.status).toBe(1);
+      expect(failed.submitted).toEqual(
+        files.slice(
+          0,
+          files.findIndex((file) => file.startsWith("codetracer-runtime-b")),
+        ),
+      );
+      expect(failed.summary.match(/not submitted/g)?.length).toBeGreaterThan(1);
+      fs.rmSync(path.join(DIST, "order.tsv"));
     },
   );
 
@@ -769,18 +923,36 @@ describe("scripts/npm-package.mjs", () => {
         file: string,
         change: (manifest: Record<string, unknown>) => void,
       ): void => {
-        const out = fs.mkdtempSync(path.join(work, "repack-"));
-        const tar = (...args: string[]) => execFileSync("tar", args);
-        tar("-xzf", path.join(dir, file), "-C", out);
-        const at = path.join(out, "package", "package.json");
-        const manifest = JSON.parse(fs.readFileSync(at, "utf-8"));
+        const at = path.join(dir, file);
+        const files = [...readTarball(at)];
+        const own = files.find(([name]) => name === "package/package.json")!;
+        const manifest = JSON.parse(own[1].toString("utf-8"));
         change(manifest);
-        fs.writeFileSync(at, JSON.stringify(manifest));
-        tar("-czf", path.join(dir, file), "-C", out, "package");
+        own[1] = Buffer.from(JSON.stringify(manifest));
+        fs.writeFileSync(at, tarball(files));
       };
       const runtime = lines
         .find((line) => line.startsWith("@codetracer/runtime@"))!
         .split("\t")[1];
+
+      /** Repack `file` in `dir` with one more entry, last or first. */
+      const add = (
+        dir: string,
+        file: string,
+        name: string,
+        type = "0",
+        first = false,
+      ): void => {
+        const at = path.join(dir, file);
+        const files: TarEntry[] = [...readTarball(at)];
+        const body =
+          type === "0" ? '{"name":"@codetracer/evil","version":"6.6.6"}' : "";
+        const extra: TarEntry = [name, Buffer.from(body), type];
+        fs.writeFileSync(
+          at,
+          tarball(first ? [extra, ...files] : [...files, extra]),
+        );
+      };
 
       const real = await check();
       expect(real.status, transcript(real)).toBe(0);
@@ -823,6 +995,44 @@ describe("scripts/npm-package.mjs", () => {
         l[6],
         ...l.slice(0, 6),
       ]);
+      // npm drops the first folder whatever its name, and the last entry wins.
+      for (const [why, name, type] of [
+        [
+          /"x\/package\.json" is no path under package\//,
+          "x/package.json",
+          "0",
+        ],
+        [/"package\.json" is no path under/, "package.json", "0"],
+        [/package\/package\.json is in it twice/, "package/package.json", "0"],
+        [/is no path under package\//, "package/../package.json", "0"],
+        [/is no path under package\//, "package/./package.json", "0"],
+        [/is no path under package\//, "/package/package.json", "0"],
+        [/is no regular file/, "package/package.json", "2"],
+        [/is no regular file/, "package/dist", "5"],
+        [/is no regular file/, "PaxHeader/x", "x"],
+        [/is no regular file/, "././@LongLink", "L"],
+      ] as [RegExp, string, string][]) {
+        await refused(why, (dir) => add(dir, runtime, name, type));
+        await refused(why, (dir) => add(dir, runtime, name, type, true));
+      }
+      await refused(/something after its end/, (dir) => {
+        const at = path.join(dir, runtime);
+        const twice = zlib.gunzipSync(fs.readFileSync(at));
+        fs.writeFileSync(at, zlib.gzipSync(Buffer.concat([twice, twice])));
+      });
+      for (const setting of [
+        { registry: "https://example.org" },
+        { tag: "next" },
+        { access: "public", provenance: false },
+      ]) {
+        await refused(/has a publishConfig of/, (dir) =>
+          edit(dir, runtime, (m) => (m.publishConfig = setting)),
+        );
+      }
+      const access = await check((dir) =>
+        edit(dir, runtime, (m) => (m.publishConfig = { access: "public" })),
+      );
+      expect(access.status, transcript(access)).toBe(0);
       await refused(/stowaway\.tgz is not named/, (dir) =>
         fs.writeFileSync(path.join(dir, "stowaway.tgz"), ""),
       );
@@ -971,7 +1181,7 @@ describe("publish-npm.yml", () => {
     );
     expect(text.match(/secrets\./g)).toHaveLength(1);
     expect(publish).toContain("secrets.NPM_TOKEN");
-    expect(text.match(/npm-publish\.sh/g)).toHaveLength(1);
+    expect(text.match(/scripts\/npm-stage\.mjs/g)).toHaveLength(1);
   });
 
   it("publishes from a v* tag only", () => {
@@ -994,6 +1204,39 @@ describe("publish-npm.yml", () => {
     ].map((part) => publish.indexOf(part));
     expect(order).not.toContain(-1);
     expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+
+  it("publishes nothing itself: a person approves what it stages", () => {
+    const scripts = fs
+      .readdirSync(path.join(REPO_ROOT, "scripts"))
+      .filter((name) => /\.(sh|mjs|js|ts)$/.test(name))
+      .map((name) => path.join("scripts", name));
+    const workflows = fs
+      .readdirSync(path.dirname(PUBLISH_WORKFLOW))
+      .map((name) => path.join(".github", "workflows", name));
+    expect(scripts).toContain(path.join("scripts", "npm-stage.mjs"));
+    let staging = 0;
+    for (const file of ["Justfile", "package.json", ...scripts, ...workflows]) {
+      const code = fs
+        .readFileSync(path.join(REPO_ROOT, file), "utf-8")
+        .split("\n")
+        .filter((line) => !/^\s*(#|\/\/|\/?\*)/.test(line))
+        .join("\n");
+      expect(code, file).not.toMatch(/\bnpm\s+(-\S+\s+)*publish\b/);
+      staging += code.match(/"stage",\s*"publish"/g)?.length ?? 0;
+      const rest = code.replace(/"stage",\s*"publish"/g, "");
+      expect(rest, file).not.toMatch(/["'`]publish["'`]/);
+    }
+    expect(staging).toBe(1);
+  });
+
+  it("stages with an exact npm, there before the token", () => {
+    const publish = job("publish");
+    expect(publish).toMatch(/node-version: '24\.24\.0'/);
+    expect(publish).toContain('"$(npm --version)" == 11.21.3');
+    expect(publish).not.toMatch(/latest|npm (install|i|ci)\b|corepack/);
+    const at = publish.indexOf('"$(npm --version)"');
+    expect(at).toBeLessThan(publish.indexOf("secrets.NPM_TOKEN"));
   });
 
   it("pins GitHub's actions by commit", () => {

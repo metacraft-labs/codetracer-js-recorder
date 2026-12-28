@@ -27,7 +27,7 @@
  *
  * pack   replaces every .tgz in <dist-dir> with the package's tarball, so the
  *        directory holds exactly the artifact .github/workflows/publish-npm.yml
- *        publishes (`npm publish dist/*.tgz`). It refuses a package that npm
+ *        submits. It refuses a package that npm
  *        would not publish as the recorder: a private one, or one without the
  *        `codetracer-js-recorder` bin.
  *

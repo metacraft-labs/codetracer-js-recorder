@@ -1,12 +1,13 @@
 name: publish-npm
 
-# Publishes the JS recorder to npm: `@codetracer/cli`, whose
+# Submits the JS recorder to npm's staging area, from which a person publishes
+# it with a second factor (docs/npm-release.md): `@codetracer/cli`, whose
 # `codetracer-js-recorder` bin is the recorder's entry point, the internal
 # `@codetracer/*` packages it needs, and the native addon of the runner's
 # platform; never the repository root (the private npm workspace root).
 #
 # A `v*` tag or a manual run builds and verifies the packages. Nothing is
-# uploaded before all of these hold:
+# submitted before all of these hold:
 #   * the version asked for is the one the packages carry;
 #   * a released CodeTracer that opens the recordings is named
 #     (OPENED_BY_CODETRACER in scripts/npm-package.mjs) and exists;
@@ -16,8 +17,10 @@ name: publish-npm
 #   * the files are the ones the build job made, and their own manifests name
 #     exactly the release's packages at that version.
 #
-# The secret NPM_TOKEN, an npm token that may publish in the `@codetracer`
-# scope, belongs to the `npm` environment, so only the approved job sees it.
+# The secret NPM_TOKEN belongs to the `npm` environment, so only the approved
+# job sees it. It is made for the day of the release, for the `@codetracer`
+# scope only and without npm's "bypass 2FA": such a token can stage, not
+# publish.
 #
 # GitHub's own actions are pinned by commit: a tag of theirs can be moved.
 #
@@ -161,7 +164,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/check-npm-environment.mjs
 
-  # The one job that sees the npm token. It runs on a machine of GitHub's that
+  # The one job that sees the npm token. It publishes nothing: it stages. It runs on a machine of GitHub's that
   # nothing else has used, with only bash, node and npm, and builds nothing.
   publish:
     needs: [build, released-codetracer, approval-required]
@@ -190,12 +193,25 @@ jobs:
           cd dist
           sha256sum --check --strict SHA256SUMS
 
+      # Staged publishing needs npm 11.15 or newer. This Node brings npm 11.21.3;
+      # another pair, or npm's newest, is not what was tested.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.24.0'
+      - name: Check node and npm
+        run: |
+          set -euo pipefail
+          [[ "$(node --version)" == v24.24.0 && "$(npm --version)" == 11.21.3 ]] || {
+            echo "::error::node $(node --version) and npm $(npm --version), wanted 24.24.0 and 11.21.3"
+            exit 1
+          }
+
       - name: Check the packages
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: node scripts/check-release.mjs dist "$VERSION"
 
-      - name: Publish to npm
+      - name: Stage on npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: bash scripts/npm-publish.sh dist
+        run: node scripts/npm-stage.mjs dist
