@@ -538,7 +538,14 @@ function encodeValue(value, depth, seen, limits) {
           if (value instanceof Date) return { value: value.toISOString(), typeKind: "Raw" };
           if (value instanceof RegExp) return { value: value.toString(), typeKind: "Raw" };
           if (value instanceof Error) return { value: value.message, typeKind: "Error" };
+          // The addon writes an array or an object as the placeholder
+          // "[...]" / "{...}" and drops what is in it
+          // (local_value_to_upstream() in crates/recorder_native/src/lib.rs),
+          // so its contents are encoded only inside a Map or a Set, which the
+          // trace keeps as text. At depth 0 that would be work for nothing at
+          // every step, call and assignment.
           if (Array.isArray(value)) {
+            if (depth === 0) return { value: [], typeKind: "Seq" };
             var total = value.length;
             var limit = takeNodes(total, limits);
             var elements = [];
@@ -575,6 +582,7 @@ function encodeValue(value, depth, seen, limits) {
             return { value: setElements, typeKind: "Set" };
           }
           // Plain object
+          if (depth === 0) return { value: { fields: [] }, typeKind: "Struct" };
           var keys;
           try { keys = Object.keys(value); } catch(e) { return { value: "[object]", typeKind: "Raw" }; }
           var objTotal = keys.length;

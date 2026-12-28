@@ -929,7 +929,8 @@ describe("test_number_classification", () => {
 
   it("records -0 when a getter in the same value flushes the buffer", () => {
     // End to end through the generated runner (what `record` runs). The
-    // step on `return 1` encodes z (-0), then o, whose getter runs
+    // step on `return 1` encodes z (-0), then o, whose getter (of an object
+    // in a Map: only there are an object's fields read) runs
     // instrumented code that fills the 4096-event buffer before that step
     // is pushed. Nothing after it encodes another -0 (the function returns
     // 1), so only the push site can keep the sign of z.
@@ -937,7 +938,7 @@ describe("test_number_classification", () => {
 function spin(n) { let s = 0; for (let i = 0; i < n; i++) { s += i; } return s; }
 function probe() {
   const z = -0;
-  const o = { get g() { spin(3000); return 1; } };
+  const o = new Map([["o", { get g() { spin(3000); return 1; } }]]);
   return 1;
 }
 probe();

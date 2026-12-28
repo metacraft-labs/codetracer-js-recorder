@@ -898,6 +898,36 @@ describe("record_step_locals_budget", () => {
   });
 });
 
+describe("record_objects_and_arrays", () => {
+  it("does not read into them, which would run the program's getters", async () => {
+    // The trace keeps no contents of an object or an array, so nothing may
+    // read them: a getter would run program code the program did not run,
+    // and record its steps.
+    writeTree(tmp, {
+      "getter.js": [
+        "let reads = 0;",
+        "const o = { get g() { reads += 1; return 1; } };",
+        "function use(x) { const list = [x]; return list; }",
+        "use(o);",
+        "console.log(reads);",
+        "",
+      ].join("\n"),
+    });
+    const r = await recordIn(["getter.js", "-o", "out"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/^0\n/);
+    const { events } = decoded(r);
+    const shown = events.flatMap((e) =>
+      e.kind === "step"
+        ? e.vars.filter((v) => v.varname === "o" || v.varname === "list")
+        : [],
+    );
+    expect(new Set(shown.map((v) => v.value.r))).toEqual(
+      new Set(["{...}", "[...]"]),
+    );
+  });
+});
+
 describe("record_step_locals_nodes", () => {
   it("cuts a tree in scope to the step's node budget", async () => {
     // Sets: the addon flattens an array or an object to a placeholder.
