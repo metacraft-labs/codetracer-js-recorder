@@ -80,17 +80,40 @@ export type StepLocalsMap = Map<object, string[]>;
  */
 class FrameScope {
   private readonly blocks: string[][] = [[]];
+  /**
+   * Per block, the names its own `let`, `const`, `using` and `class`
+   * declarations bind. From the start of the block such a name denotes the
+   * block's own binding, in its temporal dead zone until the declaration,
+   * so the same name of an outer block is hidden for the whole block: it
+   * is named again, as the block's binding, once the block declares it.
+   */
+  private readonly pending: Set<string>[] = [new Set()];
 
   /** Enter a nested block scope (`{ … }`, loop head, `catch`, `switch`). */
   pushBlock(): void {
     this.blocks.push([]);
+    this.pending.push(new Set());
   }
 
   /** Leave the innermost block scope, dropping its `let`/`const` binders. */
   popBlock(): void {
     // Never pop the function scope itself — an unbalanced pop would
     // silently leak bindings between sibling blocks.
-    if (this.blocks.length > 1) this.blocks.pop();
+    if (this.blocks.length > 1) {
+      this.blocks.pop();
+      this.pending.pop();
+    }
+  }
+
+  /**
+   * Mark `names` as bound by the innermost block from its start (see
+   * `pending`): a step before a declaration must not read the outer
+   * binding of the same name, because the identifier already resolves to
+   * the block's own one and reading it throws a ReferenceError.
+   */
+  hideUntilDeclared(names: Iterable<string>): void {
+    const own = this.pending[this.pending.length - 1];
+    for (const name of names) own.add(name);
   }
 
   /**
@@ -131,15 +154,51 @@ class FrameScope {
   visible(): string[] {
     const seen = new Set<string>();
     const out: string[] = [];
-    for (const block of this.blocks) {
-      for (const name of block) {
+    for (let b = 0; b < this.blocks.length; b++) {
+      for (const name of this.blocks[b]) {
         if (seen.has(name)) continue;
+        if (this.hiddenAbove(b, name)) continue;
         seen.add(name);
         out.push(name);
       }
     }
     return out;
   }
+
+  /** Whether a block inside block `b` binds `name` of its own. */
+  private hiddenAbove(b: number, name: string): boolean {
+    for (let k = b + 1; k < this.pending.length; k++) {
+      if (this.pending[k].has(name)) return true;
+    }
+    return false;
+  }
+}
+
+/**
+ * The names the `let`, `const`, `using` and `class` declarations among
+ * `stmts` bind in the block that holds them: what
+ * {@link FrameScope.hideUntilDeclared} needs.
+ */
+function lexicallyDeclaredNames(stmts: unknown[]): string[] {
+  const out: string[] = [];
+  for (const stmt of stmts) {
+    if (!stmt || typeof stmt !== "object") continue;
+    const node = stmt as Node;
+    if (node.declare === true) continue;
+    if (node.type === "VariableDeclaration" && node.kind !== "var") {
+      for (const decl of (node.declarations as Node[] | undefined) ?? []) {
+        collectBindingNames(decl.id, out);
+      }
+    } else if (node.type === "UsingDeclaration") {
+      for (const decl of (node.decls as Node[] | undefined) ?? []) {
+        collectBindingNames(decl.id, out);
+      }
+    } else if (node.type === "ClassDeclaration") {
+      const id = node.identifier as { value?: string } | undefined;
+      if (id?.value) out.push(id.value);
+    }
+  }
+  return out;
 }
 
 /**
@@ -447,6 +506,11 @@ function walkStatement(
       // case is visible (in TDZ) in the following cases.
       frame.pushBlock();
       const cases = (node.cases as Node[] | undefined) ?? [];
+      frame.hideUntilDeclared(
+        lexicallyDeclaredNames(
+          cases.flatMap((c) => (c.consequent as unknown[] | undefined) ?? []),
+        ),
+      );
       for (const c of cases) {
         if (c.test) walkExpression(c.test, map);
         const consequent = (c.consequent as unknown[] | undefined) ?? [];
@@ -565,6 +629,7 @@ function walkBlockStatements(
   if (!block || typeof block !== "object") return;
   const stmts = ((block as Node).stmts as unknown[] | undefined) ?? [];
   if (ownScope) frame.pushBlock();
+  frame.hideUntilDeclared(lexicallyDeclaredNames(stmts));
   for (const stmt of stmts) {
     record(stmt, frame, map);
     walkStatement(stmt, frame, map);

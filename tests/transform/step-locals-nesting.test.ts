@@ -422,6 +422,142 @@ describe("which names a step may capture", () => {
     expect(capturedAt(source, "use(x);")).toEqual(["x"]);
   });
 
+  // A block's own `let`, `const` or `class` binds its name from the start
+  // of the block, in its temporal dead zone: a step before the declaration
+  // that named the outer binding of that name would read the inner one and
+  // throw, so it names neither.
+  const SHADOWED_AHEAD: [string, string, string, string[]][] = [
+    [
+      "a let in a plain block",
+      `function f() {
+  let x = 1;
+  {
+    use(0);
+    let x = 2;
+    use(x);
+  }
+  return x;
+}
+function use() {}
+f();
+`,
+      "use(0);",
+      [],
+    ],
+    [
+      "a const in an if branch",
+      `function f(x) {
+  if (x) {
+    use(1);
+    const x = 3;
+    use(x);
+  }
+  return x;
+}
+function use() {}
+f(1);
+`,
+      "use(1);",
+      [],
+    ],
+    [
+      "a class in a loop body",
+      `function f() {
+  let C = 0;
+  for (let i = 0; i < 2; i++) {
+    use(i);
+    class C {}
+    use(C);
+  }
+  return C;
+}
+function use() {}
+f();
+`,
+      "use(i);",
+      ["i"],
+    ],
+    [
+      "a let in a later case of a switch",
+      `function f(k) {
+  let v = k;
+  switch (k) {
+    case 1:
+      use(k);
+      break;
+    case 2:
+      let v = 2;
+      use(v);
+  }
+  return v;
+}
+function use() {}
+f(1);
+f(2);
+`,
+      "use(k);",
+      ["k"],
+    ],
+    [
+      "a let in a catch block",
+      `function f() {
+  let m = 1;
+  try {
+    throw 0;
+  } catch (e) {
+    use(e);
+    let m = 2;
+    use(m);
+  }
+  return m;
+}
+function use() {}
+f();
+`,
+      "use(e);",
+      ["e"],
+    ],
+  ];
+  for (const [what, source, marker, names] of SHADOWED_AHEAD) {
+    it(`does not name an outer binding ahead of ${what} that shadows it`, () => {
+      expect(capturedAt(source, marker)).toEqual(names);
+      const { code } = instrument(source, { filename: "test.js" });
+      expect(() => runInstrumented(code)).not.toThrow();
+    });
+  }
+
+  it("does not name an outer binding ahead of a using declaration that shadows it", () => {
+    // The JavaScript parser does not take `using`, TypeScript does; Node 22
+    // cannot run it, so only the captured names are checked.
+    const source = `function f(r) {
+  {
+    use(1);
+    using r = open();
+    use(r);
+  }
+  return r;
+}
+`;
+    expect(capturedAt(source, "use(1);", "test.ts")).toEqual([]);
+    expect(capturedAt(source, "return r;", "test.ts")).toEqual(["r"]);
+  });
+
+  it("names the outer binding again after the block that shadowed it", () => {
+    const source = `function f() {
+  let x = 1;
+  let C = 0;
+  {
+    let x = 2;
+    class C {}
+    use(x, C);
+  }
+  return [x, C];
+}
+`;
+    expect(capturedAt(source, "use(x, C);")).toEqual(["x"]);
+    expect(capturedAt(source, "return [x, C];")).toEqual(["x", "C"]);
+  });
+
   it("captures an object pattern's rest binding", () => {
     const source = `function f(obj) {
   const { a, ...others } = obj;
