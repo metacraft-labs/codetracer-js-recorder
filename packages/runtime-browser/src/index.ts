@@ -597,7 +597,7 @@ export interface CtBrowserRuntime {
    * browser recording therefore still arrive via the `write` /
    * assignment path, exactly as before M37.
    */
-  step(siteId: number, locals?: readonly unknown[]): void;
+  step(siteId: number, locals?: readonly unknown[], unavailable?: number): void;
   enter(fnId: number, argsLike: IArguments | unknown[]): void;
   ret(fnId: number, value?: unknown): unknown;
   /**
@@ -843,7 +843,11 @@ export function createBrowserRuntime(
   }
 
   const runtime: CtBrowserRuntime = {
-    step(siteId: number, _locals?: readonly unknown[]): void {
+    step(
+      siteId: number,
+      _locals?: readonly unknown[],
+      _unavailable?: number,
+    ): void {
       // See CtBrowserRuntime.step — the locals array is deliberately
       // dropped rather than silently reshaped into a message the daemon
       // does not understand.

@@ -70,6 +70,131 @@ type Node = Record<string, unknown> & { type: string };
 export type StepLocalsMap = Map<object, string[]>;
 
 /**
+ * The names a loop's header step passes the values of: the loop head's own
+ * variables (the `let`/`const`/`var` of a `for` head, the binding of a
+ * `for…of`/`for…in`) and every name its test or update assigns (`i++`,
+ * `x = next()`, destructuring targets). These are what can have changed at
+ * the header since the body's last step without a write the body's steps
+ * see. The header step marks the other visible locals as not available
+ * rather than encoding them every round: their values are on the body's
+ * steps, and the State panel shows a step's own values only, so a local
+ * the step does not pass is never shown with an old value.
+ */
+export function loopHeadNames(loop: unknown): Set<string> {
+  const out = new Set<string>();
+  if (!loop || typeof loop !== "object") return out;
+  const node = loop as Node;
+  const declared = (decl: unknown): void => {
+    const d = decl as Node | undefined;
+    if (!d || typeof d !== "object") return;
+    if (d.type === "VariableDeclaration") {
+      for (const x of (d.declarations as Node[] | undefined) ?? []) {
+        for (const n of collectBindingNames(x.id)) out.add(n);
+      }
+    } else if (d.type === "UsingDeclaration") {
+      for (const x of (d.decls as Node[] | undefined) ?? []) {
+        for (const n of collectBindingNames(x.id)) out.add(n);
+      }
+    } else {
+      // `for (x of …)`, `for ([a, b] of …)`: an assignment target.
+      for (const n of assignedNames(d)) out.add(n);
+    }
+  };
+  switch (node.type) {
+    case "ForStatement":
+      declared(node.init);
+      if ((node.init as Node | undefined)?.type !== "VariableDeclaration") {
+        for (const n of assignedIn(node.init)) out.add(n);
+      }
+      for (const n of assignedIn(node.test)) out.add(n);
+      for (const n of assignedIn(node.update)) out.add(n);
+      break;
+    case "WhileStatement":
+    case "DoWhileStatement":
+      for (const n of assignedIn(node.test)) out.add(n);
+      break;
+    case "ForOfStatement":
+    case "ForInStatement":
+      declared(node.left);
+      break;
+    default:
+      break;
+  }
+  return out;
+}
+
+/** The identifiers an assignment target names (`x`, `[a, { b }]`). */
+function assignedNames(target: unknown): string[] {
+  const t = target as Node | undefined;
+  if (!t || typeof t !== "object") return [];
+  // SWC spells a plain assignment target as a BindingIdentifier or an
+  // Identifier, a destructuring one as a pattern; a member target (`o.p`)
+  // binds no name.
+  if (t.type === "BindingIdentifier") {
+    const v = (t as { value?: unknown }).value;
+    return typeof v === "string" ? [v] : [];
+  }
+  return collectBindingNames(t);
+}
+
+/**
+ * The names assignments and updates in `expr` write, not descending into
+ * nested functions (their writes are their own frame's).
+ */
+function assignedIn(expr: unknown): string[] {
+  const out: string[] = [];
+  const visit = (n: unknown): void => {
+    if (!n || typeof n !== "object") return;
+    if (Array.isArray(n)) {
+      for (const x of n) visit(x);
+      return;
+    }
+    const node = n as Node;
+    switch (node.type) {
+      case "FunctionExpression":
+      case "ArrowFunctionExpression":
+      case "ClassExpression":
+      // An object literal's methods and accessors are functions too.
+      case "MethodProperty":
+      case "GetterProperty":
+      case "SetterProperty":
+        return;
+      case "AssignmentExpression":
+        out.push(...assignedNames(node.left));
+        break;
+      case "UpdateExpression":
+        out.push(...assignedNames(node.argument));
+        break;
+      default:
+        break;
+    }
+    for (const k of Object.keys(node)) {
+      if (k === "span" || k === "type") continue;
+      visit(node[k]);
+    }
+  };
+  visit(expr);
+  return out;
+}
+
+const forHeaderKeys = new WeakMap<object, object>();
+
+/**
+ * The key of the header step of a `for` loop that has neither a test nor
+ * an update. Such a loop has no head expression evaluated on every
+ * iteration, so the visitor adds one, a step of its own: this key, one per
+ * loop node, stands for it in the StepLocalsMap.
+ */
+export function forHeaderKey(loop: object): object {
+  let key = forHeaderKeys.get(loop);
+  if (!key) {
+    key = {};
+    forHeaderKeys.set(loop, key);
+  }
+  return key;
+}
+
+/**
  * A single function frame's scope chain.
  *
  * `blocks[0]` is the function scope itself (parameters and hoisted
@@ -493,10 +618,20 @@ function walkStatement(
       return;
     }
 
+    // headerSiteNote: a loop's header step runs on every round, so from
+    // the second round on a `var` the body declares has a value there. It
+    // is hoisted to the function and has no dead zone, so the header step
+    // can name it (undefined before its first write). The body's own
+    // `let`/`const` are gone by then (their block is popped); the head's
+    // stay.
     case "WhileStatement":
     case "DoWhileStatement":
+      // The test is a step site of its own, evaluated each iteration. It
+      // is recorded after the body is walked, so that it names the `var`s
+      // the body declares too (see headerSiteNote above).
       walkExpression(node.test, map);
       walkBranch(node.body, frame, map);
+      record(node.test, frame, map);
       return;
 
     case "ForStatement": {
@@ -514,9 +649,18 @@ function walkStatement(
           walkExpression(init, map);
         }
       }
+      // The test is a step site of its own, evaluated each iteration with
+      // the head's binders in scope; the update is one only when there is
+      // no test (one header step per round, see the visitor).
       if (node.test) walkExpression(node.test, map);
       if (node.update) walkExpression(node.update, map);
       walkBranch(node.body, frame, map);
+      // Recorded after the body (see headerSiteNote above). A loop with
+      // neither a test nor an update gets a header step of its own between
+      // iterations, keyed by forHeaderKey (see the visitor).
+      if (node.test) record(node.test, frame, map);
+      else if (node.update) record(node.update, frame, map);
+      else record(forHeaderKey(node), frame, map);
       frame.popBlock();
       return;
     }
@@ -528,8 +672,16 @@ function walkStatement(
       const left = node.left as Node | undefined;
       if (left?.type === "VariableDeclaration") {
         declareVariableDeclaration(left, frame);
+      } else if (left?.type === "UsingDeclaration") {
+        // `for (using x of …)`: declared as a statement (it has no
+        // initialiser).
+        walkStatement(left, frame, map);
       }
+      // The iteration head is a step site at the start of every
+      // iteration, after the binder has its value; recorded after the body
+      // (see headerSiteNote above).
       walkBranch(node.body, frame, map);
+      record(left, frame, map);
       frame.popBlock();
       return;
     }

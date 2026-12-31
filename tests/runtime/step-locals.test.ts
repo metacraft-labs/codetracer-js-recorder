@@ -172,3 +172,32 @@ describe("test_step_locals_node_budget", () => {
     expect(batch.values[1].assignmentValue!.value).toHaveLength(10);
   });
 });
+
+// =============================================
+// a step that does not pass every local (loop headers)
+// =============================================
+describe("a step that does not pass every local", () => {
+  it("carries the values it passes and the count of the others, which the recorder marks not available", () => {
+    const batch = recordSteps((rt) => {
+      rt.step(1, [7], 2);
+      rt.step(2, [], 3);
+      rt.step(3, [8]);
+    });
+    expect(batch.values).toEqual([
+      {
+        eventIndex: 0,
+        locals: [{ value: 7, typeKind: "Int" }],
+        unavailable: 2,
+      },
+      { eventIndex: 1, locals: [], unavailable: 3 },
+      { eventIndex: 2, locals: [{ value: 8, typeKind: "Int" }] },
+    ]);
+  });
+
+  it("a count of zero is a step like any other", () => {
+    const batch = recordSteps((rt) => rt.step(1, [7], 0));
+    expect(batch.values).toEqual([
+      { eventIndex: 0, locals: [{ value: 7, typeKind: "Int" }] },
+    ]);
+  });
+});

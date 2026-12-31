@@ -249,7 +249,17 @@ struct ValueEntry {
     /// aligned with the step site's `vars` list in the manifest.
     #[serde(default)]
     locals: Option<Vec<EncodedValue>>,
+    /// The number of the step site's `vars` after `locals` that the step
+    /// does not pass (a loop header passes only what its head can have
+    /// changed). Each is recorded as `[not available]`, so a reader never
+    /// takes the value of an earlier step for the current one.
+    #[serde(default)]
+    unavailable: Option<usize>,
 }
+
+/// What a step records for a local it does not pass: see
+/// `ValueEntry::unavailable`.
+const NOT_AVAILABLE: &str = "[not available]";
 
 /// A write entry deserialized from the JS side (console output).
 #[derive(Debug, Clone, Deserialize)]
@@ -1641,12 +1651,42 @@ pub fn append_events(
                 if site.vars.is_empty() {
                     continue;
                 }
-                let Some(locals) = value_map.get(&i).and_then(|e| e.locals.as_ref()) else {
+                let Some(entry) = value_map.get(&i) else {
                     continue;
                 };
+                let locals: &[EncodedValue] = entry.locals.as_deref().unwrap_or(&[]);
+                let unavailable = entry.unavailable.unwrap_or(0);
+                if locals.is_empty() && unavailable == 0 {
+                    continue;
+                }
 
                 let mut pending_events: Vec<TraceEvent> = Vec::new();
-                let mut values: Vec<FullValueRecord> = Vec::with_capacity(locals.len());
+                let mut values: Vec<FullValueRecord> = Vec::with_capacity(locals.len() + unavailable);
+                let raw_type_id = if unavailable > 0 {
+                    let (type_id, type_event) = state.type_registry.get_or_register(TypeKind::Raw);
+                    if let Some(te) = type_event {
+                        pending_events.push(te);
+                    }
+                    type_id
+                } else {
+                    0
+                };
+                for name in site.vars.iter().skip(locals.len()).take(unavailable) {
+                    let (variable_id, var_event) = state.var_name_registry.get_or_register(name);
+                    if let Some(ve) = var_event {
+                        pending_events.push(ve);
+                    }
+                    let type_id = raw_type_id;
+                    values.push(FullValueRecord {
+                        variable_id,
+                        value: ValueRecord::Raw {
+                            r: NOT_AVAILABLE.to_string(),
+                            type_id,
+                        },
+                    });
+                }
+                // The passed values first, in the site's order.
+                let markers = values.len();
                 for (name, encoded) in site.vars.iter().zip(locals.iter()) {
                     let (variable_id, var_event) = state.var_name_registry.get_or_register(name);
                     if let Some(ve) = var_event {
@@ -1660,6 +1700,7 @@ pub fn append_events(
                     values.push(FullValueRecord { variable_id, value });
                 }
                 state.events.extend(pending_events);
+                values.rotate_left(markers);
                 for value in values {
                     state.events.push(TraceEvent::Value(value));
                 }

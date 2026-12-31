@@ -26,7 +26,11 @@ import type {
 import { ManifestBuilder } from "./manifest.js";
 import type { SourceMapResolver } from "./sourcemap.js";
 import type { StepLocalsMap } from "./scopes.js";
-import { collectBindingNames } from "./scopes.js";
+import {
+  collectBindingNames,
+  forHeaderKey,
+  loopHeadNames,
+} from "./scopes.js";
 
 // ---------- helpers for building AST nodes ----------
 
@@ -1399,7 +1403,9 @@ function transformStatement(stmt: Statement, ctx: TransformContext): void {
     case "WhileStatement":
     case "DoWhileStatement": {
       const ws = stmt as unknown as { test: Expression; body: Statement };
+      const head = loopHeadNames(stmt);
       transformExpression(ws.test, ctx);
+      ws.test = withHeaderStep(ws.test, ws.test, head, ctx);
       ws.body = ensureBlock(ws.body);
       transformBlockBody((ws.body as BlockStatement).stmts, ctx);
       break;
@@ -1413,6 +1419,7 @@ function transformStatement(stmt: Statement, ctx: TransformContext): void {
         update?: Expression;
         body: Statement;
       };
+      const head = loopHeadNames(stmt);
       if (fs.init) {
         if ((fs.init as { type: string }).type === "VariableDeclaration") {
           const vd = fs.init as { declarations: Array<{ init?: Expression }> };
@@ -1423,18 +1430,54 @@ function transformStatement(stmt: Statement, ctx: TransformContext): void {
           transformExpression(fs.init as Expression, ctx);
         }
       }
-      if (fs.test) transformExpression(fs.test, ctx);
-      if (fs.update) transformExpression(fs.update, ctx);
+      if (fs.test) {
+        transformExpression(fs.test, ctx);
+        fs.test = withHeaderStep(fs.test, fs.test, head, ctx);
+      }
+      if (fs.update) {
+        transformExpression(fs.update, ctx);
+        // One header step per round: on the test, where the loop's
+        // variables already hold the coming round's values, and on the
+        // update only when there is no test. The two would be steps on
+        // one line in nearly every loop, which a line-granular Step Over
+        // takes as one stop, and each step costs time and trace size.
+        if (!fs.test) {
+          fs.update = withHeaderStep(fs.update, fs.update, head, ctx);
+        }
+      }
+      if (!fs.test && !fs.update) {
+        // `for (init;;)` evaluates nothing in its head between iterations,
+        // so the update it lacks becomes the header step: at the `for`, on
+        // every iteration after the first (the statement step precedes the
+        // first), and where a `continue` goes.
+        fs.update = mkHeaderStepCall(stmt, head, ctx, forHeaderKey(stmt));
+      }
       fs.body = ensureBlock(fs.body);
       transformBlockBody((fs.body as BlockStatement).stmts, ctx);
       break;
     }
     case "ForInStatement":
     case "ForOfStatement": {
-      const fis = stmt as unknown as { right: Expression; body: Statement };
+      const fis = stmt as unknown as {
+        left: unknown;
+        right: Expression;
+        body: Statement;
+      };
+      const head = loopHeadNames(stmt);
       transformExpression(fis.right, ctx);
-      fis.body = ensureBlock(fis.body);
-      transformBlockBody((fis.body as BlockStatement).stmts, ctx);
+      const body = ensureBlock(fis.body);
+      transformBlockBody(body.stmts, ctx);
+      // The iteration head: a step on the `for (… of/in …)` binding at the
+      // start of every iteration, after the binding has its value (see
+      // withHeaderStep). It stands in a block of its own around the body,
+      // not inside the body's block: the body may declare a `let`, `const`
+      // or `class` of a name the step reads from the head, and inside the
+      // body's block the step would read that one in its temporal dead
+      // zone and throw.
+      fis.body = mkBlock([
+        mkExprStmt(mkHeaderStepCall(fis.left, head, ctx)),
+        body,
+      ]);
       break;
     }
     case "SwitchStatement": {
@@ -1494,6 +1537,73 @@ function transformStatement(stmt: Statement, ctx: TransformContext): void {
       // EmptyStatement, DebuggerStatement, BreakStatement, ContinueStatement, TS declarations
       break;
   }
+}
+
+/**
+ * `(__ct.step(siteId), expr)`: `expr`, a loop's test or update, preceded by
+ * a step at `site`'s position each time it is evaluated.
+ *
+ * A loop header is a line the program executes on every iteration, and a
+ * debugger stops on it: V8 pauses at a `for` loop's update and at its
+ * condition on each iteration, and at a `while` or `do…while` condition,
+ * as Python's tracer reports the `for`/`while` line each time round. With
+ * only the statement step before the loop, the header is a step once, so
+ * the iterations of a one-line body are consecutive steps on the same
+ * line, which a line-granularity Step Over takes as one line: it could not
+ * step from one iteration to the next. The value of `expr` is the value of
+ * the sequence, so the loop runs as written. The step's locals are those
+ * visible in the loop head (the loop's own bindings included), as the
+ * scope analysis records them for `site`.
+ */
+function withHeaderStep(
+  expr: Expression,
+  site: unknown,
+  head: Set<string>,
+  ctx: TransformContext,
+): Expression {
+  return mkSequence([mkHeaderStepCall(site, head, ctx), expr]);
+}
+
+/**
+ * The step call of a loop header at `site`'s position, over the locals the
+ * scope analysis recorded for `localsKey`.
+ *
+ * A header step runs every round, and encoding every visible local each
+ * time is most of what the step costs. It passes the values of the
+ * loop's `head` names only (see loopHeadNames), and the number of the
+ * other locals: `__ct.step(siteId, [head…], k)`. The site lists the head
+ * names first and then the k others, which the runtime records as not
+ * available (a `[not available]` marker); their values are on the body's
+ * steps. A runtime that predates the count ignores it, and the recorder
+ * pairs a site's names with the values it gets, so the k names are then
+ * absent at that step: never shown with a value that is not current.
+ */
+function mkHeaderStepCall(
+  site: unknown,
+  head: Set<string>,
+  ctx: TransformContext,
+  localsKey: unknown = site,
+): Expression {
+  const span = (site as { span: Span }).span;
+  const resolved = resolveSpan(span.start, ctx);
+  const all = stepLocalsFor(localsKey, ctx);
+  const passed = all.filter((n) => head.has(n));
+  const others = all.filter((n) => !head.has(n));
+  const siteId = ctx.manifest.addStepSite(
+    resolved.pathIndex,
+    resolved.line,
+    resolved.col,
+    [...passed, ...others],
+  );
+  if (others.length === 0) {
+    return (mkStepCall(siteId, passed) as unknown as { expression: Expression })
+      .expression;
+  }
+  return mkCallExpr(mkMemberExpr("__ct", "step"), [
+    mkNumericLiteral(siteId),
+    mkArrayLiteral(passed.map((name) => mkIdentifier(name))),
+    mkNumericLiteral(others.length),
+  ]) as unknown as Expression;
 }
 
 /**

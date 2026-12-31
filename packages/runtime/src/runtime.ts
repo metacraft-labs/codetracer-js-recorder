@@ -729,8 +729,12 @@ export interface CtRuntime {
    *   bindings; the names stay in the manifest so nothing but values
    *   crosses the boundary.  Omitted when the site captures nothing,
    *   which is also what pre-M37 instrumented code emits.
+   * @param unavailable The number of the site's `vars` after `locals`
+   *   that this step does not pass: a loop header passes only what its
+   *   head can have changed. The recorder records each as
+   *   `[not available]`.
    */
-  step(siteId: number, locals?: readonly unknown[]): void;
+  step(siteId: number, locals?: readonly unknown[], unavailable?: number): void;
   enter(fnId: number, argsLike: IArguments): void;
   ret(fnId: number, value?: unknown): unknown;
   /**
@@ -954,7 +958,11 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
   if (config.disabled) {
     const noop: CtRuntime = {
       init(_manifestPath: string): void {},
-      step(_siteId: number, _locals?: readonly unknown[]): void {},
+      step(
+        _siteId: number,
+        _locals?: readonly unknown[],
+        _unavailable?: number,
+      ): void {},
       enter(_fnId: number, _argsLike: IArguments): void {},
       ret(_fnId: number, value?: unknown): unknown {
         return value;
@@ -1027,7 +1035,11 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       manifest = JSON.parse(raw) as TraceManifest;
     },
 
-    step(siteId: number, locals?: readonly unknown[]): void {
+    step(
+      siteId: number,
+      locals?: readonly unknown[],
+      unavailable?: number,
+    ): void {
       try {
         asyncTracker.checkContext(buffer);
         // M37: attach the frame's visible locals so the trace answers
@@ -1044,11 +1056,18 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
           );
         }
         armIfEncodedNegativeZero(encodesBefore);
-        buffer.push(
-          EVENT_STEP,
-          siteId,
-          encoded === undefined ? undefined : { value: { locals: encoded } },
-        );
+        if (typeof unavailable === "number" && unavailable > 0) {
+          // One count, not a value each: the recorder writes the markers.
+          buffer.push(EVENT_STEP, siteId, {
+            value: { locals: encoded ?? [], unavailable },
+          });
+        } else {
+          buffer.push(
+            EVENT_STEP,
+            siteId,
+            encoded === undefined ? undefined : { value: { locals: encoded } },
+          );
+        }
       } catch {
         // Never crash the user's program
       }

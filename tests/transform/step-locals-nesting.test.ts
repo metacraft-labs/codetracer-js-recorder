@@ -547,6 +547,18 @@ f();
     expect(capturedAt(source, "return r;", "test.ts")).toEqual(["r"]);
   });
 
+  it("names the binding of a using declaration in a for head", () => {
+    // TypeScript, as above; captured names only. The parser does not
+    // take `for (using r = …; …)`, so only the for…of form is tested.
+    const source = `function f(xs: Disposable[]) {
+  for (using x of xs) {
+    use(x);
+  }
+}
+`;
+    expect(capturedAt(source, "use(x);", "test.ts")).toEqual(["xs", "x"]);
+  });
+
   it("does not name an outer binding ahead of a TypeScript enum that shadows it", () => {
     const source = `function f(E: number) {
   {

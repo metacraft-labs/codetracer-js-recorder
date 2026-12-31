@@ -750,7 +750,10 @@ globalThis.__ct = {
   // point-in-time queryable — without it a binding's value only exists
   // on the step that wrote it, so stopping on a \`return\` line shows an
   // empty state view.  Matches the Ruby / Python recorders.
-  step: function(siteId, locals) {
+  // \`unavailable\` counts the site's \`vars\` after \`locals\` that the step
+  // does not pass (a loop header passes only what its head can have
+  // changed); the recorder records each as \`[not available]\`.
+  step: function(siteId, locals, unavailable) {
     try {
       checkAsyncContext();
       var encodesBefore = negativeZeroEncodes;
@@ -767,7 +770,12 @@ globalThis.__ct = {
         }
       }
       armIfEncodedNegativeZero(encodesBefore);
-      pushEvent(0, siteId, encodedLocals === undefined ? undefined : { locals: encodedLocals });
+      if (typeof unavailable === "number" && unavailable > 0) {
+        // One count, not a value each: the recorder writes the markers.
+        pushEvent(0, siteId, { locals: encodedLocals || [], unavailable: unavailable });
+      } else {
+        pushEvent(0, siteId, encodedLocals === undefined ? undefined : { locals: encodedLocals });
+      }
     } catch(e) {}
   },
   enter: function(fnId, argsLike) {

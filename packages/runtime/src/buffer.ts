@@ -78,6 +78,12 @@ export interface ValueEntry {
    * site captures nothing.
    */
   locals?: EncodedValue[];
+  /**
+   * The number of the site's `vars` after `locals` the step does not pass
+   * (a loop header passes only what its head can have changed); the
+   * recorder records each as not available.
+   */
+  unavailable?: number;
 }
 
 /** A write entry associated with a Write event (console output). */

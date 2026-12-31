@@ -115,6 +115,9 @@ export function ctPrintJson(ctFile: string): unknown {
   const stdout = execFileSync(bin, ["--json", ctFile], {
     encoding: "utf-8",
     timeout: 30000,
+    // As for --full below: a loop of a thousand rounds prints more than
+    // execFileSync's default 1 MiB.
+    maxBuffer: 512 * 1024 * 1024,
   });
   return JSON.parse(stdout);
 }
