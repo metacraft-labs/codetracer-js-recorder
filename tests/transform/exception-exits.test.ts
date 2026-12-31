@@ -440,6 +440,43 @@ async function* gOk() {
   });
 });
 
+describe("a runtime without unwind", () => {
+  // A build plugin and the page's runtime package are installed
+  // separately, so instrumented code can meet a runtime older than
+  // `__ct.unwind`.
+  it("gets the program's own exception, not a TypeError", () => {
+    const { code } = instrument(
+      'function f() {\n  throw new RangeError("own");\n}\n',
+      { filename: "test.js" },
+    );
+    const oldCt = {
+      step() {},
+      enter() {},
+      write(_id: number, v?: unknown) {
+        return v;
+      },
+      ret(_id: number, v?: unknown) {
+        return v;
+      },
+    };
+    const own = new Function("__ct", `${code}\nreturn () => f();`)(oldCt);
+    expect(own).toThrow(RangeError);
+    expect(own).toThrow("own");
+    // Control: the guard is there, and calls unwind where there is one.
+    let unwound = 0;
+    const newCt = {
+      ...oldCt,
+      unwind(_id: number, e: unknown) {
+        unwound++;
+        return e;
+      },
+    };
+    const guarded = new Function("__ct", `${code}\nreturn () => f();`)(newCt);
+    expect(guarded).toThrow("own");
+    expect(unwound).toBe(1);
+  });
+});
+
 describe("an iterator that throws when a return closes it", () => {
   // `return x` out of a for…of evaluates x, then calls the iterator's
   // return(); when that throws, the call is left by the exception.

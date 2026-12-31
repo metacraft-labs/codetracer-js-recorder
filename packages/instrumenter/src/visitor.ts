@@ -2703,13 +2703,24 @@ function guardBody(
   paramNames: string[],
 ): Statement[] {
   const { hoisted, guarded } = hoistCollidingFunctions(stmts, paramNames);
+  // `__ct.unwind ? __ct.unwind(fnId, e) : e`: a runtime older than the
+  // instrumenter (a build plugin and the page's runtime package are
+  // installed separately) has no `unwind`, and calling it would replace the
+  // program's exception with a TypeError. Without it the exception is thrown
+  // on unchanged and the frame stays open, as before unwinding was recorded.
   const unwind: Statement = {
     type: "ThrowStatement",
     span: DUMMY_SPAN,
-    argument: mkCallExpr(mkMemberExpr("__ct", "unwind"), [
-      mkNumericLiteral(fnId),
-      mkIdentifier(UNWIND_EXCEPTION),
-    ]),
+    argument: {
+      type: "ConditionalExpression",
+      span: DUMMY_SPAN,
+      test: mkMemberExpr("__ct", "unwind"),
+      consequent: mkCallExpr(mkMemberExpr("__ct", "unwind"), [
+        mkNumericLiteral(fnId),
+        mkIdentifier(UNWIND_EXCEPTION),
+      ]),
+      alternate: mkIdentifier(UNWIND_EXCEPTION),
+    },
   } as unknown as Statement;
   return [
     ...hoisted,

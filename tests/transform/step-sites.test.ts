@@ -776,13 +776,14 @@ function stepCallBefore(lines: string[], index: number): string | undefined {
 /**
  * Ambient `__ct` declarations matching the calls the instrumenter emits,
  * so a type-check of instrumented output reports only defects in that
- * output. `ret` is `any` because it returns the program's own value.
+ * output. `ret` is `any` because it returns the program's own value; `unwind` is
+ * optional because the guard calls it only where the runtime has it.
  */
 const CT_STUB = `declare const __ct: {
   step(siteId: number, locals?: readonly unknown[]): void;
   enter(fnId: number, args: IArguments | readonly unknown[]): void;
   ret(fnId: number, value?: unknown): any;
-  unwind(fnId: number, exception: unknown): unknown;
+  unwind?(fnId: number, exception: unknown): unknown;
   write(siteId: number, value?: unknown): void;
 };
 `;
