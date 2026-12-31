@@ -606,6 +606,104 @@ async function* gen() {
   });
 });
 
+describe("a returned value is resolved as often as without the recorder", () => {
+  // An async generator's `return` awaits its value, and an async function
+  // resolves its promise with it; either reads the value's `then` once. In
+  // an async generator the instrumenter settles the value before it reports
+  // the return (a rejection is the call's one exit) and must not read
+  // `then` again; in an async function it does not await, and a promise
+  // that rejects after the body returned is a return of the call. Either
+  // way a `then` getter runs exactly as often as in the program as written.
+  // Each case gives `make` the counter its getter bumps.
+  const CASES: [string, string][] = [
+    ["a then getter that returns a non-function", "() => ({ get then() { c.n++; return 5; } })"],
+    ["a then getter that returns a function", "() => ({ get then() { c.n++; return (r) => r(7); } })"],
+    ["a then getter that throws on the second read", "() => ({ get then() { if (++c.n > 1) throw new Error('second'); return 5; } })"],
+    ["a then getter that throws on the first read", "() => ({ get then() { c.n++; throw new Error('first'); } })"],
+    ["a promise", "() => Promise.resolve(3)"],
+    ["a rejected promise", "() => Promise.reject(new Error('rej'))"],
+    ["a plain value", "() => 42"],
+    ["a promise fulfilled with an object with a then getter", "() => Promise.resolve({ get then() { c.n++; return 5; } })"],
+  ];
+  // [kind, function, entry, whether a rejection is the call's exit]
+  const KINDS: [string, string, string, boolean][] = [
+    ["async generator", "async function* f() {\n  return make();\n}\n", "f().next()", true],
+    ["async function", "async function f() {\n  return make();\n}\n", "f()", false],
+  ];
+  /** How `pending` settles, and how often the getter was read by then. */
+  async function outcome(pending: unknown, c: { n: number }): Promise<string> {
+    try {
+      const r = await pending;
+      const v =
+        r !== null && typeof r === "object" && "done" in (r as object)
+          ? (r as { value: unknown }).value
+          : r;
+      return `fulfilled ${typeof v} ${typeof v === "number" ? v : ""} reads ${c.n}`;
+    } catch (e) {
+      return `rejected ${(e as Error).message} reads ${c.n}`;
+    }
+  }
+  for (const [kind, fn, entry, rejectionUnwinds] of KINDS) {
+    it.each(CASES)(`${kind}: %s`, async (_what, make) => {
+      const program = `const c = { n: 0 };\nconst make = ${make};\n${fn}`;
+      const [plainPending, plainCounter] = new Function(
+        `${program}\nreturn [${entry}, c];`,
+      )() as [unknown, { n: number }];
+      const expected = await outcome(plainPending, plainCounter);
+      const log = runLogged(program, `[${entry}, c]`);
+      const [pending, counter] = log.result as [unknown, { n: number }];
+      expect(await outcome(pending, counter)).toBe(expected);
+      // Exactly one exit; in an async generator it is the unwind when the
+      // call rejected.
+      const e = exits(log.events, "f");
+      expect(e.enters).toBe(1);
+      expect(e.rets + e.unwinds).toBe(1);
+      expect(e.unwinds).toBe(
+        rejectionUnwinds && expected.startsWith("rejected") ? 1 : 0,
+      );
+    });
+  }
+
+  it("the reviewer's case: a then getter that throws when read twice", async () => {
+    const program = `let reads = 0;
+const v = { get then() { reads++; if (reads > 1) throw new Error("then read twice"); return undefined; } };
+async function* g() { return v; }
+`;
+    const log = runLogged(program, "[g().next(), () => reads]");
+    const [pending, reads] = log.result as [Promise<{ done: boolean }>, () => number];
+    expect((await pending).done).toBe(true);
+    expect(reads()).toBe(1);
+    expect(exits(log.events, "g")).toEqual({ enters: 1, rets: 1, unwinds: 0 });
+  });
+
+  it("uses Promise.resolve as the runtime found it, not one the program replaced", async () => {
+    // The program replaces Promise.resolve with one that counts its calls.
+    // As written it never calls it: a return's own await resolves without
+    // it. Instrumented it must not call it either.
+    const program = `const calls = { n: 0 };
+const original = Promise.resolve;
+Promise.resolve = function (v) { calls.n++; return original.call(Promise, v); };
+async function* g() { return 9; }
+`;
+    const run = async (start: () => [Promise<{ value: unknown }>, { n: number }]) => {
+      const original = Promise.resolve;
+      try {
+        const [pending, calls] = start();
+        return [(await pending).value, calls.n];
+      } finally {
+        Promise.resolve = original;
+      }
+    };
+    const expected = await run(
+      () => new Function(`${program}\nreturn [g().next(), calls];`)(),
+    );
+    expect(expected).toEqual([9, 0]);
+    expect(
+      await run(() => runLogged(program, "[g().next(), calls]").result as [Promise<{ value: unknown }>, { n: number }]),
+    ).toEqual(expected);
+  });
+});
+
 describe("guarding a body keeps its declarations valid and meaning what they did", () => {
   it("a function declared again in a nested block, in sloppy code", () => {
     const program = `function g(again) {

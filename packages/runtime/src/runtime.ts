@@ -35,6 +35,14 @@ import { installConsoleCapture, removeConsoleCapture } from "./io-capture.js";
 import { AsyncContextTracker } from "./async-context.js";
 import type { SpanMetadata, SpanSink, SpanStatus } from "./spans.js";
 
+/**
+ * `Promise` and `Promise.resolve` as they were when this module loaded,
+ * for `resolve` (an async generator's instrumented `return`): a program
+ * that replaces either afterwards does not change what that uses.
+ */
+const PromiseCtor = Promise;
+const promiseResolve = Promise.resolve;
+
 // ── Correlation keys ────────────────────────────────────────────────
 
 /**
@@ -734,6 +742,13 @@ export interface CtRuntime {
    */
   unwind(fnId: number, exception: unknown): unknown;
   /**
+   * `Promise.resolve(value)` as it was when the runtime loaded: an async
+   * generator's instrumented `return` turns its value into a promise with
+   * it, once, so that a program that replaces `Promise.resolve` is not
+   * changed.
+   */
+  resolve(value: unknown): Promise<unknown>;
+  /**
    * M16a: synthetic assignment event.
    *
    * Called by instrumented code after every recognised
@@ -946,6 +961,9 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       unwind(_fnId: number, exception: unknown): unknown {
         return exception;
       },
+      resolve(value: unknown): Promise<unknown> {
+        return promiseResolve.call(PromiseCtor, value) as Promise<unknown>;
+      },
       write(_siteId: number, _value?: unknown): void {},
       markCorrelation(
         _direction: "send" | "recv",
@@ -1080,6 +1098,9 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         // Never crash the user's program
       }
       return exception;
+    },
+    resolve(value: unknown): Promise<unknown> {
+      return promiseResolve.call(PromiseCtor, value) as Promise<unknown>;
     },
 
     write(siteId: number, value?: unknown): void {

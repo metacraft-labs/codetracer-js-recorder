@@ -2480,7 +2480,7 @@ function instrumentFunctionBody(
   // has to name the parameters explicitly. See mkArrowEnterCall.
   isArrow: boolean = false,
   // An async generator's `return` awaits its value inside the body, so a
-  // rejection leaves the call by an exception: see awaitReturnedValue.
+  // rejection leaves the call by an exception: see mkAsyncGeneratorReturn.
   isAsyncGenerator: boolean = false,
 ): void {
   const mkEntry = (id: number): Statement =>
@@ -2630,6 +2630,9 @@ function instrumentFunctionBody(
   body.stmts = [
     ...withSteps.slice(0, dirCount),
     ...(wrapped.size > 0 ? [mkPendingDecl(PENDING_RETURN)] : []),
+    ...(isAsyncGenerator
+      ? [mkLexicalDecl("let", [[RETURNED_PROMISE, null]])]
+      : []),
     ...withSteps.slice(dirCount, guardedFrom),
     ...guarded,
   ];
@@ -3045,9 +3048,8 @@ function mkLexicalDecl(
  * pending)`. The value is evaluated before the return is marked, so a
  * `return` whose expression throws marks nothing.
  *
- * In an async generator `value` is already `await value`
- * (awaitReturnedValue), so a returned promise that rejects throws before
- * the return is marked.
+ * An async generator's return marks itself (mkAsyncGeneratorReturn), after
+ * its value is settled, so a returned promise that rejects marks nothing.
  */
 function mkPendingReturn(p: PendingReturn, value?: Expression): Expression {
   return mkSequence([
@@ -3255,11 +3257,13 @@ function rewriteReturns(
         resolved.col,
       );
       const argument = ret.argument ?? undefined;
-      const value =
-        awaitValue && argument ? awaitReturnedValue(argument) : argument;
+      if (awaitValue && argument) {
+        ret.argument = mkAsyncGeneratorReturn(fnId, argument, pending);
+        return;
+      }
       ret.argument = pending
-        ? mkPendingReturn(pending, value)
-        : mkRetExpr(fnId, value);
+        ? mkPendingReturn(pending, argument)
+        : mkRetExpr(fnId, argument);
       return;
     }
     const finalizer = finalizerOf(stmt);
@@ -3280,35 +3284,79 @@ function rewriteReturns(
 }
 
 /**
- * `await value`, for the `return value` of an async generator.
+ * The local that holds the promise an async generator's `return` returns
+ * (mkAsyncGeneratorReturn). It begins with `__ct`, the prefix the
+ * instrumentation reserves.
+ */
+const RETURNED_PROMISE = "__ct_returned";
+
+/**
+ * The argument of `return value` in an async generator:
+ *
+ *     (__ct_returned = (__ct.resolve || Promise.resolve.bind(Promise))(value),
+ *      __ct.ret(fnId, await __ct_returned),
+ *      __ct_returned)
  *
  * There `return` awaits its value after the whole argument has been
  * evaluated (https://tc39.es/ecma262/#sec-return-statement-runtime-semantics-evaluation),
  * inside the body. Reporting the exit from the argument would report a
  * returned promise that then rejects as returned, and the rejection,
  * which leaves the call by an exception, would report a second exit
- * through the unwind guard. Awaiting the value in the argument settles it
- * before the exit is reported: a rejection throws before `__ct.ret` (or
- * the mark of a pending return) is reached, so the call's one exit is the
- * unwind, and a fulfilled value is the one the call returns. The
- * `return`'s own await then awaits a value that is no longer a thenable,
- * so the program's result is unchanged; it resumes one microtask later.
+ * through the unwind guard. So the value is settled before the exit is
+ * reported: a rejection throws before `__ct.ret` (or the mark of a pending
+ * return) is reached, and the call's one exit is the unwind.
  *
- * The value is always parenthesised, because SWC prints the AST as it is
- * given: `await` binds tighter than almost everything a `return` may hold
- * (`a, b`, `a || b`, `c ? p : q`, `yield* g()`), and without parentheses
- * it would await a part of the value or not parse.
+ * The value is turned into a promise once, and that one promise is both
+ * awaited and returned. The `return`'s own await of a native promise reads
+ * nothing of the value it was fulfilled with, so the value's `then` is read
+ * as often as without the recorder; awaiting the settled value a second time
+ * would read it again, and run a `then` getter twice. `__ct.resolve` is
+ * `Promise.resolve` as it was when the runtime loaded, so a program that
+ * replaces it is not changed; a runtime without it falls back to the one
+ * the program sees.
+ *
+ * In a wrapped statement (`pending`) the awaited value is stored as the
+ * pending return instead, and the wrapper reports it.
  */
-function awaitReturnedValue(value: Expression): Expression {
-  return {
-    type: "AwaitExpression",
+function mkAsyncGeneratorReturn(
+  fnId: number,
+  value: Expression,
+  pending?: PendingReturn,
+): Expression {
+  const resolve = {
+    type: "ParenthesisExpression",
     span: DUMMY_SPAN,
-    argument: {
-      type: "ParenthesisExpression",
+    expression: {
+      type: "BinaryExpression",
       span: DUMMY_SPAN,
-      expression: value,
+      operator: "||",
+      left: mkMemberExpr("__ct", "resolve"),
+      right: mkCallExpr(
+        {
+          type: "MemberExpression",
+          span: DUMMY_SPAN,
+          object: mkMemberExpr("Promise", "resolve"),
+          property: { type: "Identifier", span: DUMMY_SPAN, value: "bind" },
+        } as unknown as Expression,
+        [mkIdentifier("Promise")],
+      ),
     },
   } as unknown as Expression;
+  const awaited = {
+    type: "AwaitExpression",
+    span: DUMMY_SPAN,
+    argument: mkIdentifier(RETURNED_PROMISE),
+  } as unknown as Expression;
+  return mkSequence([
+    mkAssign(RETURNED_PROMISE, mkCallExpr(resolve, [value])),
+    ...(pending
+      ? [
+          mkAssign(pending.value, awaited),
+          mkAssign(pending.returning, mkBooleanLiteral(true)),
+        ]
+      : [mkRetExpr(fnId, awaited)]),
+    mkIdentifier(RETURNED_PROMISE),
+  ]);
 }
 
 /**

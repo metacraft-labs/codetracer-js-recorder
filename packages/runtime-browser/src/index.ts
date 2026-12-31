@@ -26,6 +26,14 @@
  * `<script>` injection.
  */
 
+/**
+ * `Promise` and `Promise.resolve` as they were when this module loaded,
+ * for `resolve` (an async generator's instrumented `return`): a program
+ * that replaces either afterwards does not change what that uses.
+ */
+const PromiseCtor = Promise;
+const promiseResolve = Promise.resolve;
+
 // ── JSON event vocabulary ───────────────────────────────────────────────
 //
 // These shapes mirror the canonical `TraceLowLevelEvent` enum of the
@@ -600,6 +608,13 @@ export interface CtBrowserRuntime {
    * the handler's steps in the catching frame.
    */
   unwind(fnId: number, exception: unknown): unknown;
+  /**
+   * `Promise.resolve(value)` as it was when the runtime loaded: an async
+   * generator's instrumented `return` turns its value into a promise with
+   * it, once, so that a program that replaces `Promise.resolve` is not
+   * changed.
+   */
+  resolve(value: unknown): Promise<unknown>;
   write(siteId: number, value?: unknown): void;
   value(name: string, value: unknown): void;
   /**
@@ -860,6 +875,9 @@ export function createBrowserRuntime(
       });
       return exception;
     },
+    resolve(value: unknown): Promise<unknown> {
+      return promiseResolve.call(PromiseCtor, value) as Promise<unknown>;
+    },
     write(siteId: number, value?: unknown): void {
       enqueue({ kind: "Assignment", siteId, value: encodeValue(value) });
     },
@@ -927,6 +945,9 @@ function noopRuntime(endpoint = ""): CtBrowserRuntime {
     },
     unwind(_fnId: number, exception: unknown): unknown {
       return exception;
+    },
+    resolve(value: unknown): Promise<unknown> {
+      return promiseResolve.call(PromiseCtor, value) as Promise<unknown>;
     },
     write(): void {},
     value(): void {},

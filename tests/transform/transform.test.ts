@@ -255,6 +255,9 @@ function main() {
         enter(fnId: number, _args: unknown) {
           log.push({ method: "enter", fnId });
         },
+        // Not a completion: an async generator's return turns its value
+        // into a promise with it.
+        resolve: (value: unknown) => Promise.resolve(value),
       };
       const __ct = new Proxy(base, {
         get(target, prop) {
