@@ -197,21 +197,41 @@ describe("resolveOriginals", () => {
 describe("the runtime's calls", () => {
 
   it("resolve uses Promise.resolve as the runtime module found it, enabled or not", async () => {
-    const original = Promise.resolve;
+    const enabled = createBrowserRuntime({
+      transportFactory: () => new MemoryTransport(),
+      flushIntervalMs: 0,
+    });
+    const disabled = createBrowserRuntime({ disabled: true });
+    // Vacuity guard: the second runtime is the disabled one.
+    enabled.step(0);
+    disabled.step(0);
+    expect(enabled.bufferedCount).toBeGreaterThan(0);
+    expect(disabled.bufferedCount).toBe(0);
+    // Replace Promise.resolve and Function.prototype.call after the runtimes
+    // loaded; neither replacement may run.
+    const originalResolve = Promise.resolve;
+    const originalCall = Function.prototype.call;
     let replaced = 0;
     try {
       Promise.resolve = function (this: PromiseConstructor, v: unknown) {
         replaced++;
-        return original.call(this, v);
+        return Reflect.apply(originalResolve, this, [v]);
       } as typeof Promise.resolve;
-      for (const rt of [createBrowserRuntime({ transportFactory: () => new MemoryTransport(), flushIntervalMs: 0 }), createBrowserRuntime({ disabled: true })]) {
-        expect(await rt.resolve(5)).toBe(5);
-      }
+      Function.prototype.call = function (this: Function, ...args: unknown[]) {
+        replaced++;
+        return Reflect.apply(this, args[0], args.slice(1));
+      } as typeof Function.prototype.call;
+      const results = [enabled.resolve(5), disabled.resolve(6)];
+      Function.prototype.call = originalCall;
+      Promise.resolve = originalResolve;
+      expect(await Promise.all(results)).toEqual([5, 6]);
     } finally {
-      Promise.resolve = original;
+      Function.prototype.call = originalCall;
+      Promise.resolve = originalResolve;
     }
     expect(replaced).toBe(0);
   });
+
   it("ret hands back the value it was given, enabled or not", () => {
     const value = { result: 42 };
     const runtime = createBrowserRuntime({
