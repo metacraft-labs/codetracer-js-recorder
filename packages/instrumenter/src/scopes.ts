@@ -81,11 +81,13 @@ export type StepLocalsMap = Map<object, string[]>;
 class FrameScope {
   private readonly blocks: string[][] = [[]];
   /**
-   * Per block, the names its own `let`, `const`, `using` and `class`
-   * declarations bind. From the start of the block such a name denotes the
-   * block's own binding, in its temporal dead zone until the declaration,
-   * so the same name of an outer block is hidden for the whole block: it
-   * is named again, as the block's binding, once the block declares it.
+   * Per block, the names its own lexical declarations bind (`let`,
+   * `const`, `using`, `class`, and TypeScript's `enum` and `namespace`).
+   * From the start of the block such a name denotes the block's own
+   * binding, in its temporal dead zone until the declaration, so the same
+   * name of an outer block is hidden for the whole block. A `let`, `const`
+   * or `using` binding is named once its declaration has run (see
+   * {@link FrameScope.declareLexical}); the others are never named.
    */
   private readonly pending: Set<string>[] = [new Set()];
 
@@ -111,7 +113,7 @@ class FrameScope {
    * binding of the same name, because the identifier already resolves to
    * the block's own one and reading it throws a ReferenceError.
    */
-  hideUntilDeclared(names: Iterable<string>): void {
+  shadowInBlock(names: Iterable<string>): void {
     const own = this.pending[this.pending.length - 1];
     for (const name of names) own.add(name);
   }
@@ -165,6 +167,16 @@ class FrameScope {
     return out;
   }
 
+  /**
+   * Forget the bindings the innermost block has declared so far, keeping
+   * them hidden from outer blocks: at a `switch` case, the declarations of
+   * the earlier cases may not have run, because control can jump to the
+   * case without passing them.
+   */
+  forgetInnermostDeclared(): void {
+    this.blocks[this.blocks.length - 1].length = 0;
+  }
+
   /** Whether a block inside block `b` binds `name` of its own. */
   private hiddenAbove(b: number, name: string): boolean {
     for (let k = b + 1; k < this.pending.length; k++) {
@@ -175,9 +187,11 @@ class FrameScope {
 }
 
 /**
- * The names the `let`, `const`, `using` and `class` declarations among
- * `stmts` bind in the block that holds them: what
- * {@link FrameScope.hideUntilDeclared} needs.
+ * The names the lexical declarations among `stmts` bind in the block that
+ * holds them (`let`, `const`, `using`, `class`, TypeScript's `enum` and
+ * `namespace`): what {@link FrameScope.shadowInBlock} needs. Function
+ * declarations are left out: they are initialised at the start of the
+ * block, so a step reading the name does not throw.
  */
 function lexicallyDeclaredNames(stmts: unknown[]): string[] {
   const out: string[] = [];
@@ -196,6 +210,12 @@ function lexicallyDeclaredNames(stmts: unknown[]): string[] {
     } else if (node.type === "ClassDeclaration") {
       const id = node.identifier as { value?: string } | undefined;
       if (id?.value) out.push(id.value);
+    } else if (
+      node.type === "TsEnumDeclaration" ||
+      node.type === "TsModuleDeclaration"
+    ) {
+      const id = node.id as { type?: string; value?: string } | undefined;
+      if (id?.type === "Identifier" && id.value) out.push(id.value);
     }
   }
   return out;
@@ -425,6 +445,20 @@ function walkStatement(
       return;
     }
 
+    case "UsingDeclaration": {
+      // `using` and `await using`: block-scoped like `const`.
+      const decls = (node.decls as Node[] | undefined) ?? [];
+      for (const decl of decls) {
+        if (decl.init) walkExpression(decl.init, map);
+      }
+      for (const decl of decls) {
+        for (const name of collectBindingNames(decl.id)) {
+          frame.declareLexical(name);
+        }
+      }
+      return;
+    }
+
     case "FunctionDeclaration":
       // Hoisted binding, deliberately not recorded as a local (see the
       // module docstring); still walked so its body is analysed. An
@@ -503,15 +537,20 @@ function walkStatement(
     case "SwitchStatement": {
       walkExpression(node.discriminant, map);
       // The whole switch body is one block scope in JS — a `let` in one
-      // case is visible (in TDZ) in the following cases.
+      // case is visible (in TDZ) in the following cases. Control can jump
+      // to a later case without running an earlier case's declarations,
+      // so at each case those are forgotten (and stay hidden from outer
+      // blocks): a step names a case's binding only after its declaration
+      // in the same case.
       frame.pushBlock();
       const cases = (node.cases as Node[] | undefined) ?? [];
-      frame.hideUntilDeclared(
+      frame.shadowInBlock(
         lexicallyDeclaredNames(
           cases.flatMap((c) => (c.consequent as unknown[] | undefined) ?? []),
         ),
       );
       for (const c of cases) {
+        frame.forgetInnermostDeclared();
         if (c.test) walkExpression(c.test, map);
         const consequent = (c.consequent as unknown[] | undefined) ?? [];
         for (const s of consequent) {
@@ -629,7 +668,7 @@ function walkBlockStatements(
   if (!block || typeof block !== "object") return;
   const stmts = ((block as Node).stmts as unknown[] | undefined) ?? [];
   if (ownScope) frame.pushBlock();
-  frame.hideUntilDeclared(lexicallyDeclaredNames(stmts));
+  frame.shadowInBlock(lexicallyDeclaredNames(stmts));
   for (const stmt of stmts) {
     record(stmt, frame, map);
     walkStatement(stmt, frame, map);

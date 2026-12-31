@@ -521,7 +521,10 @@ f();
   for (const [what, source, marker, names] of SHADOWED_AHEAD) {
     it(`does not name an outer binding ahead of ${what} that shadows it`, () => {
       expect(capturedAt(source, marker)).toEqual(names);
-      const { code } = instrument(source, { filename: "test.js" });
+      const { code } = instrument(source, {
+        filename: "test.js",
+        stepLocals: true,
+      });
       expect(() => runInstrumented(code)).not.toThrow();
     });
   }
@@ -539,7 +542,50 @@ f();
 }
 `;
     expect(capturedAt(source, "use(1);", "test.ts")).toEqual([]);
+    // After its declaration the step names the block's own binding.
+    expect(capturedAt(source, "use(r);", "test.ts")).toEqual(["r"]);
     expect(capturedAt(source, "return r;", "test.ts")).toEqual(["r"]);
+  });
+
+  it("does not name an outer binding ahead of a TypeScript enum that shadows it", () => {
+    const source = `function f(E: number) {
+  {
+    use(1);
+    enum E { A }
+    use(E.A);
+  }
+  return E;
+}
+`;
+    expect(capturedAt(source, "use(1);", "test.ts")).toEqual([]);
+    expect(capturedAt(source, "return E;", "test.ts")).toEqual(["E"]);
+  });
+
+  it("does not name a binding of an earlier switch case in a later case", () => {
+    // f(2) jumps to case 2 without running case 1's declaration, so `v`
+    // is in its temporal dead zone there.
+    const source = `function f(k) {
+  switch (k) {
+    case 1:
+      let v = 1;
+      use(v);
+      break;
+    case 2:
+      use(0);
+  }
+  return k;
+}
+function use() {}
+f(2);
+f(1);
+`;
+    expect(capturedAt(source, "use(v);")).toEqual(["k", "v"]);
+    expect(capturedAt(source, "use(0);")).toEqual(["k"]);
+    const { code } = instrument(source, {
+      filename: "test.js",
+      stepLocals: true,
+    });
+    expect(() => runInstrumented(code)).not.toThrow();
   });
 
   it("names the outer binding again after the block that shadowed it", () => {
