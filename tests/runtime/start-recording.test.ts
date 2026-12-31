@@ -202,6 +202,30 @@ describe("test_start_recording_session", () => {
     expect(Object.is(Number(arg.f), -0), `recorded as ${arg.f}`).toBe(true);
   });
 
+  it("keeps the sign of a -0 an exception unwinds a call with", () => {
+    const rt = newRuntime();
+    const s = start(rt);
+    rt.enter(1, argsOf(1));
+    rt.step(1);
+    // The value thrown is returned unchanged, for the guard to throw on.
+    expect(Object.is(rt.unwind(1, -0), -0)).toBe(true);
+    const traceDir = s.stop();
+
+    requireCtPrint();
+    const bundle = ctPrintFull(findCtFile(traceDir));
+    const exit = bundle.events.find(
+      (e) => e.kind === "call_exit" && e.function === "greet",
+    ) as { exception?: { kind: string; f?: string } } | undefined;
+    expect(exit, "no exit of greet recorded").toBeDefined();
+    // Vacuity guard: the exit is the exception's, not a return.
+    expect(exit!.exception, "the exit carries no exception").toBeDefined();
+    expect(exit!.exception!.kind).toBe("Float");
+    expect(
+      Object.is(Number(exit!.exception!.f), -0),
+      `recorded as ${exit!.exception!.f}`,
+    ).toBe(true);
+  });
+
   it("records correlation markers into the trace", () => {
     const rt = newRuntime();
     const s = start(rt);

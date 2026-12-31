@@ -527,6 +527,29 @@ describe("an iterator that throws when a return closes it", () => {
     expect(exits(log.events, "first").unwinds).toBe(0);
   });
 
+  it("for await: leaves the call by the exception, with one exit", async () => {
+    const log = runLogged(
+      `function closingAsync(log) {
+  return {
+    [Symbol.asyncIterator]() { return this; },
+    next() { return Promise.resolve({ value: 7, done: false }); },
+    return() { log.push("closed"); throw new Error("close"); },
+  };
+}
+async function first(it) {
+  for await (const x of it) return x;
+}
+`,
+      "first(closingAsync([]))",
+    );
+    await expect(log.result as Promise<unknown>).rejects.toThrow("close");
+    expect(exits(log.events, "first")).toEqual({
+      enters: 1,
+      rets: 0,
+      unwinds: 1,
+    });
+  });
+
   it("control: an iterator that closes quietly gives one return", () => {
     const log = runLogged(
       "function first(xs) {\n  for (const x of xs) return x;\n}\n",
