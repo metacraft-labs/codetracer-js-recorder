@@ -221,7 +221,11 @@ struct Manifest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EncodedValue {
+    /// `JSON.stringify` leaves out a member that is `undefined` (an `Error`
+    /// whose `message` was deleted), which must not cost the batch.
+    #[serde(default)]
     value: serde_json::Value,
+    #[serde(default)]
     type_kind: String,
 }
 
@@ -233,6 +237,12 @@ struct ValueEntry {
     args: Option<Vec<EncodedValue>>,
     #[serde(default)]
     return_value: Option<EncodedValue>,
+    /// The value a call was left by when an exception unwound it
+    /// (`__ct.unwind`): present on a `ret` event instead of
+    /// `return_value`, and recorded as the call's exception rather than
+    /// a return value.
+    #[serde(default)]
+    exception: Option<EncodedValue>,
     #[serde(default)]
     assignment_value: Option<EncodedValue>,
     /// M37: values of the locals visible at a step event, positionally
@@ -482,6 +492,13 @@ struct ReturnRecord {
     return_value: ValueRecord,
 }
 
+/// The exit of a call that an exception unwound: the call closes like a
+/// return, but its record carries the exception and no return value.
+#[derive(Debug, Clone, Serialize)]
+struct UnwindRecord {
+    exception: ValueRecord,
+}
+
 /// Mirrors `codetracer_trace_types::RecordEvent`.
 #[derive(Debug, Clone, Serialize)]
 struct RecordEvent {
@@ -549,6 +566,8 @@ enum TraceEvent {
     Step(StepRecord),
     Call(CallRecord),
     Return(ReturnRecord),
+    /// A call left by an exception (see [`UnwindRecord`]).
+    Unwind(UnwindRecord),
     Event(RecordEvent),
     // The Value variant mirrors upstream `codetracer_trace_types::TraceEvent`
     // for tag-discriminator completeness. The JS recorder doesn't emit standalone
@@ -660,6 +679,11 @@ impl TypeRegistry {
             });
             (id, Some(event))
         }
+    }
+
+    /// The type id `kind` is registered under, or `None` before it is.
+    fn id_of(&self, kind: TypeKind) -> Option<usize> {
+        self.map.get(&(kind as u8)).copied()
     }
 }
 
@@ -838,7 +862,9 @@ struct RecorderState {
     spans: Vec<PendingSpan>,
 }
 
-// Global handle counter
+// Global handle counter.  A handle names a recording in this process's
+// calls (`append_events`, `flush_and_stop`, ...); it is not the number of
+// the recording's `trace-<n>` directory, which `create_trace_dir` picks.
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 
 // We use a simple global mutex-protected HashMap for handle management.
@@ -849,30 +875,84 @@ fn recorder_map() -> &'static Mutex<HashMap<u32, RecorderState>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// A JavaScript number as the addon decodes it from an `Int` or `Float`
+/// encoded value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum JsNumber {
+    Int(i64),
+    Float(f64),
+}
+
+/// Decode the payload of an `Int` or `Float` encoded value.
+///
+/// The runtimes send an `Int` only for a safe integer that is not `-0`
+/// (`numberTypeKind()` in `packages/runtime/src/runtime.ts`), but this is the
+/// last place a wrong payload can be caught, so it never invents a value:
+///
+/// - an `Int` whose payload is not a JSON integer within `i64` (a whole
+///   number past 2^63, a fraction, `-0`) is decoded as the `Float` it is;
+/// - a `Float` of negative zero arrives as the string `"-0"`, because
+///   `JSON.stringify` writes `-0` as `0` (`stringifyBatchJson()` in the
+///   runtime), so a string spelling a finite number is accepted;
+/// - anything else is not a number, and the caller records it as `Raw`
+///   rather than as a made-up `0`.
+fn decode_js_number(kind: TypeKind, value: &serde_json::Value) -> Option<JsNumber> {
+    if kind == TypeKind::Int {
+        if let Some(i) = value.as_i64() {
+            return Some(JsNumber::Int(i));
+        }
+    }
+    let f = match value {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    f.is_finite().then_some(JsNumber::Float(f))
+}
+
 /// Convert an EncodedValue (from JS) to a ValueRecord (TraceLowLevelEvent-compatible).
 fn encoded_to_value_record(
     ev: &EncodedValue,
     type_registry: &mut TypeRegistry,
     pending_events: &mut Vec<TraceEvent>,
 ) -> ValueRecord {
-    let kind = TypeKind::from_str(&ev.type_kind);
+    let mut kind = TypeKind::from_str(&ev.type_kind);
+    // Numbers are decoded before the type is registered: the payload decides
+    // whether this is an `Int`, a `Float` or (not a number at all) `Raw`.
+    let number = match kind {
+        TypeKind::Int | TypeKind::Float => {
+            let number = decode_js_number(kind, &ev.value);
+            kind = match number {
+                Some(JsNumber::Int(_)) => TypeKind::Int,
+                Some(JsNumber::Float(_)) => TypeKind::Float,
+                None => TypeKind::Raw,
+            };
+            number
+        }
+        _ => None,
+    };
     let (type_id, type_event) = type_registry.get_or_register(kind);
     if let Some(te) = type_event {
         pending_events.push(te);
     }
 
     match kind {
-        TypeKind::Int => {
-            let i = ev.value.as_i64().unwrap_or(0);
-            ValueRecord::Int { i, type_id }
-        }
-        TypeKind::Float => {
-            let f = ev.value.as_f64().unwrap_or(0.0);
-            ValueRecord::Float {
+        TypeKind::Int | TypeKind::Float => match number {
+            Some(JsNumber::Int(i)) => ValueRecord::Int { i, type_id },
+            // `f64`'s `Display` is the shortest text that parses back to the
+            // same value, `-0` included, so `local_value_to_upstream`
+            // recovers it exactly.
+            Some(JsNumber::Float(f)) => ValueRecord::Float {
                 f: f.to_string(),
                 type_id,
-            }
-        }
+            },
+            // Not reached: a payload that is not a number set `kind` to
+            // `Raw` above. Kept total so the addon cannot panic here.
+            None => ValueRecord::Raw {
+                r: ev.value.to_string(),
+                type_id,
+            },
+        },
         TypeKind::Bool => {
             let b = ev.value.as_bool().unwrap_or(false);
             ValueRecord::Bool { b, type_id }
@@ -993,6 +1073,9 @@ fn encoded_to_value_record(
                 type_id,
             }
         }
+        // A function is recorded by its name.  The trace format has no
+        // function value, so it is `Raw` text; its `type_id`, the declared
+        // `function` type, is what `local_value_to_upstream` records it as.
         TypeKind::FunctionKind => {
             let text = match &ev.value {
                 serde_json::Value::String(s) => s.clone(),
@@ -1078,6 +1161,83 @@ fn new_recorder_state(
     }
 }
 
+/// Create the directory a new recording is written to, `<out_dir>/trace-<n>`,
+/// numbered one past the highest `trace-<n>` already in `out_dir`.
+///
+/// Each recording has a directory of its own (the README's
+/// `<out-dir>/trace-<N>/`): one that reused an earlier recording's
+/// directory would write its container over the earlier one.  The number
+/// cannot be the recorder handle, which counts only this process's
+/// recordings: every `record` run is a new process, whose first handle is 1.
+/// Numbering past the highest entry, not into the first gap, keeps the
+/// numbers in the order the recordings were made when an earlier one has
+/// been deleted.  `create_dir` fails when the name is taken (an atomic
+/// `mkdir`: https://doc.rust-lang.org/std/fs/fn.create_dir.html,
+/// https://pubs.opengroup.org/onlinepubs/9799919799/functions/mkdir.html),
+/// so two recorders that start at once in the same output directory each
+/// claim a number of their own.
+fn create_trace_dir(out_dir: &Path) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(out_dir)
+        .map_err(|e| io_context(e, "cannot create the output directory", out_dir))?;
+    // An empty `out_dir` is the working directory, where `join` below puts
+    // the trace directory, so that is the directory to look in.
+    let listed = if out_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        out_dir
+    };
+    // The scan only picks where the search starts. A listing that fails (an
+    // output directory the recorder may write into but not list, such as a
+    // drop box) or ends early at an entry it cannot read (std stops a
+    // listing at its first error) starts it lower, never at a taken name:
+    // `create_dir` below never takes a name that exists, and moves on.
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(listed) {
+        for entry in entries {
+            match entry {
+                Ok(entry) => names.push(entry.file_name()),
+                Err(_) => break,
+            }
+        }
+    }
+    let mut n = highest_trace_number(&names);
+    loop {
+        n = n.checked_add(1).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "no trace-<n> number is left above the highest in {}",
+                out_dir.display()
+            ))
+        })?;
+        let trace_dir = out_dir.join(format!("trace-{n}"));
+        match fs::create_dir(&trace_dir) {
+            Ok(()) => return Ok(trace_dir),
+            // Another recorder claimed this number after the scan, or the
+            // scan did not see it.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io_context(e, "cannot create", &trace_dir)),
+        }
+    }
+}
+
+/// The highest `n` among `names` of the form `trace-<n>`, directories and
+/// files alike (either takes the name), or 0 when there is none.
+fn highest_trace_number(names: &[std::ffi::OsString]) -> u64 {
+    names
+        .iter()
+        .filter_map(|name| {
+            name.to_str()
+                .and_then(|name| name.strip_prefix("trace-"))
+                .and_then(|number| number.parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// `e`, of the same kind, with what failed and where in front of its message.
+fn io_context(e: std::io::Error, failed: &str, path: &Path) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{failed} {}: {e}", path.display()))
+}
+
 #[napi]
 pub fn start_recording(opts: JsObject) -> Result<u32> {
     // Extract fields from the options object
@@ -1131,16 +1291,11 @@ pub fn start_recording(opts: JsObject) -> Result<u32> {
     // Allocate a handle
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
 
-    // Create trace directory
-    let trace_dir = Path::new(&out_dir).join(format!("trace-{handle}"));
-    fs::create_dir_all(&trace_dir).map_err(|e| {
+    // Create this recording's own trace directory
+    let trace_dir = create_trace_dir(Path::new(&out_dir)).map_err(|e| {
         Error::new(
             Status::GenericFailure,
-            format!(
-                "Failed to create trace directory {}: {}",
-                trace_dir.display(),
-                e
-            ),
+            format!("Failed to create a trace directory in {out_dir}: {e}"),
         )
     })?;
 
@@ -1261,6 +1416,124 @@ pub fn read_span_stream(container_path: String, settled: bool) -> Result<String>
         .map_err(|e| Error::new(Status::GenericFailure, format!("{e}")))
 }
 
+/// Decode one side channel of a batch: a JSON array of entries, up to one
+/// per event (4,096 of them).
+///
+/// One bad entry must cost only itself. A JavaScript string may hold half of
+/// a surrogate pair, which `JSON.stringify` writes as the escape `\ud83d`
+/// and `serde_json` refuses together with the whole array; it is decoded as
+/// U+FFFD, as Node prints it. An entry of another shape is left out. What is
+/// lost is reported: a trace that silently misses data misleads.
+fn parse_side_channel<T: serde::de::DeserializeOwned>(json: &str, channel: &str) -> Vec<T> {
+    if json.is_empty() || json == "[]" {
+        return vec![];
+    }
+    if let Ok(entries) = serde_json::from_str(json) {
+        return entries;
+    }
+    let json = replace_lone_surrogates(json);
+    if let Ok(entries) = serde_json::from_str(&json) {
+        return entries;
+    }
+    let items: Vec<serde_json::Value> = match serde_json::from_str(&json) {
+        Ok(items) => items,
+        Err(err) => {
+            eprintln!(
+                "[codetracer-js-recorder] could not decode the {channel} side channel \
+                 ({err}); {} bytes were dropped from this batch",
+                json.len(),
+            );
+            return vec![];
+        }
+    };
+    let total = items.len();
+    let mut last_error = None;
+    let entries: Vec<T> = items
+        .into_iter()
+        .filter_map(|item| {
+            serde_json::from_value(item)
+                .map_err(|e| last_error = Some(e))
+                .ok()
+        })
+        .collect();
+    if let Some(err) = last_error {
+        eprintln!(
+            "[codetracer-js-recorder] could not decode {} of {total} entries of the {channel} \
+             side channel ({err}); they were dropped",
+            total - entries.len(),
+        );
+    }
+    entries
+}
+
+/// `json` with every escape that is half of a surrogate pair replaced by the
+/// escape of U+FFFD, the replacement character.
+fn replace_lone_surrogates(json: &str) -> String {
+    /// The code unit of the `\uXXXX` escape at the start of `s`, if one is.
+    fn unit(s: &str) -> Option<u32> {
+        let hex = s.strip_prefix("\\u")?.get(..4)?;
+        u32::from_str_radix(hex, 16).ok()
+    }
+    let mut out = String::with_capacity(json.len());
+    let mut rest = json;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let len = match unit(rest) {
+            Some(0xD800..=0xDBFF)
+                if matches!(rest.get(6..).and_then(unit), Some(0xDC00..=0xDFFF)) =>
+            {
+                12
+            }
+            Some(0xD800..=0xDFFF) => {
+                out.push_str("\\ufffd");
+                rest = &rest[6..];
+                continue;
+            }
+            Some(_) => 6,
+            // `\\`, `\"`, `\n`: two characters, the second is ASCII
+            None => 2.min(rest.len()),
+        };
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod side_channel_tests {
+    use super::*;
+
+    #[test]
+    fn one_bad_entry_costs_only_itself() {
+        let json = r#"[
+            {"eventIndex": 0, "assignmentValue": {"value": "\ud83d", "typeKind": "String"}},
+            {"eventIndex": 1, "assignmentValue": {"typeKind": "Error"}},
+            {"eventIndex": 2, "assignmentValue": 5},
+            {"eventIndex": 3, "assignmentValue": {"value": "\ud83d\ude00", "typeKind": "String"}}
+        ]"#;
+        let entries: Vec<ValueEntry> = parse_side_channel(json, "value");
+        let kept: Vec<usize> = entries.iter().map(|e| e.event_index).collect();
+        assert_eq!(kept, [0, 1, 3]);
+        let text = |i: usize| entries[i].assignment_value.as_ref().unwrap().value.clone();
+        assert_eq!(text(0), "\u{fffd}");
+        assert_eq!(text(2), "\u{1f600}");
+    }
+
+    #[test]
+    fn only_lone_surrogate_escapes_are_replaced() {
+        for (json, expected) in [
+            (r#""\ud83dx""#, r#""\ufffdx""#),
+            (r#""\ude00\ud83d""#, r#""\ufffd\ufffd""#),
+            (r#""\ud83d\ud83d\ude00""#, r#""\ufffd\ud83d\ude00""#),
+            (r#""\\ud83d \u00e9 \" é""#, r#""\\ud83d \u00e9 \" é""#),
+        ] {
+            assert_eq!(replace_lone_surrogates(json), expected);
+        }
+    }
+}
+
 #[napi]
 pub fn append_events(
     handle: u32,
@@ -1281,20 +1554,9 @@ pub fn append_events(
         )
     })?;
 
-    // Parse values JSON — an array of ValueEntry objects
-    let value_entries: Vec<ValueEntry> = if values_json.is_empty() || values_json == "[]" {
-        vec![]
-    } else {
-        serde_json::from_str(&values_json).unwrap_or_default()
-    };
-
-    // Parse writes JSON — an array of WriteEntryInput objects
-    let write_entries: Vec<WriteEntryInput> = match &writes_json {
-        Some(json) if !json.is_empty() && json != "[]" => {
-            serde_json::from_str(json).unwrap_or_default()
-        }
-        _ => vec![],
-    };
+    let value_entries: Vec<ValueEntry> = parse_side_channel(&values_json, "value");
+    let write_entries: Vec<WriteEntryInput> =
+        parse_side_channel(writes_json.as_deref().unwrap_or(""), "output");
 
     // Build a lookup: event_index -> ValueEntry for quick access
     let mut value_map: HashMap<usize, &ValueEntry> = HashMap::new();
@@ -1308,27 +1570,8 @@ pub fn append_events(
         write_map.insert(entry.event_index, entry);
     }
 
-    // Parse markers JSON — an array of MarkerEntryInput objects.
-    //
-    // Unlike the value / write side channels above this reports a parse
-    // failure instead of defaulting to an empty batch: a marker is a
-    // deliberate declaration by user code, and dropping the whole batch
-    // in silence is exactly the "invisible rather than broken" failure
-    // the shared marker API exists to prevent.
-    let marker_entries: Vec<MarkerEntryInput> = match &markers_json {
-        Some(json) if !json.is_empty() && json != "[]" => match serde_json::from_str(json) {
-            Ok(entries) => entries,
-            Err(err) => {
-                eprintln!(
-                    "[codetracer-js-recorder] could not decode the correlation-marker \
-                     side channel ({err}); {} bytes of markers were dropped from this batch",
-                    json.len(),
-                );
-                vec![]
-            }
-        },
-        _ => vec![],
-    };
+    let marker_entries: Vec<MarkerEntryInput> =
+        parse_side_channel(markers_json.as_deref().unwrap_or(""), "correlation-marker");
     let mut marker_map: HashMap<usize, &MarkerEntryInput> = HashMap::new();
     for entry in &marker_entries {
         marker_map.insert(entry.event_index(), entry);
@@ -1458,40 +1701,41 @@ pub fn append_events(
                 // Emit any pending type/variable-name events before the Call event
                 state.events.extend(pending_events);
 
-                // Anchor the call entry on the function's DEFINITION line.
+                // Call-entry ordering: the Call FIRST, then a Step at the
+                // callee's DEFINITION line.
                 //
                 // The trace-format `entryStep` convention (see
                 // `codetracer-trace-format-nim`, MultiStreamTraceWriter.registerCall)
-                // is the NEXT-STEP semantic: `entryStep` is `w.stepCount` at the
-                // moment of `registerCall`, i.e. the index of the first step the
-                // writer emits AFTER the call opens.  `registerReturn` then
-                // applies a LEAF CLAMP: a callee that emitted no body step at all
+                // is the NEXT-STEP semantic: `registerCall` first flushes the
+                // pending step -- which therefore belongs to the CALLER's frame
+                // -- and records `entryStep` as the index of the first step the
+                // writer emits AFTER the call opens.  `registerReturn` applies a
+                // LEAF CLAMP: a callee that emitted no body step at all
                 // (`stepCount == entryStep`) has its `entryStep` clamped back to
-                // the step flushed just BEFORE the call, so the call entry still
-                // surfaces.  ct-print resolves whichever index results back to a
-                // source line to populate the call record's `entry_step`.
-                //
-                // (An earlier version of this comment said the convention "records
-                // a call entry at `stepCount - 1`".  That describes only the leaf
-                // clamp, and the mistake propagated into the db-backend's flow
-                // documentation before being corrected on 2026-09-11.)
+                // the step flushed just before the call.
                 //
                 // The SWC instrumenter emits `__ct.step(callSite)` at the *call
-                // site* and only emits the callee's first body step AFTER
-                // `__ct.enter`.  Without an intervening step, the call entry would
-                // therefore anchor on the caller's line, not the callee's
-                // definition — the same defect previously seen in the Python
-                // recorder.  Downstream consumers (e.g. function-level incremental
-                // rebuild) expect the call's recorded line to be the function
-                // DEFINITION line, matching the Ruby recorder, whose `:call`
-                // tracepoint fires at the method-definition line and emits
-                // `register_step(def_line)` immediately before `register_call`
-                // (see codetracer-ruby-recorder ext/native_tracer/src/lib.rs).
-                //
-                // Mirror that contract here: emit a Step at the callee's
-                // definition line/col right before the Call so `entryStep`
-                // resolves to the definition line for every callee, including
-                // leaf functions with no further body steps.
+                // site* and the callee's first body step only after
+                // `__ct.enter`.  Emitting the definition-line Step right after
+                // the Call makes it the callee's entry step, at the callee's
+                // depth, so:
+                //   * the call record's `entry_step` resolves to the function's
+                //     definition line, for every callee including leaf
+                //     functions with no body step (consumers such as
+                //     jump-to-definition and function-level incremental rebuild
+                //     rely on this);
+                //   * Step Over / Reverse Step Over from the call site never
+                //     stop on the definition line, because it is not a caller
+                //     step.  A Step emitted BEFORE the Call (this recorder's
+                //     earlier order) is flushed into the caller's frame and
+                //     makes both motions land on the callee's `function` line.
+                // The call's arguments are registered by the replay after
+                // `register_call` and attach to this Step, where they are in
+                // scope.  The Python and Ruby recorders use the same order.
+                state.events.push(TraceEvent::Call(CallRecord {
+                    function_id: id,
+                    args,
+                }));
                 if let Some(func) = state.manifest.functions.get(id) {
                     let column = if state.column_aware {
                         Some(func.col as i64)
@@ -1504,15 +1748,22 @@ pub fn append_events(
                         column,
                     }));
                 }
-
-                state.events.push(TraceEvent::Call(CallRecord {
-                    function_id: id,
-                    args,
-                }));
             }
-            // ret (return)
+            // ret (return), or the exit of a call an exception unwound
             2 => {
                 let mut pending_events: Vec<TraceEvent> = Vec::new();
+                // An unwound call is still a `ret` event, so that an addon
+                // that does not know the `exception` field still closes the
+                // frame; only the record it writes differs.
+                if let Some(exc) = value_map.get(&i).and_then(|e| e.exception.as_ref()) {
+                    let exception =
+                        encoded_to_value_record(exc, &mut state.type_registry, &mut pending_events);
+                    state.events.extend(pending_events);
+                    state
+                        .events
+                        .push(TraceEvent::Unwind(UnwindRecord { exception }));
+                    continue;
+                }
                 let return_value = if let Some(entry) = value_map.get(&i) {
                     if let Some(rv) = &entry.return_value {
                         encoded_to_value_record(rv, &mut state.type_registry, &mut pending_events)
@@ -1721,8 +1972,13 @@ fn local_type_kind_to_upstream(k: TypeKind) -> codetracer_trace_types::TypeKind 
 
 /// Convert a local `ValueRecord` to an upstream `codetracer_trace_types::ValueRecord`,
 /// using the `NimTraceWriter` to allocate type IDs on the fly.
+///
+/// `types` is the registry the local value's `type_id` comes from: `Raw` is
+/// the one local variant more than one kind is recorded as, and only its
+/// `type_id` tells which.
 fn local_value_to_upstream(
     local: &ValueRecord,
+    types: &TypeRegistry,
     writer: &mut NimTraceWriter,
 ) -> codetracer_trace_types::ValueRecord {
     match local {
@@ -1783,8 +2039,15 @@ fn local_value_to_upstream(
                 type_id: tid,
             }
         }
-        ValueRecord::Raw { r, type_id: _ } => {
-            let tid = writer.ensure_type_id(codetracer_trace_types::TypeKind::Raw, "raw");
+        ValueRecord::Raw { r, type_id } => {
+            // A function is `Raw` text like a value the addon does not
+            // model (`encoded_to_value_record`), but it keeps the `function`
+            // type the recording declares (`new_recorder_state`).
+            let tid = if types.id_of(TypeKind::FunctionKind) == Some(*type_id) {
+                writer.ensure_type_id(codetracer_trace_types::TypeKind::FunctionKind, "function")
+            } else {
+                writer.ensure_type_id(codetracer_trace_types::TypeKind::Raw, "raw")
+            };
             codetracer_trace_types::ValueRecord::Raw {
                 r: r.clone(),
                 type_id: tid,
@@ -2109,9 +2372,12 @@ fn write_binary_trace(
                         .find(|(_, &id)| id == a.variable_id)
                         .map(|(name, _)| name.clone())
                         .unwrap_or_else(|| format!("_param{}", a.variable_id));
-                    let v = local_value_to_upstream(&a.value, &mut writer);
-                    // `arg` registers the variable on the current step AND
-                    // stages it for the upcoming call record's args field.
+                    let v = local_value_to_upstream(&a.value, &state.type_registry, &mut writer);
+                    // `arg` stages the value for the upcoming call record's
+                    // args field and holds its step variable back until after
+                    // `register_call`, so it lands on the callee's entry step
+                    // (the definition-line Step that follows the Call), not on
+                    // the caller's call-site step.
                     writer.arg(&var_name, v);
                 }
 
@@ -2120,8 +2386,17 @@ fn write_binary_trace(
                 writer.register_call(fid, Vec::new());
             }
             TraceEvent::Return(rr) => {
-                let v = local_value_to_upstream(&rr.return_value, &mut writer);
+                let v =
+                    local_value_to_upstream(&rr.return_value, &state.type_registry, &mut writer);
                 writer.register_return(v);
+            }
+            TraceEvent::Unwind(ur) => {
+                // Closes the innermost call like `register_return`, with the
+                // exception in place of a return value, so the steps that
+                // follow (the handler's, or the caller's after it) are
+                // attributed to the frame that is really executing.
+                let v = local_value_to_upstream(&ur.exception, &state.type_registry, &mut writer);
+                writer.register_return_exception(&v);
             }
             TraceEvent::Value(fvr) => {
                 // Look up variable name — we need the name string, not just the ID.
@@ -2137,7 +2412,7 @@ fn write_binary_trace(
                     .find(|(_, &id)| id == fvr.variable_id)
                     .map(|(name, _)| name.clone())
                     .unwrap_or_else(|| format!("var_{}", fvr.variable_id));
-                let v = local_value_to_upstream(&fvr.value, &mut writer);
+                let v = local_value_to_upstream(&fvr.value, &state.type_registry, &mut writer);
                 writer.register_variable_with_full_value(&var_name, v);
             }
             TraceEvent::Assignment(ar) => {
@@ -2765,3 +3040,226 @@ pub fn list_ctfs_members(container_path: String) -> Result<Vec<String>> {
     })?;
     Ok(reader.list_files())
 }
+
+#[cfg(test)]
+mod number_value_tests {
+    use super::*;
+
+    fn record(type_kind: &str, value: serde_json::Value) -> ValueRecord {
+        let ev = EncodedValue {
+            value,
+            type_kind: type_kind.to_string(),
+        };
+        encoded_to_value_record(&ev, &mut TypeRegistry::new(), &mut Vec::new())
+    }
+
+    fn float_of(record: ValueRecord) -> f64 {
+        match record {
+            ValueRecord::Float { f, .. } => f.parse::<f64>().expect("a Float's text parses"),
+            other => panic!("expected a Float, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn safe_integer_int_stays_int() {
+        match record("Int", serde_json::json!(5)) {
+            ValueRecord::Int { i, .. } => assert_eq!(i, 5),
+            other => panic!("expected Int 5, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn negative_zero_float_keeps_its_sign() {
+        // As the runtime sends it (`stringifyBatchJson`)...
+        let f = float_of(record("Float", serde_json::json!("-0")));
+        assert!(f == 0.0 && f.is_sign_negative(), "decoded {f}");
+        // ...and as a JSON `-0` token, which serde_json reads as -0.0.
+        let parsed: serde_json::Value = serde_json::from_str("-0").unwrap();
+        let f = float_of(record("Float", parsed));
+        assert!(f == 0.0 && f.is_sign_negative(), "decoded {f}");
+    }
+
+    #[test]
+    fn float_is_decoded_exactly() {
+        // `JSON.stringify` writes the shortest text that round-trips; the
+        // addon must read it back to the same double, not a neighbour.
+        let x: serde_json::Value = serde_json::from_str("1.1805916207174113e+21").unwrap();
+        assert_eq!(float_of(record("Float", x)), 2f64.powi(70));
+        let x: serde_json::Value = serde_json::from_str("0.30000000000000004").unwrap();
+        assert_eq!(float_of(record("Float", x)), 0.1 + 0.2);
+    }
+
+    #[test]
+    fn int_past_i64_falls_back_to_float_not_zero() {
+        // 2^70 as JSON.stringify writes it, and 2^64 as an exact integer
+        // token that does not fit an i64.
+        let big: serde_json::Value = serde_json::from_str("1.1805916207174113e+21").unwrap();
+        assert_eq!(float_of(record("Int", big)), 2f64.powi(70));
+        let past_i64: serde_json::Value = serde_json::from_str("18446744073709551616").unwrap();
+        assert_eq!(float_of(record("Int", past_i64)), 2f64.powi(64));
+        let past_i64_max: serde_json::Value = serde_json::from_str("9223372036854775808").unwrap();
+        assert_eq!(float_of(record("Int", past_i64_max)), 2f64.powi(63));
+    }
+
+    #[test]
+    fn non_number_payload_is_raw_not_zero() {
+        match record("Int", serde_json::json!("not a number")) {
+            ValueRecord::Raw { r, .. } => assert_eq!(r, "not a number"),
+            other => panic!("expected Raw, got {other:?}"),
+        }
+        match record("Float", serde_json::json!(null)) {
+            ValueRecord::Raw { .. } => {}
+            other => panic!("expected Raw, got {other:?}"),
+        }
+        match record("Float", serde_json::json!("Infinity")) {
+            ValueRecord::Raw { .. } => {}
+            other => panic!("expected Raw, got {other:?}"),
+        }
+    }
+}
+
+/// `create_trace_dir`: each recording claims a `trace-<n>` directory of its
+/// own, numbered past every `trace-<n>` already in its output directory.
+#[cfg(test)]
+mod trace_dir_tests {
+    use super::*;
+
+    /// A fresh directory under the system temp dir for one test.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ct-js-trace-dir-{name}-{}-{}",
+            std::process::id(),
+            wall_clock_ns()
+        ));
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn creates_the_output_directory_and_numbers_from_one() {
+        let root = scratch_dir("fresh");
+        let out = root.join("nested").join("out");
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-1"));
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-2"));
+        assert!(out.join("trace-1").is_dir() && out.join("trace-2").is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn numbers_past_every_trace_entry_and_takes_none_of_them() {
+        let out = scratch_dir("existing");
+        fs::create_dir(out.join("trace-1")).unwrap();
+        fs::create_dir(out.join("trace-3")).unwrap();
+        // A file of that name counts too, and is left as it is.
+        fs::write(out.join("trace-4"), b"not a recording").unwrap();
+        // Names that are not `trace-<n>` do not count.
+        for name in ["trace-x", "trace-", "traces-9", "9"] {
+            fs::create_dir(out.join(name)).unwrap();
+        }
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-5"));
+        assert_eq!(fs::read(out.join("trace-4")).unwrap(), b"not a recording");
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn counts_a_file_and_leaves_gaps_below_the_highest() {
+        // Every entry has a gap above it, so no later `create_dir` retry can
+        // make up for a scan that missed one; the highest is a file.
+        let out = scratch_dir("gaps");
+        fs::create_dir(out.join("trace-1")).unwrap();
+        fs::create_dir(out.join("trace-3")).unwrap();
+        fs::write(out.join("trace-7"), b"not a recording").unwrap();
+        assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-8"));
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn takes_the_highest_number_wherever_it_is_listed() {
+        let names = |list: &[&str]| -> Vec<std::ffi::OsString> {
+            list.iter().map(std::ffi::OsString::from).collect()
+        };
+        for order in [
+            ["trace-7", "trace-2", "trace-x", "trace-3"],
+            ["trace-2", "trace-7", "trace-x", "trace-3"],
+            ["trace-2", "trace-3", "trace-x", "trace-7"],
+        ] {
+            assert_eq!(highest_trace_number(&names(&order)), 7, "{order:?}");
+        }
+        assert_eq!(
+            highest_trace_number(&names(&["9", "trace-", "traces-4"])),
+            0
+        );
+    }
+
+    #[test]
+    fn gives_recorders_that_start_at_once_a_directory_each() {
+        const RECORDERS: usize = 8;
+        for round in 0..50 {
+            let out = scratch_dir(&format!("race-{round}"));
+            let start = std::sync::Arc::new(std::sync::Barrier::new(RECORDERS));
+            let claimed: Vec<PathBuf> = (0..RECORDERS)
+                .map(|_| {
+                    let (out, start) = (out.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        create_trace_dir(&out).expect("a trace directory")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|recorder| recorder.join().expect("the recorder thread"))
+                .collect();
+            let mut got: Vec<PathBuf> = claimed.clone();
+            got.sort();
+            got.dedup();
+            assert_eq!(got.len(), RECORDERS, "round {round}: {claimed:?}");
+            let mut want: Vec<PathBuf> = (1..=RECORDERS)
+                .map(|n| out.join(format!("trace-{n}")))
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "round {round}");
+            fs::remove_dir_all(&out).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn numbers_into_an_output_directory_it_cannot_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let out = scratch_dir("unlistable");
+        fs::create_dir(out.join("trace-1")).unwrap();
+        // Writable and searchable but not readable, like a drop box.
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o300)).unwrap();
+        // A user who ignores permissions (root) can still list it: nothing
+        // to check then.
+        if fs::read_dir(&out).is_err() {
+            assert_eq!(create_trace_dir(&out).unwrap(), out.join("trace-2"));
+        }
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn refuses_an_output_directory_that_is_a_file() {
+        let root = scratch_dir("file");
+        let out = root.join("out");
+        fs::write(&out, b"").unwrap();
+        assert!(create_trace_dir(&out).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn refuses_when_no_number_is_left_above_the_highest() {
+        let out = scratch_dir("exhausted");
+        fs::create_dir(out.join(format!("trace-{}", u64::MAX))).unwrap();
+        let err = create_trace_dir(&out).unwrap_err();
+        assert!(
+            err.to_string().contains("no trace-<n> number is left"),
+            "{err}"
+        );
+        fs::remove_dir_all(&out).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod recording_tests;

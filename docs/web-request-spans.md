@@ -37,6 +37,10 @@ codetracer-js-recorder record ./my-app -o ./ct-traces
 codetracer-js-recorder read-spans ./ct-traces/trace-1
 ```
 
+Each recording gets a `trace-<n>` directory of its own, one past the highest
+already in the output directory, so `trace-1` is the first recording made
+there. Read the one `record` printed after "Trace written to:".
+
 The middleware has no dependencies and does nothing when the process is not
 being recorded, so it can stay installed in production. It talks to
 `globalThis.__ct.webRequestStart` / `webRequestStop`, the surface the recorder's

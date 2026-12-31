@@ -29,7 +29,35 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # macOS arm64: temporary exception, runs on GitHub's hosted runner.
+  # Owner: promotions. Follow-up: the leg returns to our own runners when
+  # their capacity is back.
+  choose-macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: macos-26
+      fallback: '["self-hosted","macos","arm64"]'
+
+  # The Linux arm64 leg runs on the runner this job chooses: GitHub's hosted
+  # ubuntu-24.04-arm for a public repository, our own arm64 runners otherwise.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
   reprobuild:
+    needs: [choose-linux-arm64, choose-macos]
+    # Every leg reads only, and every repository it reads is public. The
+    # Linux and macOS arm64 legs may run on machines GitHub hosts.
+    permissions:
+      contents: read
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     strategy:
       fail-fast: false
@@ -40,7 +68,7 @@ jobs:
             runner: [self-hosted, linux, x64]
           - os: linux
             arch: arm64
-            runner: [self-hosted, linux, arm64]
+            # no `runner`: choose-linux-arm64 names it
           - os: macos
             arch: arm64
             runner: [self-hosted, macos, arm64]
@@ -50,55 +78,23 @@ jobs:
           - os: windows
             arch: arm64
             runner: [self-hosted, windows, arm64]
-    runs-on: ${{ matrix.runner }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner || fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
     steps:
       - uses: actions/checkout@v4
-
-      # Mint a GitHub App installation token via the CI Token Provider
-      # app so the reprobuild flake/sibling steps can clone private
-      # metacraft-labs repos (codetracer-native-recorder, runquota,
-      # repo-workspaces, etc.) and so the workspace-lock checkout below
-      # can read metacraft-manifests.  GitHub free plan restricts
-      # org-level secrets with visibility ALL from being readable in
-      # private repos, so we mint per-run tokens from the app secrets
-      # stored at repo level (CI_TOKEN_PROVIDER_APP_ID +
-      # CI_TOKEN_PROVIDER_PRIVATE_KEY).
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: Setup dev env (reprobuild flavor)
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
-          gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          # The Linux arm64 leg, and the macOS leg on a machine GitHub hosts,
+          # get the pull token alone, in every event; the other legs keep the
+          # push token outside pull requests.
+          attic-token: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
-          # The job's Nix GitHub credential has to outlive the hour, because
-          # this job does. An App installation token expires one hour after
-          # it is minted, and on a cold Linux runner setup-dev-env alone takes
-          # about that long: it builds the pinned repro from source (~47 min)
-          # and then realises the dev env. Without these two inputs
-          # setup-dev-env skips its job credential broker, and Nix keeps
-          # presenting `gh-token` after it expires. A 401 from an expired
-          # token is fatal even for a public tarball. In PR #25's linux-x64 job
-          # the token was minted at 14:52:57 and, at 15:52:58, the dev-env
-          # evaluation's fetch of the public `nix-community/fenix` tarball got
-          # `HTTP error 401 "Bad credentials"`. With the App's id and key the
-          # broker re-mints a `contents: read` token before expiry and
-          # rewrites the job's credential files in place, so every later
-          # `nix` and `repro exec` reads a live token. See the `app-id` input
-          # of setup-dev-env. The broker does not run on Windows, so the
-          # Windows legs are unaffected.
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: repro build
         # Builds the conventional `build` collection declared in
@@ -107,13 +103,25 @@ jobs:
         # reprobuild engine identically to `just build`.
         run: dev-exec repro build
 
+      - name: repro graph matches the Justfile
+        # `repro build` and `repro test` must build and test what `just build`
+        # and `just test` do. This reads the Justfile and this host's
+        # `repro graph default` / `repro graph test`, builds and runs nothing,
+        # and names every step one side has and the other lacks
+        # (tests/verify-repro-graph-equivalence.mjs says what it compares).
+        run: dev-exec just verify-repro-graph
+
       - name: repro test
-        # Materialises the `test` collection. It also builds ct-print in the
-        # sibling `../codetracer-trace-format-nim`, which the vitest suite of
-        # `just test (cross-check)` below decodes every recording with:
-        # `repro.nim` declares that compile as an edge, through the sibling's
-        # own `buildCtPrint` constructor, so the declared C compiler and
-        # zstd-dev reach it on every host, Windows included.
+        # Materialises the `test` collection: the cargo tests, the whole
+        # Vitest suite and the guards `just test` runs, after everything
+        # `repro build` builds. Before the suite it also builds the tools the
+        # suite runs from sibling checkouts, as edges of the graph: ct-print
+        # in `../codetracer-trace-format-nim` (through that sibling's own
+        # `buildCtPrint` constructor, so the declared C compiler and zstd-dev
+        # reach it on every host, Windows included), and codetracer's
+        # `ct-jsbound` and `session-manager` with the arguments of
+        # `just build-codetracer-test-bins`. `just test (cross-check)` below
+        # reads the same binaries.
         run: dev-exec repro test
 
       - name: just build (cross-check)
@@ -147,6 +155,9 @@ jobs:
       - name: Build codetracer test binaries
         # The boundary replay tests `just test` runs need `ct-jsbound` and
         # `session-manager` from the codetracer sibling; same recipe as ci.yml.
+        # `repro test` above has already built them, with the same arguments
+        # and into the same target directories; this step keeps the
+        # cross-check independent of what `repro test` did.
         run: dev-exec just build-codetracer-test-bins
 
       - name: just test (cross-check)
@@ -270,8 +281,10 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          # No write credential on a pull request or on a machine GitHub
+          # hosts: with empty keys the action skips the upload and succeeds.
+          access-key-id: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
 
       - name: Mirror reprobuild logs to S3 (non-blocking)
         if: failure()
@@ -283,5 +296,7 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          # No write credential on a pull request or on a machine GitHub
+          # hosts: with empty keys the action skips the upload and succeeds.
+          access-key-id: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(matrix.os == 'linux' && matrix.arch == 'arm64') && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}

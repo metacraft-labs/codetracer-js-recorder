@@ -33,6 +33,32 @@ codetracer-js-recorder record examples/hello.js -o /tmp/my-traces
 codetracer-js-recorder record ./src --out-dir ./traces -- --port 3000
 ```
 
+## Exceptions
+
+Every instrumented function body runs inside a guard,
+`try { … } catch (e) { throw __ct.unwind ? __ct.unwind(fnId, e) : e; }`, so a
+call that an exception leaves records its exit, with the exception, and the
+steps after the `catch` are in the frame that runs them. The exception is
+thrown on unchanged: the same object, with the stack it was created with. In
+a browser recording the exit carries no value, because the browser runtime's
+message has no field for an exception. A runtime older than the instrumenter,
+which has no `unwind`, gets the exception unchanged and records no exit.
+
+Two differences are visible:
+
+- For an exception nobody catches, Node prints the line of the outermost
+  guard's `throw __ct.unwind(…)` above the stack, not the program's `throw`.
+  The stack below it is the error's own.
+- WebKit's inspector report of an uncaught error (what Web Inspector and
+  Playwright's `pageerror` show) names only the outermost frame. Chromium and
+  Firefox are unchanged, and so is the error's `stack` in every engine.
+
+Cost, measured on four real programs (a parser, a library's test fixtures, a
+YAML round trip, a Markdown renderer) in Node 22: recorded, 0 to 4 % slower
+(at most about 9 %), with 0.4 to 1.8 % more instructions. Instrumented code
+run without recording costs about +3 % instructions, and up to about +12 %
+for a program made of one-line functions.
+
 ## Output format: CTFS
 
 The recorder always writes the canonical CodeTracer multi-stream
@@ -56,6 +82,11 @@ ct-print --summary /path/to/traces/trace-1/<program>.ct
 ```
 
 ## Output directory structure
+
+Each recording is written to a `trace-<N>` directory of its own, `N` one
+past the highest `trace-<N>` already in `<out-dir>`; earlier recordings are
+kept. `record` prints the directory after "Trace written to:" (a plain
+listing sorts `trace-10` before `trace-9`).
 
 ```
 <out-dir>/
@@ -97,8 +128,11 @@ fallback for a CLI flag (the flag wins when both are given):
 
 CLI flags always take precedence over environment variables.  When
 `CODETRACER_JS_RECORDER_DISABLED` is truthy at the CLI layer, the
-recorder exits cleanly without spawning the target Node process and
-without writing any trace artefacts.
+recorder writes no trace artefacts but still runs the target,
+uninstrumented, with plain `node`, and exits with the target's exit
+status, as it does when recording: 128+N when signal N kills the
+target.  A CI pipeline that opts out of recording therefore still sees
+the target fail.
 
 ## Repository layout
 

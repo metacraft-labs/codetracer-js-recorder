@@ -69,6 +69,15 @@ build-codetracer-test-bins:
       --manifest-path ../codetracer/src/backend-manager/Cargo.toml \
       --target-dir ../codetracer/src/backend-manager/target
 
+# Check that the Repro recipe (repro.nim) builds and tests what `just build`
+# and `just test` do, in both directions: it reads the Justfile and this
+# host's `repro graph default` / `repro graph test` and builds and runs
+# nothing (tests/verify-repro-graph-equivalence.mjs says what it compares).
+# Needs the `repro` CLI, so it is not part of `just test`; CI's reprobuild
+# workflow runs it after `repro build`.
+verify-repro-graph:
+    node tests/verify-repro-graph-equivalence.mjs
+
 # Verify the vendored JS boundary log vectors (tests/boundary/vectors/)
 # against their SHA256SUMS and, when the codetracer sibling is checked out,
 # against the Rust side that writes them (libs/jsbound/vectors). Re-vendor
@@ -96,10 +105,14 @@ verify-cli-convention:
 build-native: install
     bash scripts/build-native.sh
 
-# Build all packages
+# Build all packages. `npm install` (in `install`) runs before `dist/` exists,
+# so npm skips the CLI's bin link; `npm rebuild` links it once the CLI is
+# built, and the last step checks the link (tests/verify-cli-bin-linked.sh).
 build: install
     just build-native
     npm run build
+    npm rebuild --ignore-scripts @codetracer/cli
+    bash tests/verify-cli-bin-linked.sh
 
 # Format Rust code
 format-rust:
@@ -156,6 +169,9 @@ bump-version version:
         "packages/cli/package.json",
         "packages/instrumenter/package.json",
         "packages/runtime/package.json",
+        "packages/runtime-browser/package.json",
+        "packages/boundary-format/package.json",
+        "packages/boundary-shim/package.json",
     ] if Path(p).exists()]
     if not pkgs:
         sys.exit("no package.json found")
@@ -179,16 +195,30 @@ bump-version version:
 # builds a release artifact and `verify-package <channel>` checks it, with a
 # `build-<channel>` / `verify-<channel>` shortcut per channel. The JS
 # language-ecosystem recorder has a single channel: npm.
+#
+# The npm channel publishes packages/cli (`@codetracer/cli`), whose
+# `codetracer-js-recorder` bin is the recorder's entry point. Never the
+# repository root: that is the npm workspace root, which is private (npm
+# refuses to publish it) and holds no entry point. scripts/npm-package.mjs
+# packs and verifies the package, and .github/workflows/publish-npm.yml
+# publishes the tarballs it verified, only after `npm-package.mjs installable`
+# passes.
+# Pinned by tests/packaging/npm-channel.test.ts.
 
 # Build a release artifact for the given channel.
 # Supported channels: npm
+#
+# npm: dist/<package>-<version>.tgz, replacing any older .tgz in dist/. The
+# packaging test answers this recipe's `just build` with a stub on PATH (the
+# suite runs after `just test` has built everything), so the build stays a
+# `just build` call.
 build-package channel:
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{channel}}" in
         npm)
-            just build
-            npm pack --pack-destination dist
+            CT_RELEASE_BUILD=1 just build
+            node scripts/npm-package.mjs pack dist
             ;;
         *)
             echo "::error::unknown channel '{{channel}}'. JS recorder only supports 'npm'." >&2
@@ -197,27 +227,28 @@ build-package channel:
     esac
 
 # Verify the artifact produced by `build-package <channel>`.
+#
+# npm: dist/ holds the release's tarballs alone (the recorder, its internal
+# packages and this platform's native addon), `npm pack --dry-run` of each
+# package matches its tarball, npm publishes the recorder with its entry point,
+# and no file names the building machine. See scripts/npm-package.mjs.
 verify-package channel:
-    #!/usr/bin/env python3
-    import os, sys, tarfile
-    from pathlib import Path
-    ch = "{{channel}}"
-    strict = os.environ.get("CT_VERIFY_STRICT") == "1"
-    if ch != "npm":
-        print(f"::error::unknown channel {ch!r}; JS recorder only supports 'npm'")
-        sys.exit(1)
-    dist = Path("dist")
-    tgzs = list(dist.glob("*.tgz")) if dist.exists() else []
-    if not tgzs:
-        print(f"[verify] no .tgz in {dist} — run `just build-package npm` first")
-        sys.exit(0 if not strict else 1)
-    for t in tgzs:
-        with tarfile.open(t, "r:gz") as tf:
-            names = tf.getnames()
-        if not any(n.endswith("package.json") for n in names):
-            print(f"::error::tgz {t.name} missing package.json")
-            sys.exit(1)
-        print(f"[verify] tgz {t.name} OK")
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{channel}}" != npm ]; then
+        echo "::error::unknown channel '{{channel}}'; JS recorder only supports 'npm'"
+        exit 1
+    fi
+    # A glob, not `compgen -G`: compgen is a programmable-completion builtin
+    # that a bash built without readline (Nix's default `bash`) lacks.
+    shopt -s nullglob
+    tarballs=(dist/*.tgz)
+    if [ "${#tarballs[@]}" -eq 0 ]; then
+        echo "[verify] no .tgz in dist — run \`just build-package npm\` first"
+        if [ "${CT_VERIFY_STRICT:-}" = 1 ]; then exit 1; fi
+        exit 0
+    fi
+    node scripts/npm-package.mjs verify dist
 
 # Per-channel shortcut.
 build-npm:
@@ -261,7 +292,7 @@ demo-request-panel-js SCHEDULE="sequential": build
       exit 1
     fi
     # Leave the path the recipe used in a marker file rather than making the
-    # caller guess the handle number.
+    # caller guess the trace directory's number.
     printf '%s' "$trace_dir" > "$demo_dir/.trace_dir"
     echo "[demo] recorded session in $trace_dir"
     # Print the spans straight out of the container, through the canonical Nim

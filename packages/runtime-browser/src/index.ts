@@ -26,6 +26,15 @@
  * `<script>` injection.
  */
 
+/**
+ * `Promise.resolve`, bound to `Promise`, as it was when this module loaded,
+ * for `resolve` (an async generator's instrumented `return`): a program
+ * that replaces `Promise`, `Promise.resolve` or `Function.prototype.call`
+ * afterwards does not change what that uses.
+ */
+const promiseResolve: (value: unknown) => Promise<unknown> =
+  Promise.resolve.bind(Promise);
+
 // ── JSON event vocabulary ───────────────────────────────────────────────
 //
 // These shapes mirror the canonical `TraceLowLevelEvent` enum of the
@@ -450,9 +459,17 @@ function encodeInner(
             typeKind: "Raw",
           };
         }
-        return Number.isInteger(value)
-          ? { value, typeKind: "Int" }
-          : { value, typeKind: "Float" };
+        // `numberTypeKind()` in packages/runtime/src/runtime.ts: an `Int`
+        // only when a safe integer and not -0 (an `Int` has no negative
+        // zero, and past 2^53 an integer is no longer exact); every other
+        // finite number is a `Float`.
+        return {
+          value,
+          typeKind:
+            Number.isSafeInteger(value) && !Object.is(value, -0)
+              ? "Int"
+              : "Float",
+        };
       case "string": {
         const truncated =
           value.length > MAX_STRING_LENGTH
@@ -466,7 +483,7 @@ function encodeInner(
         return { value: value.toString(), typeKind: "Raw" };
       case "function":
         return {
-          value: (value as { name?: string }).name || "anonymous",
+          value: asText((value as { name?: string }).name || "anonymous"),
           typeKind: "FunctionKind",
         };
       case "object":
@@ -477,6 +494,18 @@ function encodeInner(
   } catch {
     return { value: "[encoding error]", typeKind: "Raw" };
   }
+}
+
+/**
+ * A function's name or an error's message as text. A program may set either
+ * to anything; a BigInt or a cyclic object there would make `JSON.stringify`
+ * throw and cost the queue of messages this value is sent with. An object is
+ * not turned into text, which could run the program's own `toString`.
+ */
+function asText(text: unknown): string {
+  if (typeof text === "string") return text;
+  if (typeof text === "function") return "[function]";
+  return typeof text === "object" && text !== null ? "[object]" : String(text);
 }
 
 function encodeObject(
@@ -497,7 +526,7 @@ function encodeObject(
       return { value: obj.toString(), typeKind: "Raw" };
     }
     if (obj instanceof Error) {
-      return { value: obj.message, typeKind: "Error" };
+      return { value: asText(obj.message), typeKind: "Error" };
     }
     if (Array.isArray(obj)) {
       const total = obj.length;
@@ -571,6 +600,22 @@ export interface CtBrowserRuntime {
   step(siteId: number, locals?: readonly unknown[]): void;
   enter(fnId: number, argsLike: IArguments | unknown[]): void;
   ret(fnId: number, value?: unknown): unknown;
+  /**
+   * An exception left the call to `fnId` (`throw __ct.unwind(fnId, e)`
+   * from the instrumenter's `catch` around each function body); returns
+   * `exception` unchanged. The daemon's `Return` message has no exception
+   * field, and widening it is a wire-protocol change of its own, so the
+   * frame is closed by a `Return` with no value: closing it is what keeps
+   * the handler's steps in the catching frame.
+   */
+  unwind(fnId: number, exception: unknown): unknown;
+  /**
+   * `Promise.resolve(value)` as it was when the runtime loaded: an async
+   * generator's instrumented `return` turns its value into a promise with
+   * it, once, so that a program that replaces `Promise.resolve` is not
+   * changed.
+   */
+  resolve(value: unknown): Promise<unknown>;
   write(siteId: number, value?: unknown): void;
   value(name: string, value: unknown): void;
   /**
@@ -823,6 +868,17 @@ export function createBrowserRuntime(
       });
       return value;
     },
+    unwind(fnId: number, exception: unknown): unknown {
+      enqueue({
+        kind: "Return",
+        fnId,
+        returnValue: encodeValue(undefined),
+      });
+      return exception;
+    },
+    resolve(value: unknown): Promise<unknown> {
+      return promiseResolve(value);
+    },
     write(siteId: number, value?: unknown): void {
       enqueue({ kind: "Assignment", siteId, value: encodeValue(value) });
     },
@@ -887,6 +943,12 @@ function noopRuntime(endpoint = ""): CtBrowserRuntime {
     enter(): void {},
     ret(_fnId: number, value?: unknown): unknown {
       return value;
+    },
+    unwind(_fnId: number, exception: unknown): unknown {
+      return exception;
+    },
+    resolve(value: unknown): Promise<unknown> {
+      return promiseResolve(value);
     },
     write(): void {},
     value(): void {},

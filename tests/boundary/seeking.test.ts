@@ -553,6 +553,72 @@ describe("range materialisation", () => {
     TIMEOUT,
   );
 
+  it(
+    "a_call_an_exception_left_is_not_open_at_the_next_checkpoint",
+    async () => {
+      // A session whose clicks 2 and 5 call a function that throws two
+      // frames below the handler, which catches it (fixtures/
+      // seeking-throw.js). Each unwound call reports its exit, so every
+      // checkpoint has no frame open and a range bounded right after a
+      // throwing click is cut there, not widened.
+      const throwRecords = await shipped.record(
+        "seeking-throw.html",
+        clickThrough,
+      );
+      const throwCt = assemble(shipped, throwRecords);
+      const cks = checkpointsOf(throwRecords);
+      expect(cks.length).toBeGreaterThanOrEqual(CLICKS);
+
+      const full = await materialise(throwCt);
+      expect(full.report.error).toBeUndefined();
+      expect(full.report.status).toBe("replayed");
+      const fullTrace = ctPrintFull(full.out);
+      const at = full.report.checkpointTrace!;
+      expect(at.map((p) => p.seq)).toEqual(cks.map((c) => c.seq.toString()));
+      // Vacuity guard: the exception really left midPass and deepThrow,
+      // twice each, so the frames below were unwound.
+      const entered = (fn: string) =>
+        fullTrace.events.filter(
+          (e) => e.kind === "call_entry" && e.function === fn,
+        ).length;
+      expect(entered("deepThrow")).toBe(2);
+      expect(entered("midPass")).toBe(2);
+      // The property: no checkpoint has a frame open.
+      expect(at.map((p) => p.open)).toEqual(cks.map(() => 0));
+
+      // A range from the checkpoint after the first throwing click to the
+      // one after the second is kept as asked and equals that slice of the
+      // full trace.
+      const from = cks[1];
+      const to = cks[4];
+      const r = await materialise(throwCt, {
+        seqFrom: from.seq,
+        seqTo: to.seq,
+      });
+      expect(r.report.error).toBeUndefined();
+      expect(r.report.status).toBe("replayed");
+      expect(r.report.range).toEqual({
+        seqFrom: from.seq.toString(),
+        seqTo: to.seq.toString(),
+        from: expect.objectContaining({ seq: from.seq.toString() }),
+        to: expect.objectContaining({ seq: to.seq.toString() }),
+        widened: false,
+      });
+      const position = (c: RecordOf<"Checkpoint">) =>
+        at.find((x) => x.seq === c.seq.toString())!;
+      expectSliceOfFull(
+        "range across the throwing clicks",
+        r.out,
+        fullTrace.events,
+        from,
+        to,
+        position(from),
+        position(to),
+      );
+    },
+    TIMEOUT,
+  );
+
   it("range_bounds_are_found_in_the_checkpoint_index", () => {
     const rows: CheckpointRow[] = [10n, 20n, 30n].map((seq, i) => ({
       ordinal: i,

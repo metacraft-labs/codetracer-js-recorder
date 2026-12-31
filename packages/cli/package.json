@@ -2,12 +2,21 @@
   "name": "@codetracer/cli",
   "version": "0.1.0",
   "license": "Apache-2.0",
-  "private": true,
   "description": "CodeTracer JS recorder CLI — instrument and record commands",
+  "homepage": "https://codetracer.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/metacraft-labs/codetracer-js-recorder.git",
+    "directory": "packages/cli"
+  },
   "main": "dist/index.js",
   "bin": {
     "codetracer-js-recorder": "dist/index.js"
   },
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "build": "tsc"
   },

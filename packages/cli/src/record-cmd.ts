@@ -3,12 +3,14 @@
  *
  * Usage: codetracer-js-recorder record <file> [-o|--out-dir <dir>] [-- app-args...]
  *
- * 1. Instruments the entry file (and directory siblings if entry is a dir).
+ * 1. Instruments the entry file (and directory siblings if entry is a dir,
+ *    or the modules a file entry loads by a relative path).
  * 2. Creates a temp directory with:
- *    - Instrumented source code
+ *    - Instrumented source code (and, for a directory entry, the
+ *      directory's other files, copied as they are)
  *    - codetracer.manifest.json
- *    - __ct_runner.js — a bootstrap script that sets up the runtime + addon
- * 3. Executes __ct_runner.js with Node.js as a child process.
+ *    - __ct_runner.cjs — a bootstrap script that sets up the runtime + addon
+ * 3. Executes __ct_runner.cjs with Node.js as a child process.
  * 4. Reports the trace directory path on completion.
  *
  * The recorder always writes the canonical CTFS multi-stream container into
@@ -19,9 +21,14 @@
  *
  * Environment variables (each a fallback for the flag it names; the flag wins):
  *   CODETRACER_JS_RECORDER_OUT_DIR    Fallback for --out-dir.
- *   CODETRACER_JS_RECORDER_DISABLED   When set to "1" / "true", skip recording
- *                                     entirely and exit 0 without running the
- *                                     target program.
+ *   CODETRACER_JS_RECORDER_INCLUDE    Fallback for --include (comma-separated).
+ *   CODETRACER_JS_RECORDER_EXCLUDE    Fallback for --exclude (comma-separated).
+ *   CODETRACER_JS_RECORDER_DISABLED   When set to "1" / "true", write no trace
+ *                                     but still run the target program,
+ *                                     uninstrumented, with plain `node`, and
+ *                                     exit with its exit status as when
+ *                                     recording (128+N when signal N kills
+ *                                     it).
  */
 
 import * as fs from "node:fs";
@@ -38,7 +45,14 @@ import {
 // The generated runner re-implements the runtime inline (it must be a
 // dependency-free CommonJS script), but the *budgets* it encodes with
 // are imported from the real runtime so the two cannot drift.
-import { DEFAULT_STEP_LOCALS_MAX_SIZE } from "@codetracer/runtime";
+import {
+  DEFAULT_STEP_LOCALS_MAX_SIZE,
+  readStepLocalsMaxNodes,
+} from "@codetracer/runtime";
+import { globsFromFlagOrEnv } from "./filter-globs.js";
+import { addonPath as resolveAddonPath } from "./native-addon.js";
+import { nodeExecutable } from "./node-executable.js";
+import { nodeVersionProblem } from "./node-version.js";
 import type {
   ManifestSlice,
   FilterOptions,
@@ -46,12 +60,36 @@ import type {
 } from "@codetracer/instrumenter";
 
 /**
- * Recursively collect all instrumentable files under a directory.
- *
- * Uses glob-based include/exclude filtering via picomatch.
- * By default, includes all JS/TS files and excludes node_modules.
+ * The directories, by name, that the walk of a directory entry does not
+ * descend into. `node_modules` is linked into the staging directory instead
+ * (`linkNodeModules`), never copied: a copy made through that link would
+ * write into the project's own `node_modules`. `.git` holds the
+ * repository's history, which can be far larger than the program, and
+ * changes while `git` runs (its lock files come and go); a program that
+ * reads it finds nothing there under `record`.
  */
-function collectFiles(dir: string, filterOpts?: FilterOptions): string[] {
+const UNSTAGED_DIRECTORIES: ReadonlySet<string> = new Set([
+  "node_modules",
+  ".git",
+]);
+
+/**
+ * Recursively collect the files of a directory entry: every regular file
+ * under `dir`, in the order the walk meets them, except those inside an
+ * {@link UNSTAGED_DIRECTORIES} directory or inside `outputDir`, the
+ * recording's own output directory, when it lies in `dir` (`record .`
+ * writes to `./ct-traces/`, and each trace there keeps a copy of the
+ * program's sources, which would otherwise be staged, instrumented and even
+ * taken for the program's `index.js`).
+ *
+ * The program runs from a staging copy of the directory, so the copy must
+ * hold every file the program may load or read, not only the sources that
+ * are instrumented: under `node`, `require("./config.json")` or a data file
+ * read next to `__dirname` resolves against the directory itself. The
+ * caller decides which of these files are instrumented and copies the rest
+ * as they are.
+ */
+function collectFiles(dir: string, outputDir: string): string[] {
   const results: string[] = [];
 
   function walk(current: string): void {
@@ -59,19 +97,108 @@ function collectFiles(dir: string, filterOpts?: FilterOptions): string[] {
     for (const entry of entries) {
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
-        walk(fullPath);
-      } else if (entry.isFile()) {
-        // Use relative path for glob matching
-        const relPath = path.relative(dir, fullPath);
-        if (shouldInstrument(relPath, filterOpts)) {
-          results.push(fullPath);
+        if (!UNSTAGED_DIRECTORIES.has(entry.name) && fullPath !== outputDir) {
+          walk(fullPath);
         }
+      } else if (entry.isFile()) {
+        results.push(fullPath);
       }
     }
   }
 
   walk(dir);
   return results;
+}
+
+/** A JavaScript or TypeScript source file, by its name. */
+const SOURCE_FILE = /\.[cm]?[jt]sx?$/;
+
+/**
+ * A relative module specifier in a source text: `import … from "./x"`,
+ * `export … from "./x"`, `import "./x"`, `import("./x")`, `require("./x")`.
+ * Matching text, not syntax, can only name a file too many (one mentioned
+ * in a comment), which is then staged and never loaded.
+ */
+const RELATIVE_SPECIFIER =
+  /(?:\bfrom|\bimport|\brequire)\s*\(?\s*(["'`])(\.{1,2}\/[^"'`\n]+)\1/g;
+
+/** The file a relative specifier names, as CommonJS and ES modules look it up. */
+function resolveRelativeModule(from: string, specifier: string): string | null {
+  const target = path.resolve(path.dirname(from), specifier);
+  const candidates = [
+    target,
+    ...[".js", ".json", ".mjs", ".cjs", ".ts"].map((ext) => target + ext),
+    ...["index.js", "index.json"].map((name) => path.join(target, name)),
+  ];
+  for (const candidate of candidates) {
+    if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * A file entry and every module it reaches through relative specifiers,
+ * entry first, in the order they are found.
+ *
+ * The program runs from a staging copy, where a specifier like `./lib.js`
+ * finds only what was staged, so these files are staged beside the entry.
+ * Dependencies in `node_modules` are linked (`linkNodeModules`), not
+ * collected. A specifier computed at run time is not found here; the runner
+ * resolves it against the original location (`resolveFromOriginals`).
+ *
+ * Node knows a module by its real path, so files are collected by theirs: a
+ * module reached through a symlink as well is staged once. When they all lie
+ * in the entry's directory they are named the way the caller named that.
+ */
+function collectModules(entry: string): string[] {
+  const found = [fs.realpathSync(entry)];
+  const seen = new Set(found);
+  for (let i = 0; i < found.length; i++) {
+    const file = found[i];
+    if (!SOURCE_FILE.test(file)) continue;
+    let code: string;
+    try {
+      code = fs.readFileSync(file, "utf-8");
+    } catch {
+      continue; // unreadable: `node` reports it if the program loads it
+    }
+    for (const match of code.matchAll(RELATIVE_SPECIFIER)) {
+      const named = resolveRelativeModule(file, match[2]);
+      const target = named === null ? null : fs.realpathSync(named);
+      if (target === null || seen.has(target)) continue;
+      if (target.split(path.sep).includes("node_modules")) continue;
+      seen.add(target);
+      found.push(target);
+    }
+  }
+  const dir = path.dirname(entry);
+  const inDir = found.map((file) => path.relative(fs.realpathSync(dir), file));
+  return inDir.some((rel) => rel.split(path.sep)[0] === "..")
+    ? found
+    : inDir.map((rel) => path.join(dir, rel));
+}
+
+/**
+ * Give a staged copy the modification time of its source. The runner takes a
+ * source newer than its copy for one the program changed (`staged`), which a
+ * file dated in the future would otherwise always be.
+ */
+function keepFileTime(source: string, copy: string): void {
+  const { atime, mtime } = fs.statSync(source);
+  fs.utimesSync(copy, atime, mtime);
+}
+
+/** The deepest directory that holds all of `files`. */
+function commonDirectory(files: string[]): string {
+  let dir = path.dirname(files[0]);
+  for (const file of files) {
+    while (path.relative(dir, file).split(path.sep)[0] === "..") {
+      dir = path.dirname(dir);
+    }
+  }
+  return dir;
 }
 
 /**
@@ -261,8 +388,14 @@ JSON / text conversion of the produced bundle.`,
     entryFile: entryFile!,
     outDir,
     appArgs,
-    include,
-    exclude,
+    include: globsFromFlagOrEnv(
+      include,
+      process.env.CODETRACER_JS_RECORDER_INCLUDE,
+    ),
+    exclude: globsFromFlagOrEnv(
+      exclude,
+      process.env.CODETRACER_JS_RECORDER_EXCLUDE,
+    ),
     columnAware,
     autoformat,
   };
@@ -302,6 +435,9 @@ function generateRunner(opts: {
   addonPath: string;
   manifestPath: string;
   instrumentedEntry: string;
+  /** The staging directory, and the directory it is the copy of. */
+  stagingDir: string;
+  baseDir: string;
   outDir: string;
   program: string;
   appArgs: string[];
@@ -318,6 +454,7 @@ function generateRunner(opts: {
    * the recorded program's own environment cannot change it midway.
    */
   stepLocalsMaxSize: number;
+  stepLocalsMaxNodes: number;
 }): string {
   // Escape paths for embedding in JS strings (handle backslashes on Windows)
   const esc = (s: string) => JSON.stringify(s);
@@ -353,18 +490,46 @@ var DEFAULT_MAX_SIZE = 100;
 // sync with DEFAULT_STEP_LOCALS_MAX_SIZE in packages/runtime/src/runtime.ts
 // and resolved from the same environment variable.
 var STEP_LOCALS_MAX_SIZE = ${JSON.stringify(opts.stepLocalsMaxSize)};
+// How many nested values one step snapshot may hold, over all its locals:
+// DEFAULT_STEP_LOCALS_MAX_NODES in packages/runtime/src/runtime.ts.
+var STEP_LOCALS_MAX_NODES = ${JSON.stringify(opts.stepLocalsMaxNodes)};
 
-// \`maxSize\` is the per-collection breadth budget.  It is a parameter
+// \`limits.maxSize\` is the per-collection breadth budget.  It is a parameter
 // rather than a constant because the M37 per-step visible-locals
 // snapshot re-encodes every live binding on every step: a collection a
 // loop grows would otherwise cost O(steps x size), and encoding it would
 // dominate the recording.  Step snapshots pass a tighter budget; the
 // write event that records a binding on the step it is assigned still
 // uses the full one, so the complete value stays in the trace.
-function encodeValue(value, depth, seen, maxSize) {
+// Armed when encodeValue produces a Float of -0. stringifyBatchJson (below)
+// uses the replacer only while this is set; flushBuffer clears it.
+// Encoding can run the program's own code (a getter), which can flush and
+// clear it before the event holding an encoded -0 is pushed, so the push
+// sites re-arm it from negativeZeroEncodes (armIfEncodedNegativeZero()
+// in packages/runtime/src/runtime.ts).
+var batchHasNegativeZero = false;
+var negativeZeroEncodes = 0;
+function armIfEncodedNegativeZero(encodesBefore) {
+  if (negativeZeroEncodes !== encodesBefore) batchHasNegativeZero = true;
+}
+// takeNodes() in packages/runtime/src/runtime.ts: how many members of a
+// collection to encode, paid for before any of them is.
+function takeNodes(total, limits) {
+  var n = Math.min(total, limits.maxSize, limits.nodesLeft);
+  limits.nodesLeft -= n;
+  return n;
+}
+// asText() in packages/runtime/src/runtime.ts: a name or a message, which a
+// program may set to anything, as text JSON.stringify cannot fail on.
+function asText(text) {
+  if (typeof text === "string") return text;
+  if (typeof text === "function") return "[function]";
+  return typeof text === "object" && text !== null ? "[object]" : String(text);
+}
+function encodeValue(value, depth, seen, limits) {
   if (depth === undefined) depth = 0;
   if (seen === undefined) seen = new WeakSet();
-  if (maxSize === undefined) maxSize = DEFAULT_MAX_SIZE;
+  if (limits === undefined) limits = { maxSize: DEFAULT_MAX_SIZE, nodesLeft: Infinity };
   try {
     if (value === undefined) return { value: null, typeKind: "None" };
     if (value === null) return { value: null, typeKind: "None" };
@@ -373,13 +538,17 @@ function encodeValue(value, depth, seen, maxSize) {
       case "number":
         if (value !== value) return { value: "NaN", typeKind: "Raw" };
         if (!isFinite(value)) return { value: value > 0 ? "Infinity" : "-Infinity", typeKind: "Raw" };
-        if (Number.isInteger(value)) return { value: value, typeKind: "Int" };
-        return { value: value, typeKind: "Float" };
+        // numberTypeKind() in packages/runtime/src/runtime.ts: an Int only
+        // when a safe integer and not -0, every other finite number a Float.
+        // A Float of -0 arms batchHasNegativeZero; plain JSON.stringify
+        // would write it as 0.
+        if (Object.is(value, -0)) { batchHasNegativeZero = true; negativeZeroEncodes++; }
+        return { value: value, typeKind: Number.isSafeInteger(value) && !Object.is(value, -0) ? "Int" : "Float" };
       case "string":
         return { value: value.length > MAX_STRING_LENGTH ? value.slice(0, MAX_STRING_LENGTH) : value, typeKind: "String" };
       case "bigint": return { value: value.toString(), typeKind: "BigInt" };
       case "symbol": return { value: value.toString(), typeKind: "Raw" };
-      case "function": return { value: value.name || "anonymous", typeKind: "FunctionKind" };
+      case "function": return { value: asText(value.name || "anonymous"), typeKind: "FunctionKind" };
       case "object": {
         if (seen.has(value)) return { value: "[circular]", typeKind: "Raw" };
         if (depth >= DEFAULT_MAX_DEPTH) return { value: "[depth limit]", typeKind: "Raw" };
@@ -387,56 +556,64 @@ function encodeValue(value, depth, seen, maxSize) {
         try {
           if (value instanceof Date) return { value: value.toISOString(), typeKind: "Raw" };
           if (value instanceof RegExp) return { value: value.toString(), typeKind: "Raw" };
-          if (value instanceof Error) return { value: value.message, typeKind: "Error" };
+          if (value instanceof Error) return { value: asText(value.message), typeKind: "Error" };
+          // The addon writes an array or an object as the placeholder
+          // "[...]" / "{...}" and drops what is in it
+          // (local_value_to_upstream() in crates/recorder_native/src/lib.rs),
+          // so its contents are encoded only inside a Map or a Set, which the
+          // trace keeps as text. At depth 0 that would be work for nothing at
+          // every step, call and assignment.
           if (Array.isArray(value)) {
+            if (depth === 0) return { value: [], typeKind: "Seq" };
             var total = value.length;
-            var limit = Math.min(total, maxSize);
+            var limit = takeNodes(total, limits);
             var elements = [];
-            for (var i = 0; i < limit; i++) elements.push(encodeValue(value[i], depth + 1, seen, maxSize));
-            if (total > maxSize) elements.push({ value: "[... " + (total - maxSize) + " more]", typeKind: "Raw" });
+            for (var i = 0; i < limit; i++) elements.push(encodeValue(value[i], depth + 1, seen, limits));
+            if (total > limit) elements.push({ value: "[... " + (total - limit) + " more]", typeKind: "Raw" });
             return { value: elements, typeKind: "Seq" };
           }
           if (value instanceof Map) {
             var mapTotal = value.size;
-            var mapLimit = Math.min(mapTotal, maxSize);
+            var mapLimit = takeNodes(mapTotal, limits);
             var mapEntries = [];
             var mapCount = 0;
             value.forEach(function(v, k) {
               if (mapCount < mapLimit) {
-                mapEntries.push({ key: encodeValue(k, depth + 1, seen, maxSize), value: encodeValue(v, depth + 1, seen, maxSize) });
+                mapEntries.push({ key: encodeValue(k, depth + 1, seen, limits), value: encodeValue(v, depth + 1, seen, limits) });
                 mapCount++;
               }
             });
-            if (mapTotal > maxSize) mapEntries.push({ key: { value: "[... " + (mapTotal - maxSize) + " more]", typeKind: "Raw" }, value: { value: null, typeKind: "None" } });
+            if (mapTotal > mapLimit) mapEntries.push({ key: { value: "[... " + (mapTotal - mapLimit) + " more]", typeKind: "Raw" }, value: { value: null, typeKind: "None" } });
             return { value: mapEntries, typeKind: "TableKind" };
           }
           if (value instanceof Set) {
             var setTotal = value.size;
-            var setLimit = Math.min(setTotal, maxSize);
+            var setLimit = takeNodes(setTotal, limits);
             var setElements = [];
             var setCount = 0;
             value.forEach(function(v) {
               if (setCount < setLimit) {
-                setElements.push(encodeValue(v, depth + 1, seen, maxSize));
+                setElements.push(encodeValue(v, depth + 1, seen, limits));
                 setCount++;
               }
             });
-            if (setTotal > maxSize) setElements.push({ value: "[... " + (setTotal - maxSize) + " more]", typeKind: "Raw" });
+            if (setTotal > setLimit) setElements.push({ value: "[... " + (setTotal - setLimit) + " more]", typeKind: "Raw" });
             return { value: setElements, typeKind: "Set" };
           }
           // Plain object
+          if (depth === 0) return { value: { fields: [] }, typeKind: "Struct" };
           var keys;
           try { keys = Object.keys(value); } catch(e) { return { value: "[object]", typeKind: "Raw" }; }
           var objTotal = keys.length;
-          var objLimit = Math.min(objTotal, maxSize);
+          var objLimit = takeNodes(objTotal, limits);
           var fields = [];
           for (var j = 0; j < objLimit; j++) {
             var k = keys[j];
             var v;
             try { v = value[k]; } catch(e) { v = "[access error]"; }
-            fields.push({ name: k, value: encodeValue(v, depth + 1, seen, maxSize) });
+            fields.push({ name: k, value: encodeValue(v, depth + 1, seen, limits) });
           }
-          if (objTotal > maxSize) fields.push({ name: "[... " + (objTotal - maxSize) + " more]", value: { value: null, typeKind: "None" } });
+          if (objTotal > objLimit) fields.push({ name: "[... " + (objTotal - objLimit) + " more]", value: { value: null, typeKind: "None" } });
           return { value: { fields: fields }, typeKind: "Struct" };
         } finally {
           seen.delete(value);
@@ -488,16 +665,30 @@ function _ctStringifyNanos(value) {
   return "0";
 }
 
+// stringifyBatchJson() in packages/runtime/src/runtime.ts. JSON.stringify
+// writes -0 as 0, so a batch that holds one sends it as the string "-0",
+// which the addon decodes back to a Float of -0.0. The replacer calls back
+// into JS for every key, so it runs only when encodeValue produced a -0
+// since the last flush (batchHasNegativeZero). Cleared at the end of every
+// flush, after both side channels are serialized.
+function stringifyBatchJson(data) {
+  if (!batchHasNegativeZero) return JSON.stringify(data);
+  return JSON.stringify(data, function (_key, v) {
+    return typeof v === "number" && Object.is(v, -0) ? "-0" : v;
+  });
+}
+
 function flushBuffer() {
   if (bufLen === 0) return;
   try {
-    var valuesJson = valueEntries.length > 0 ? JSON.stringify(valueEntries) : "[]";
-    var writesJson = writeEntries.length > 0 ? JSON.stringify(writeEntries) : "[]";
+    var valuesJson = valueEntries.length > 0 ? stringifyBatchJson(valueEntries) : "[]";
+    var writesJson = writeEntries.length > 0 ? stringifyBatchJson(writeEntries) : "[]";
     var markersJson = markerEntries.length > 0 ? JSON.stringify(markerEntries) : "[]";
     addon.appendEvents(handle, eventKinds.slice(0, bufLen), ids.slice(0, bufLen), valuesJson, writesJson, markersJson);
   } catch(e) {
-    process.stderr.write("[codetracer] Warning: failed to append events: " + e + "\\n");
+    warn("failed to append events: " + e);
   }
+  batchHasNegativeZero = false;
   bufLen = 0;
   valueEntries = [];
   writeEntries = [];
@@ -562,33 +753,64 @@ globalThis.__ct = {
   step: function(siteId, locals) {
     try {
       checkAsyncContext();
+      var encodesBefore = negativeZeroEncodes;
       var encodedLocals;
       if (locals !== undefined && locals.length > 0) {
         encodedLocals = new Array(locals.length);
+        // encodeStepLocals() in packages/runtime/src/runtime.ts
+        var nodesLeft = STEP_LOCALS_MAX_NODES;
         for (var i = 0; i < locals.length; i++) {
-          encodedLocals[i] = encodeValue(locals[i], 0, undefined, STEP_LOCALS_MAX_SIZE);
+          var share = Math.ceil(nodesLeft / (locals.length - i));
+          var limits = { maxSize: STEP_LOCALS_MAX_SIZE, nodesLeft: share };
+          encodedLocals[i] = encodeValue(locals[i], 0, undefined, limits);
+          nodesLeft -= share - limits.nodesLeft;
         }
       }
+      armIfEncodedNegativeZero(encodesBefore);
       pushEvent(0, siteId, encodedLocals === undefined ? undefined : { locals: encodedLocals });
     } catch(e) {}
   },
   enter: function(fnId, argsLike) {
     try {
       checkAsyncContext();
+      var encodesBefore = negativeZeroEncodes;
       var encodedArgs = [];
       for (var i = 0; i < argsLike.length; i++) {
         encodedArgs.push(encodeValue(argsLike[i]));
       }
+      armIfEncodedNegativeZero(encodesBefore);
       pushEvent(1, fnId, { args: encodedArgs });
     } catch(e) {}
   },
   ret: function(fnId, value) {
     try {
       checkAsyncContext();
-      pushEvent(2, fnId, { returnValue: encodeValue(value) });
+      var encodesBefore = negativeZeroEncodes;
+      var returnValue = encodeValue(value);
+      armIfEncodedNegativeZero(encodesBefore);
+      pushEvent(2, fnId, { returnValue: returnValue });
     } catch(e) {}
     return value;
   },
+  // An exception left the call: the instrumenter's \`catch\` around each
+  // function body calls \`throw __ct.unwind(fnId, e)\`, so this returns the
+  // exception unchanged.  It is a ret event (2) carrying the exception
+  // instead of a return value, which closes the frame before the handler's
+  // first step.
+  unwind: function(fnId, exception) {
+    try {
+      checkAsyncContext();
+      var encodesBefore = negativeZeroEncodes;
+      var encodedException = encodeValue(exception);
+      armIfEncodedNegativeZero(encodesBefore);
+      pushEvent(2, fnId, { exception: encodedException });
+    } catch(e) {}
+    return exception;
+  },
+  // Promise.resolve as it was when the runner started, before the
+  // program ran: an async generator's instrumented \`return\` turns its
+  // value into a promise with it, once.
+  resolve: Promise.resolve.bind(Promise),
   // M16a: synthetic per-assignment write event emitted by the
   // instrumenter (see packages/instrumenter/src/visitor.ts).  Event
   // type 7 = EVENT_ASSIGNMENT (distinct from the IO EVENT_WRITE at
@@ -599,7 +821,10 @@ globalThis.__ct = {
   write: function(siteId, value) {
     try {
       checkAsyncContext();
-      pushEvent(7, siteId, { assignmentValue: encodeValue(value) });
+      var encodesBefore = negativeZeroEncodes;
+      var assignmentValue = encodeValue(value);
+      armIfEncodedNegativeZero(encodesBefore);
+      pushEvent(7, siteId, { assignmentValue: assignmentValue });
     } catch(e) {}
   },
   // RS-M9: web-request span boundaries.  Called by framework middleware
@@ -675,42 +900,73 @@ globalThis.__ct = {
   },
 };
 
-// Install console capture for IO recording
-var _origLog = console.log;
-var _origInfo = console.info;
-var _origWarn = console.warn;
-var _origError = console.error;
-
-function _formatArgs(args) {
-  return Array.prototype.map.call(args, function(a) {
-    return typeof a === "string" ? a : String(a);
-  }).join(" ");
+// Record the program's output where it leaves the program: at the write
+// method of process.stdout / process.stderr. console.* writes through it, so
+// the trace holds what the console printed (its formatting, its newline), and
+// so does everything that does not use the console (process.stdout.write,
+// test reporters). Writes to the descriptors themselves (fs.writeSync(1, …))
+// are not seen.
+var StringDecoder = require("string_decoder").StringDecoder;
+// The method is replaced when the program first asks for the stream, not
+// before: node creates process.stdout on that first read, which switches a
+// pipe to non-blocking mode. In a program that only uses fs.writeSync(1, …),
+// or hands descriptor 1 to a child, that would make a large write fail with
+// EAGAIN. The console reads process.stdout itself when it first prints.
+var capturing = true;
+function captureStream(stream, kind) {
+  var original = stream.write;
+  // A character may be split over two binary writes.
+  var decoder = new StringDecoder("utf8");
+  function write(chunk, encoding) {
+    var result = original.apply(this, arguments);
+    if (!capturing) return result;
+    try {
+      var text;
+      if (typeof chunk === "string") {
+        text = typeof encoding === "string" && !/^utf-?8$/i.test(encoding)
+          ? decoder.write(Buffer.from(chunk, encoding))
+          : chunk;
+      } else {
+        text = decoder.write(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+      }
+      if (text) pushEvent(3, 0, undefined, { kind: kind, content: text });
+    } catch(e) {}
+    return result;
+  }
+  stream.write = write;
+  // Leave a replacement the program installed over ours alone.
+  return function() { if (stream.write === write) stream.write = original; };
 }
-
-console.log = function() {
-  _origLog.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stdout", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
-console.info = function() {
-  _origInfo.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stdout", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
-console.warn = function() {
-  _origWarn.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stderr", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
-console.error = function() {
-  _origError.apply(console, arguments);
-  try {
-    pushEvent(3, 0, undefined, { kind: "stderr", content: _formatArgs(arguments) });
-  } catch(e) {}
-};
+var releases = [];
+function captureOnFirstUse(name) {
+  var property = Object.getOwnPropertyDescriptor(process, name);
+  var getStream = property && property.get;
+  if (!getStream) {   // not node's own any more: a --require module replaced it
+    releases.push(captureStream(process[name], name));
+    return;
+  }
+  var seen = false;
+  // Same kind of property as node's: a getter without a setter.
+  property.get = function() {
+    var stream = getStream.call(process);
+    if (!seen) {
+      seen = true;
+      releases.push(captureStream(stream, name));
+    }
+    return stream;
+  };
+  Object.defineProperty(property.get, "name", { value: getStream.name, configurable: true });
+  Object.defineProperty(process, name, property);
+}
+captureOnFirstUse("stdout");
+captureOnFirstUse("stderr");
+// The recorder's own messages are not the program's output.
+function warn(text) {
+  var before = capturing;
+  capturing = false;
+  try { process.stderr.write("[codetracer] Warning: " + text + "\\n"); } catch(_) {}
+  capturing = before;
+}
 
 // Register exit handler to flush and stop
 var stopped = false;
@@ -719,11 +975,8 @@ process.on("exit", function() {
     stopped = true;
     // Disable async hook
     _asyncHook.disable();
-    // Restore original console methods
-    console.log = _origLog;
-    console.info = _origInfo;
-    console.warn = _origWarn;
-    console.error = _origError;
+    capturing = false;
+    releases.forEach(function(release) { release(); });
     try {
       flushBuffer();
       var traceDir = addon.flushAndStop(handle);
@@ -731,10 +984,98 @@ process.on("exit", function() {
       var markerPath = ${esc(opts.manifestPath)}.replace("codetracer.manifest.json", "__ct_trace_dir.txt");
       fs.writeFileSync(markerPath, traceDir);
     } catch(e) {
-      process.stderr.write("[codetracer] Warning: failed to finalize trace: " + e + "\\n");
+      warn("failed to finalize trace: " + e);
     }
   }
 });
+
+// Resolve from the ORIGINAL location what the staging copy does not hold: a
+// specifier computed at run time, or a package only a nested node_modules has.
+// Such a module runs from its own path, uninstrumented. What IT loads must
+// still be the copy wherever there is one: a module loaded once from each
+// place would be two modules, each with its own state.
+var STAGING_DIR = ${esc(fs.realpathSync(opts.stagingDir))};
+var BASE_DIR = ${esc(opts.baseDir)};
+var REAL_BASE_DIR = ${esc(fs.realpathSync(opts.baseDir))};
+(function resolveFromOriginals() {
+  var path = require("path");
+  var url = require("url");
+  var Module = require("module");
+  function inside(dir, file) {
+    var rel = path.relative(dir, file);
+    return rel === "" || rel.split(path.sep)[0] === ".." || path.isAbsolute(rel) ? null : rel;
+  }
+  function original(file) {
+    var rel = inside(STAGING_DIR, file);
+    return rel === null ? null : path.join(BASE_DIR, rel);
+  }
+  // The staged copy of an original file, or null. A file the program changed
+  // after it was staged has none: the copy is not what is there now.
+  function staged(file) {
+    if (typeof file !== "string" || !path.isAbsolute(file)) return null;
+    var rel = inside(REAL_BASE_DIR, file);
+    if (rel === null || rel.split(path.sep).includes("node_modules")) return null;
+    var copy = path.join(STAGING_DIR, rel);
+    var copyStat = fs.statSync(copy, { throwIfNoEntry: false });
+    if (!copyStat || !copyStat.isFile()) return null;
+    var fileStat = fs.statSync(file, { throwIfNoEntry: false });
+    // The copy's time is the source's, rounded to a millisecond.
+    return fileStat && fileStat.mtimeMs > copyStat.mtimeMs + 1 ? null : copy;
+  }
+  function notFound(e) {
+    return e && (e.code === "ERR_MODULE_NOT_FOUND" || e.code === "MODULE_NOT_FOUND");
+  }
+  // require() and require.resolve()
+  var resolveFilename = Module._resolveFilename;
+  Module._resolveFilename = function(request, parent) {
+    var found;
+    try {
+      found = resolveFilename.apply(this, arguments);
+    } catch(e) {
+      var from = notFound(e) && parent && parent.filename ? original(parent.filename) : null;
+      if (from === null) throw e;
+      try { found = Module.createRequire(from).resolve(request); } catch(_) { throw e; }
+    }
+    return staged(found) || found;
+  };
+  // A module that runs from its original path names cache entries by it.
+  function cacheKey(cache, key) {
+    return typeof key !== "string" || key in cache ? key : staged(key) || key;
+  }
+  Module._cache = new Proxy(Module._cache, {
+    get: function(cache, key) { return cache[cacheKey(cache, key)]; },
+    has: function(cache, key) { return cacheKey(cache, key) in cache; },
+    set: function(cache, key, value) { cache[cacheKey(cache, key)] = value; return true; },
+    deleteProperty: function(cache, key) { return delete cache[cacheKey(cache, key)]; },
+    getOwnPropertyDescriptor: function(cache, key) {
+      return Object.getOwnPropertyDescriptor(cache, cacheKey(cache, key));
+    },
+  });
+  // import: only Node >= 22.15 lets a program hook it synchronously. Older
+  // versions fail to import a name computed at run time.
+  if (typeof Module.registerHooks !== "function") return;
+  Module.registerHooks({
+    resolve: function(specifier, context, nextResolve) {
+      if ((context.conditions || []).includes("require")) return nextResolve(specifier, context);
+      var found;
+      try {
+        found = nextResolve(specifier, context);
+      } catch(e) {
+        var parent = notFound(e) && /^file:/.test(context.parentURL || "")
+          ? original(url.fileURLToPath(context.parentURL)) : null;
+        if (parent === null) throw e;
+        try {
+          found = nextResolve(specifier, Object.assign({}, context, { parentURL: url.pathToFileURL(parent).href }));
+        } catch(_) { throw e; }
+      }
+      if (!/^file:/.test(found.url)) return found;
+      var target = new URL(found.url);
+      var copy = staged(url.fileURLToPath(target));
+      if (copy === null) return found;
+      return nextResolve(url.pathToFileURL(copy).href + target.search + target.hash, context);
+    },
+  });
+})();
 
 // Run the instrumented entry file
 require(${esc(opts.instrumentedEntry)});
@@ -757,6 +1098,19 @@ function recordingDisabledByEnv(): boolean {
   if (!v) return false;
   const lc = v.toLowerCase();
   return lc === "1" || lc === "true";
+}
+
+/**
+ * The exit status `record` reports for a program that `signal` killed,
+ * recorded or not.  A signal leaves the program no exit status to mirror
+ * (`execFileSync`'s error has `status: null`), so this is the shell's
+ * 128+N convention for a signal this platform numbers (SIGKILL, 9, gives
+ * 137), and a plain failure, 1, for one it does not.  Never 0: a caller
+ * that checks only the exit status must not see a crashed program succeed.
+ */
+function signalExitStatus(signal: string): number {
+  const signum = (os.constants.signals as Record<string, number>)[signal];
+  return typeof signum === "number" ? 128 + signum : 1;
 }
 
 /**
@@ -789,16 +1143,33 @@ export function recordCommand(args: string[]): void {
       "[codetracer-js-recorder] recording disabled by CODETRACER_JS_RECORDER_DISABLED — running target without instrumentation\n",
     );
     try {
-      execFileSync(process.execPath, [directPath, ...appArgs], {
+      execFileSync(nodeExecutable(), [directPath, ...appArgs], {
         stdio: "inherit",
         cwd: process.cwd(),
         env: process.env,
       });
       process.exit(0);
     } catch (err: unknown) {
-      const exitErr = err as { status?: number };
+      const exitErr = err as { status?: number | null; signal?: string | null };
+      // Killed by a signal: report it as the recording path below does.
+      // Node reports a signal it has no name for (Linux real-time signals,
+      // 34-64) as `signal: ""`, which is falsy but still a signal death:
+      // compare with null, or such a program would make `record` exit 0.
+      // `signal` is null only when the program was not killed by a signal:
+      // https://nodejs.org/api/child_process.html#child_processspawnsynccommand-args-options
+      if (exitErr.signal != null) {
+        process.exit(signalExitStatus(exitErr.signal));
+      }
       process.exit(exitErr.status ?? 0);
     }
+  }
+
+  // Before anything else, so that an old Node is named as the cause instead of
+  // whatever fails first under it.
+  const versionProblem = nodeVersionProblem();
+  if (versionProblem) {
+    console.error(`Error: ${versionProblem}`);
+    process.exit(1);
   }
 
   const entryPath = path.resolve(entryFile);
@@ -819,6 +1190,9 @@ export function recordCommand(args: string[]): void {
         }
       : undefined;
 
+  // Resolve output directory for traces (a directory entry's walk skips it)
+  const traceOutDir = path.resolve(outDir);
+
   // Collect files to instrument
   let files: string[];
   let baseDir: string;
@@ -826,9 +1200,11 @@ export function recordCommand(args: string[]): void {
 
   if (isDir) {
     baseDir = entryPath;
-    // Select the entry independently of instrumentation filters. Excluded
-    // source files must still exist when the instrumented app requires them.
-    files = collectFiles(entryPath);
+    // Stage every file of the directory, not only its sources: the program
+    // may load or read any of them. Select the entry independently of
+    // instrumentation filters. Excluded source files must still exist when
+    // the instrumented app requires them.
+    files = collectFiles(entryPath, traceOutDir);
     // Look for index.js or index.ts as entry point
     const indexFile = files.find(
       (f) => path.basename(f) === "index.js" || path.basename(f) === "index.ts",
@@ -839,9 +1215,11 @@ export function recordCommand(args: string[]): void {
     }
     mainEntry = indexFile!;
   } else {
-    baseDir = path.dirname(entryPath);
-    files = [entryPath];
-    mainEntry = entryPath;
+    // The modules the entry loads by a relative path are staged with it,
+    // each at its place relative to the entry.
+    files = collectModules(entryPath);
+    baseDir = commonDirectory(files);
+    mainEntry = files[0];
   }
 
   // Create temp directory for instrumented output
@@ -850,7 +1228,7 @@ export function recordCommand(args: string[]): void {
   // The instrumented copy runs from `tmpDir`, so give Node's module walk the
   // project's real `node_modules` to find there.  Without this a recorded
   // Express app cannot even `require("express")`.
-  linkNodeModules(tmpDir, baseDir);
+  linkNodeModules(tmpDir, path.dirname(mainEntry));
 
   try {
     // Instrument each file.  For files that look minified, run the
@@ -881,10 +1259,34 @@ export function recordCommand(args: string[]): void {
 
     for (const file of files) {
       const relPath = path.relative(baseDir, file);
-      if (isDir && !shouldInstrument(relPath, filterOpts)) {
+      // A file of a directory entry is instrumented only when it is a JS/TS
+      // source (the default filter) that --include/--exclude select; any
+      // other file (a JSON module, a data file, an excluded source) is
+      // copied as it is, whatever glob --include gives.
+      // A module a file entry loads is instrumented when it is a source the
+      // same options select; the entry itself always is.
+      const instrumented = isDir
+        ? shouldInstrument(relPath) && shouldInstrument(relPath, filterOpts)
+        : file === mainEntry ||
+          (SOURCE_FILE.test(file) &&
+            (filterOpts === undefined ||
+              shouldInstrument(relPath, filterOpts)));
+      if (!instrumented) {
         const plainPath = path.join(tmpDir, relPath);
-        fs.mkdirSync(path.dirname(plainPath), { recursive: true });
-        fs.copyFileSync(file, plainPath);
+        try {
+          fs.mkdirSync(path.dirname(plainPath), { recursive: true });
+          fs.copyFileSync(file, plainPath);
+          keepFileTime(file, plainPath);
+        } catch (err) {
+          // The walk lists files the program may never open: one this user
+          // cannot read, or one deleted since it was listed.  Under `node`
+          // such a file does not stop the program, so it must not stop the
+          // recording either: it is left out, and the program fails only if
+          // it opens it.
+          console.error(
+            `Warning: could not stage '${file}' (${err}); the recorded program will not find it.`,
+          );
+        }
         continue;
       }
       const originalCode = fs.readFileSync(file, "utf-8");
@@ -976,6 +1378,7 @@ export function recordCommand(args: string[]): void {
         const outFileDir = path.dirname(outFilePath);
         fs.mkdirSync(outFileDir, { recursive: true });
         fs.writeFileSync(outFilePath, result.code);
+        keepFileTime(file, outFilePath);
 
         slices.push(result.manifestSlice);
       } catch (err) {
@@ -985,7 +1388,10 @@ export function recordCommand(args: string[]): void {
 
     if (slices.length === 0) {
       console.error("Error: no files were successfully instrumented.");
-      process.exit(1);
+      // `return`, not `process.exit()`: the `finally` below must still
+      // remove the staging directory, which holds a copy of the project.
+      process.exitCode = 1;
+      return;
     }
 
     // Merge manifests and write
@@ -1017,24 +1423,15 @@ export function recordCommand(args: string[]): void {
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
     // Resolve the native addon path
-    const addonPath = path.resolve(
-      __dirname,
-      "..",
-      "..",
-      "..",
-      "crates",
-      "recorder_native",
-      "index.node",
-    );
-    if (!fs.existsSync(addonPath)) {
-      console.error(
-        `Error: native addon not found at '${addonPath}'. Run 'just build-native' first.`,
-      );
-      process.exit(1);
+    let addonPath: string;
+    try {
+      addonPath = resolveAddonPath();
+    } catch (error) {
+      console.error(`Error: ${(error as Error).message}`);
+      // As above: let the `finally` remove the staging directory.
+      process.exitCode = 1;
+      return;
     }
-
-    // Resolve output directory for traces
-    const traceOutDir = path.resolve(outDir);
 
     // Determine the instrumented entry file path.  The instrumented
     // output keeps the original filename (autoformat only changes
@@ -1051,18 +1448,25 @@ export function recordCommand(args: string[]): void {
       addonPath,
       manifestPath,
       instrumentedEntry,
+      stagingDir: tmpDir,
+      baseDir,
       outDir: traceOutDir,
       program: path.resolve(mainEntry),
       appArgs,
       columnAware,
       stepLocalsMaxSize: resolveStepLocalsMaxSize(),
+      stepLocalsMaxNodes: readStepLocalsMaxNodes(),
     });
 
-    const runnerPath = path.join(tmpDir, "__ct_runner.js");
+    // `.cjs`, because the runner is CommonJS whatever the program is: a
+    // directory entry's own package.json is staged beside it, and its
+    // `"type": "module"` would make Node load a `.js` runner as an ES
+    // module (https://nodejs.org/api/packages.html#determining-module-system).
+    const runnerPath = path.join(tmpDir, "__ct_runner.cjs");
     fs.writeFileSync(runnerPath, runnerCode);
 
     // Execute the runner with Node.js
-    const nodeExe = process.execPath;
+    const nodeExe = nodeExecutable();
 
     try {
       execFileSync(nodeExe, [runnerPath, ...appArgs], {
@@ -1104,10 +1508,7 @@ export function recordCommand(args: string[]): void {
         console.error(
           `Warning: recorded program was killed by signal ${exitErr.signal}`,
         );
-        const signum = (os.constants.signals as Record<string, number>)[
-          exitErr.signal
-        ];
-        process.exitCode = signum === undefined ? 1 : 128 + signum;
+        process.exitCode = signalExitStatus(exitErr.signal);
       } else {
         // `execFileSync` threw without a status or a signal — the child
         // could not be spawned at all (missing interpreter, bad cwd).

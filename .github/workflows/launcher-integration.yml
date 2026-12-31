@@ -52,16 +52,22 @@ concurrency:
 
 jobs:
   npm-bundling:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, nixos]
     name: npm bundling smoke-test
+    permissions:
+      contents: read
     steps:
       - name: Generate CI token
         id: app-token
-        uses: actions/create-github-app-token@v1
+        # Reads codetracer-launcher and nothing else.
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          repositories: codetracer-launcher
+          permission-contents: read
 
       - uses: actions/checkout@v4
         with:

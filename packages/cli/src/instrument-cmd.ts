@@ -37,6 +37,7 @@ import {
   sortedFilesUnder,
 } from "@codetracer/instrumenter";
 import type { ManifestSlice, FilterOptions } from "@codetracer/instrumenter";
+import { globsFromFlagOrEnv } from "./filter-globs.js";
 
 /**
  * Collect all instrumentable files under a directory, as paths relative
@@ -125,8 +126,14 @@ function parseArgs(args: string[]): {
     outDir: outDir!,
     sourceMaps,
     relativePaths,
-    include,
-    exclude,
+    include: globsFromFlagOrEnv(
+      include,
+      process.env.CODETRACER_JS_RECORDER_INCLUDE,
+    ),
+    exclude: globsFromFlagOrEnv(
+      exclude,
+      process.env.CODETRACER_JS_RECORDER_EXCLUDE,
+    ),
     browser,
     endpoint,
   };
@@ -211,7 +218,9 @@ ${recorderVersionDeclaration()}
     if (t === "number") {
       if (isNaN(v)) return { value: "NaN", typeKind: "Raw" };
       if (!isFinite(v)) return { value: v > 0 ? "Infinity" : "-Infinity", typeKind: "Raw" };
-      return { value: v, typeKind: (v | 0) === v ? "Int" : "Float" };
+      // numberTypeKind() in packages/runtime/src/runtime.ts: an Int only
+      // when a safe integer and not -0; every other finite number a Float.
+      return { value: v, typeKind: Number.isSafeInteger(v) && !Object.is(v, -0) ? "Int" : "Float" };
     }
     if (t === "string") {
       return { value: v.length > 1000 ? v.slice(0, 1000) : v, typeKind: "String" };
@@ -256,6 +265,18 @@ ${recorderVersionDeclaration()}
       enqueue({ kind: "Return", fnId: fnId, returnValue: encodeValue(value) });
       return value;
     },
+    // An exception left the call. The daemon's "Return" message has no
+    // exception field (widening it is a wire-protocol change of its own),
+    // so the frame is closed by a Return with no value; closing it is what
+    // keeps the handler's steps in the catching frame.
+    unwind: function (fnId, exception) {
+      enqueue({ kind: "Return", fnId: fnId, returnValue: encodeValue(undefined) });
+      return exception;
+    },
+    // Promise.resolve as it was when this stub loaded, before the page's
+    // code ran: an async generator's instrumented return turns its value
+    // into a promise with it, once.
+    resolve: Promise.resolve.bind(Promise),
     write: function (siteId) { enqueue({ kind: "Assignment", siteId: siteId }); },
     markCorrelation: function (direction, boundary, key, payload, showText) {
       var evt = { kind: "CorrelationMarker", direction: direction, boundary: boundary, key: key };

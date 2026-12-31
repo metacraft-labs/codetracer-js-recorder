@@ -35,6 +35,15 @@ import { installConsoleCapture, removeConsoleCapture } from "./io-capture.js";
 import { AsyncContextTracker } from "./async-context.js";
 import type { SpanMetadata, SpanSink, SpanStatus } from "./spans.js";
 
+/**
+ * `Promise.resolve`, bound to `Promise`, as it was when this module loaded,
+ * for `resolve` (an async generator's instrumented `return`): a program
+ * that replaces `Promise`, `Promise.resolve` or `Function.prototype.call`
+ * afterwards does not change what that uses.
+ */
+const promiseResolve: (value: unknown) => Promise<unknown> =
+  Promise.resolve.bind(Promise);
+
 // ── Correlation keys ────────────────────────────────────────────────
 
 /**
@@ -125,12 +134,150 @@ function readStepLocalsMaxSize(): number {
   return DEFAULT_STEP_LOCALS_MAX_SIZE;
 }
 
+/**
+ * How many nested values one step snapshot may hold, over all its locals.
+ *
+ * Breadth ({@link DEFAULT_STEP_LOCALS_MAX_SIZE}) and depth each have a cap,
+ * but their product does not help: 32 elements at 5 levels are millions of
+ * values. A program whose functions hold a tree (a parsed document, a UI
+ * model) would encode it again at every step. Locals share this budget
+ * evenly, and what one does not use goes to those after it, so every local
+ * is always present, a scalar in full, a large object cut short with the
+ * usual `[... n more]`.
+ *
+ * Override with `CODETRACER_JS_STEP_LOCALS_MAX_NODES`.
+ */
+export const DEFAULT_STEP_LOCALS_MAX_NODES = 512;
+
+/**
+ * Resolve the per-step node budget from the environment. The `record`
+ * command uses it too, for the runner it generates.
+ */
+export function readStepLocalsMaxNodes(): number {
+  const raw = process.env.CODETRACER_JS_STEP_LOCALS_MAX_NODES;
+  if (raw !== undefined) {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return DEFAULT_STEP_LOCALS_MAX_NODES;
+}
+
+/** What is left to spend while one value is encoded. */
+interface EncodeLimits {
+  readonly maxSize: number;
+  nodesLeft: number;
+}
+
+/**
+ * How many of a collection's `total` members to encode. They are paid for
+ * here, before any of them is encoded, so a deep first member cannot use up
+ * what its siblings need.
+ */
+function takeNodes(total: number, limits: EncodeLimits): number {
+  const n = Math.min(total, limits.maxSize, limits.nodesLeft);
+  limits.nodesLeft -= n;
+  return n;
+}
+
+/** Encode the locals of one step within `maxNodes` nested values. */
+function encodeStepLocals(
+  locals: readonly unknown[],
+  maxSize: number,
+  maxNodes: number,
+): EncodedValue[] {
+  const encoded: EncodedValue[] = new Array(locals.length);
+  let left = maxNodes;
+  for (let i = 0; i < locals.length; i++) {
+    const share = Math.ceil(left / (locals.length - i));
+    const limits: EncodeLimits = { maxSize, nodesLeft: share };
+    encoded[i] = encodeValueInner(
+      locals[i],
+      0,
+      DEFAULT_MAX_DEPTH,
+      limits,
+      new WeakSet(),
+    );
+    left -= share - limits.nodesLeft;
+  }
+  return encoded;
+}
+
 /** Options for controlling deep value encoding behavior. */
 export interface EncodeValueOptions {
   /** Maximum nesting depth before values are encoded as "[depth limit]". Default: 5. */
   maxDepth?: number;
   /** Maximum number of elements/fields per object/array. Default: 100. */
   maxSize?: number;
+}
+
+/**
+ * The trace type of a finite JavaScript number.
+ *
+ * A number is an `Int` only when it is a safe integer
+ * (`Number.isSafeInteger`) and not negative zero. Every other finite number
+ * is a `Float`:
+ *
+ * - `-0` is a whole number to `Number.isInteger`, but an `Int` has no
+ *   negative zero, so recording it as one drops its sign.
+ * - An integer past 2^53 is no longer exact (`2 ** 53 + 1 === 2 ** 53`), and
+ *   past 2^63 it does not fit the trace's 64-bit `Int` at all.
+ *
+ * NaN and the infinities never reach here: `encodeValue` records them as
+ * `Raw`. The runner `record` emits (`generateRunner()` in
+ * `packages/cli/src/record-cmd.ts`) and the browser runtimes repeat this
+ * rule; keep them in step.
+ */
+export function numberTypeKind(value: number): "Int" | "Float" {
+  return Number.isSafeInteger(value) && !Object.is(value, -0) ? "Int" : "Float";
+}
+
+/**
+ * Whether `encodeValue` has produced a Float of `-0` since the last flush.
+ *
+ * `JSON.stringify(-0)` is `"0"`, so a batch that holds one is serialized
+ * with a replacer that sends the string `"-0"`. The replacer calls back
+ * into JS for every key, and almost no batch holds a `-0` (a 4096-entry
+ * batch measured 12.9 ms with plain `JSON.stringify` against 27.1 ms with
+ * the replacer, Node 22), so the flush uses plain `JSON.stringify` unless
+ * this is set. Cleared at the end of every flush. One flag for the
+ * process: a recording encodes and flushes on a single runtime.
+ *
+ * Encoding a value can run the program's own code (a getter, a proxy
+ * trap), and that code can fill the buffer and flush it, clearing this,
+ * before the event carrying an already-encoded `-0` is pushed. The push
+ * sites therefore re-arm it with {@link armIfEncodedNegativeZero}.
+ */
+let batchHasNegativeZero = false;
+
+/** How many `-0` Floats `encodeValue` has produced; never reset. */
+let negativeZeroEncodes = 0;
+
+/**
+ * Re-arm {@link batchHasNegativeZero} for the event about to be pushed when
+ * its values, encoded since `encodesBefore` was read from
+ * {@link negativeZeroEncodes}, hold a `-0`.
+ */
+function armIfEncodedNegativeZero(encodesBefore: number): void {
+  if (negativeZeroEncodes !== encodesBefore) batchHasNegativeZero = true;
+}
+
+/**
+ * `JSON.stringify` for the batches handed to the native addon, keeping the
+ * sign of negative zero.
+ *
+ * `JSON.stringify(-0)` is `"0"`, so a `Float` of `-0` would reach the addon
+ * as `+0`. JSON itself can spell `-0`, but `JSON.stringify` never writes it
+ * and a replacer cannot emit a bare number token, so `-0` is sent as the
+ * string `"-0"`, which the addon decodes back to `-0.0` for a `Float`
+ * (`decode_js_number` in `crates/recorder_native/src/lib.rs`). Only a
+ * recorded value can be `-0`: the batches' indices and ids are counters.
+ * The replacer runs only when {@link batchHasNegativeZero} is set.
+ */
+export function stringifyBatchJson(data: unknown): string {
+  if (!batchHasNegativeZero) return JSON.stringify(data);
+  return JSON.stringify(data, (_key, v: unknown) =>
+    typeof v === "number" && Object.is(v, -0) ? "-0" : v,
+  );
 }
 
 /**
@@ -150,7 +297,8 @@ export function encodeValue(
   const maxSize = options?.maxSize ?? DEFAULT_MAX_SIZE;
   const seen = new WeakSet<object>();
 
-  return encodeValueInner(value, 0, maxDepth, maxSize, seen);
+  const limits: EncodeLimits = { maxSize, nodesLeft: Infinity };
+  return encodeValueInner(value, 0, maxDepth, limits, seen);
 }
 
 /**
@@ -160,7 +308,7 @@ function encodeValueInner(
   value: unknown,
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   try {
@@ -186,10 +334,14 @@ function encodeValueInner(
             typeKind: "Raw",
           };
         }
-        if (Number.isInteger(value)) {
-          return { value, typeKind: "Int" };
+        // A Float of -0 is the one number plain JSON.stringify cannot
+        // round-trip. Remember it so this batch's flush uses the replacer;
+        // the flush clears the flag after both side channels are serialized.
+        if (Object.is(value, -0)) {
+          batchHasNegativeZero = true;
+          negativeZeroEncodes++;
         }
-        return { value, typeKind: "Float" };
+        return { value, typeKind: numberTypeKind(value) };
 
       case "string": {
         const truncated =
@@ -207,12 +359,12 @@ function encodeValueInner(
 
       case "function":
         return {
-          value: (value as Function).name || "anonymous",
+          value: asText((value as Function).name || "anonymous"),
           typeKind: "FunctionKind",
         };
 
       case "object":
-        return encodeObject(value as object, depth, maxDepth, maxSize, seen);
+        return encodeObject(value as object, depth, maxDepth, limits, seen);
 
       default:
         return { value: typeof value, typeKind: "Raw" };
@@ -224,13 +376,25 @@ function encodeValueInner(
 }
 
 /**
+ * A function's name or an error's message as text. A program may set either
+ * to anything; a BigInt or a cyclic object there would make `JSON.stringify`
+ * throw and cost the batch of events this value is sent with. An object is
+ * not turned into text, which could run the program's own `toString`.
+ */
+function asText(text: unknown): string {
+  if (typeof text === "string") return text;
+  if (typeof text === "function") return "[function]";
+  return typeof text === "object" && text !== null ? "[object]" : String(text);
+}
+
+/**
  * Encode an object value (arrays, plain objects, Map, Set, Error, RegExp, Date).
  */
 function encodeObject(
   obj: object,
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   // Circular reference detection
@@ -259,26 +423,26 @@ function encodeObject(
 
     // Error (check before plain object)
     if (obj instanceof Error) {
-      return { value: obj.message, typeKind: "Error" };
+      return { value: asText(obj.message), typeKind: "Error" };
     }
 
     // Array
     if (Array.isArray(obj)) {
-      return encodeArray(obj, depth, maxDepth, maxSize, seen);
+      return encodeArray(obj, depth, maxDepth, limits, seen);
     }
 
     // Map
     if (obj instanceof Map) {
-      return encodeMap(obj, depth, maxDepth, maxSize, seen);
+      return encodeMap(obj, depth, maxDepth, limits, seen);
     }
 
     // Set
     if (obj instanceof Set) {
-      return encodeSet(obj, depth, maxDepth, maxSize, seen);
+      return encodeSet(obj, depth, maxDepth, limits, seen);
     }
 
     // Plain object (or other object types)
-    return encodeStruct(obj, depth, maxDepth, maxSize, seen);
+    return encodeStruct(obj, depth, maxDepth, limits, seen);
   } finally {
     // Remove from seen set after encoding so the same object can appear
     // in different branches of the object graph (just not recursively)
@@ -293,20 +457,20 @@ function encodeArray(
   arr: unknown[],
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   const total = arr.length;
-  const limit = Math.min(total, maxSize);
+  const limit = takeNodes(total, limits);
   const elements: EncodedValue[] = [];
 
   for (let i = 0; i < limit; i++) {
-    elements.push(encodeValueInner(arr[i], depth + 1, maxDepth, maxSize, seen));
+    elements.push(encodeValueInner(arr[i], depth + 1, maxDepth, limits, seen));
   }
 
-  if (total > maxSize) {
+  if (total > limit) {
     elements.push({
-      value: `[... ${total - maxSize} more]`,
+      value: `[... ${total - limit} more]`,
       typeKind: "Raw",
     });
   }
@@ -321,26 +485,26 @@ function encodeMap(
   map: Map<unknown, unknown>,
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   const total = map.size;
-  const limit = Math.min(total, maxSize);
+  const limit = takeNodes(total, limits);
   const entries: Array<{ key: EncodedValue; value: EncodedValue }> = [];
 
   let count = 0;
   for (const [key, val] of map) {
     if (count >= limit) break;
     entries.push({
-      key: encodeValueInner(key, depth + 1, maxDepth, maxSize, seen),
-      value: encodeValueInner(val, depth + 1, maxDepth, maxSize, seen),
+      key: encodeValueInner(key, depth + 1, maxDepth, limits, seen),
+      value: encodeValueInner(val, depth + 1, maxDepth, limits, seen),
     });
     count++;
   }
 
-  if (total > maxSize) {
+  if (total > limit) {
     entries.push({
-      key: { value: `[... ${total - maxSize} more]`, typeKind: "Raw" },
+      key: { value: `[... ${total - limit} more]`, typeKind: "Raw" },
       value: { value: null, typeKind: "None" },
     });
   }
@@ -355,23 +519,23 @@ function encodeSet(
   set: Set<unknown>,
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   const total = set.size;
-  const limit = Math.min(total, maxSize);
+  const limit = takeNodes(total, limits);
   const elements: EncodedValue[] = [];
 
   let count = 0;
   for (const val of set) {
     if (count >= limit) break;
-    elements.push(encodeValueInner(val, depth + 1, maxDepth, maxSize, seen));
+    elements.push(encodeValueInner(val, depth + 1, maxDepth, limits, seen));
     count++;
   }
 
-  if (total > maxSize) {
+  if (total > limit) {
     elements.push({
-      value: `[... ${total - maxSize} more]`,
+      value: `[... ${total - limit} more]`,
       typeKind: "Raw",
     });
   }
@@ -386,7 +550,7 @@ function encodeStruct(
   obj: object,
   depth: number,
   maxDepth: number,
-  maxSize: number,
+  limits: EncodeLimits,
   seen: WeakSet<object>,
 ): EncodedValue {
   let keys: string[];
@@ -398,7 +562,7 @@ function encodeStruct(
   }
 
   const total = keys.length;
-  const limit = Math.min(total, maxSize);
+  const limit = takeNodes(total, limits);
   const fields: Array<{ name: string; value: EncodedValue }> = [];
 
   for (let i = 0; i < limit; i++) {
@@ -411,13 +575,13 @@ function encodeStruct(
     }
     fields.push({
       name: key,
-      value: encodeValueInner(val, depth + 1, maxDepth, maxSize, seen),
+      value: encodeValueInner(val, depth + 1, maxDepth, limits, seen),
     });
   }
 
-  if (total > maxSize) {
+  if (total > limit) {
     fields.push({
-      name: `[... ${total - maxSize} more]`,
+      name: `[... ${total - limit} more]`,
       value: { value: null, typeKind: "None" },
     });
   }
@@ -569,6 +733,22 @@ export interface CtRuntime {
   step(siteId: number, locals?: readonly unknown[]): void;
   enter(fnId: number, argsLike: IArguments): void;
   ret(fnId: number, value?: unknown): unknown;
+  /**
+   * Record that an exception left the call to `fnId`: the instrumenter
+   * calls it from a `catch` around each function body, as
+   * `throw __ct.unwind(fnId, e)`, so it returns `exception` unchanged.
+   * The call's frame is closed like a return, before any step of the
+   * handler that catches the exception, and records the exception
+   * instead of a return value.
+   */
+  unwind(fnId: number, exception: unknown): unknown;
+  /**
+   * `Promise.resolve(value)` as it was when the runtime loaded: an async
+   * generator's instrumented `return` turns its value into a promise with
+   * it, once, so that a program that replaces `Promise.resolve` is not
+   * changed.
+   */
+  resolve(value: unknown): Promise<unknown>;
   /**
    * M16a: synthetic assignment event.
    *
@@ -755,9 +935,8 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
   const buffer = new EventBuffer(opts.bufferCapacity ?? 4096);
   // Resolved once per runtime: the budget must not change between steps
   // or the same binding would encode to different shapes over time.
-  const stepLocalsEncodeOptions: EncodeValueOptions = {
-    maxSize: readStepLocalsMaxSize(),
-  };
+  const stepLocalsMaxSize = readStepLocalsMaxSize();
+  const stepLocalsMaxNodes = readStepLocalsMaxNodes();
 
   if (opts.onFlush) {
     buffer.onFlush = opts.onFlush;
@@ -779,6 +958,12 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       enter(_fnId: number, _argsLike: IArguments): void {},
       ret(_fnId: number, value?: unknown): unknown {
         return value;
+      },
+      unwind(_fnId: number, exception: unknown): unknown {
+        return exception;
+      },
+      resolve(value: unknown): Promise<unknown> {
+        return promiseResolve(value);
       },
       write(_siteId: number, _value?: unknown): void {},
       markCorrelation(
@@ -847,17 +1032,18 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         asyncTracker.checkContext(buffer);
         // M37: attach the frame's visible locals so the trace answers
         // "what is in scope here" at every step, not only at the steps
-        // that happen to write a binding.  Encoding is bounded by
-        // `encodeValue`'s depth/size limits and by the instrumenter's
-        // per-step name cap, so a pathological object graph cannot make
-        // a single step unbounded.
+        // that happen to write a binding.  The node budget bounds what one
+        // step can cost, whatever object graph its locals hold.
+        const encodesBefore = negativeZeroEncodes;
         let encoded: EncodedValue[] | undefined;
         if (locals !== undefined && locals.length > 0) {
-          encoded = new Array(locals.length);
-          for (let i = 0; i < locals.length; i++) {
-            encoded[i] = encodeValue(locals[i], stepLocalsEncodeOptions);
-          }
+          encoded = encodeStepLocals(
+            locals,
+            stepLocalsMaxSize,
+            stepLocalsMaxNodes,
+          );
         }
+        armIfEncodedNegativeZero(encodesBefore);
         buffer.push(
           EVENT_STEP,
           siteId,
@@ -872,10 +1058,12 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       try {
         asyncTracker.checkContext(buffer);
         // Capture argument values in the side channel
+        const encodesBefore = negativeZeroEncodes;
         const encodedArgs: EncodedValue[] = [];
         for (let i = 0; i < argsLike.length; i++) {
           encodedArgs.push(encodeValue(argsLike[i]));
         }
+        armIfEncodedNegativeZero(encodesBefore);
         buffer.push(EVENT_ENTER, fnId, { value: { args: encodedArgs } });
       } catch {
         // Never crash the user's program
@@ -886,13 +1074,34 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       try {
         asyncTracker.checkContext(buffer);
         // Capture return value in the side channel
-        buffer.push(EVENT_RET, fnId, {
-          value: { returnValue: encodeValue(value) },
-        });
+        const encodesBefore = negativeZeroEncodes;
+        const returnValue = encodeValue(value);
+        armIfEncodedNegativeZero(encodesBefore);
+        buffer.push(EVENT_RET, fnId, { value: { returnValue } });
       } catch {
         // Never crash the user's program
       }
       return value;
+    },
+
+    unwind(fnId: number, exception: unknown): unknown {
+      try {
+        asyncTracker.checkContext(buffer);
+        // A `ret` event, so the frame closes even where the exception
+        // field is not understood; the field makes it an exceptional exit.
+        const encodesBefore = negativeZeroEncodes;
+        const encodedException = encodeValue(exception);
+        armIfEncodedNegativeZero(encodesBefore);
+        buffer.push(EVENT_RET, fnId, {
+          value: { exception: encodedException },
+        });
+      } catch {
+        // Never crash the user's program
+      }
+      return exception;
+    },
+    resolve(value: unknown): Promise<unknown> {
+      return promiseResolve(value);
     },
 
     write(siteId: number, value?: unknown): void {
@@ -906,9 +1115,10 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       // step-level value-snapshot pass.
       try {
         asyncTracker.checkContext(buffer);
-        buffer.push(EVENT_ASSIGNMENT, siteId, {
-          value: { assignmentValue: encodeValue(value) },
-        });
+        const encodesBefore = negativeZeroEncodes;
+        const assignmentValue = encodeValue(value);
+        armIfEncodedNegativeZero(encodesBefore);
+        buffer.push(EVENT_ASSIGNMENT, siteId, { value: { assignmentValue } });
       } catch {
         // Never crash the user's program
       }
@@ -1042,14 +1252,37 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       flush();
     });
 
-    process.on("uncaughtException", (err) => {
-      flush();
-      // Re-throw so the default handler still fires.
-      throw err;
-    });
-
-    process.on("unhandledRejection", (_reason) => {
-      flush();
+    // Flush as soon as an uncaught exception is reported, and so a promise
+    // rejection nothing handles (by default Node raises it as one): the
+    // program's own handler may keep it running, or end the process without
+    // the exit listeners. Only as a monitor, which observes the exception
+    // without handling it, so that the crash stays Node's: its exit status,
+    // its report and the exit listeners it runs (where the hook above
+    // flushes again and `startRecording` finalises the trace). An
+    // `uncaughtException` listener would handle the exception instead
+    // (re-throwing from one ends the process with status 7, skipping the
+    // exit listeners and every later listener, another runtime's or the
+    // program's own), and under the default `--unhandled-rejections=throw`
+    // an `unhandledRejection` listener makes Node take the rejection as
+    // handled, so that it neither reports it nor exits.
+    //
+    // The trade-off: where an unhandled rejection does not end the process
+    // (`--unhandled-rejections=warn`, `warn-with-error-code` or `none`, or a
+    // program that handles rejections itself), nothing flushes the moment
+    // one is reported; the buffer still flushes when it fills up and at
+    // exit. No listener can keep that flush without becoming the
+    // rejection's handler, which under the default mode would change how
+    // the program ends.
+    //   https://nodejs.org/api/process.html#event-uncaughtexceptionmonitor
+    //   https://nodejs.org/api/cli.html#--unhandled-rejectionsmode
+    //   https://nodejs.org/api/process.html#exit-codes
+    process.on("uncaughtExceptionMonitor", () => {
+      try {
+        flush();
+      } catch {
+        // A monitor runs inside Node's fatal-exception handler, where
+        // anything thrown replaces the program's own report and status.
+      }
     });
   }
 
@@ -1141,29 +1374,36 @@ export function startRecording(
 
   let stopped = false;
 
-  // Wire the buffer's onFlush callback to forward batches to the addon
+  // Wire the buffer's onFlush callback to forward batches to the addon.
+  // The -0 flag stays set while both side channels are serialized, then
+  // cleared whether or not the addon took the batch, so the next batch is
+  // not stuck paying for the replacer.
   runtime.buffer.onFlush = (batch: EventBatch) => {
-    if (!stopped) {
-      try {
-        const valuesJson =
-          batch.values.length > 0 ? JSON.stringify(batch.values) : "[]";
-        const writesJson =
-          batch.writes.length > 0 ? JSON.stringify(batch.writes) : "[]";
-        const markersJson =
-          batch.markers.length > 0 ? JSON.stringify(batch.markers) : "[]";
-        addon.appendEvents(
-          handle,
-          batch.eventKinds,
-          batch.ids,
-          valuesJson,
-          writesJson,
-          markersJson,
-        );
-      } catch (err) {
-        process.stderr.write(
-          `[codetracer] Warning: failed to append events: ${err}\n`,
-        );
+    try {
+      if (!stopped) {
+        try {
+          const valuesJson =
+            batch.values.length > 0 ? stringifyBatchJson(batch.values) : "[]";
+          const writesJson =
+            batch.writes.length > 0 ? stringifyBatchJson(batch.writes) : "[]";
+          const markersJson =
+            batch.markers.length > 0 ? JSON.stringify(batch.markers) : "[]";
+          addon.appendEvents(
+            handle,
+            batch.eventKinds,
+            batch.ids,
+            valuesJson,
+            writesJson,
+            markersJson,
+          );
+        } catch (err) {
+          process.stderr.write(
+            `[codetracer] Warning: failed to append events: ${err}\n`,
+          );
+        }
       }
+    } finally {
+      batchHasNegativeZero = false;
     }
   };
 
@@ -1220,7 +1460,11 @@ export function startRecording(
     }
   }
 
-  // Register process exit hooks to auto-stop
+  // Register process exit hooks to auto-stop. Node runs exit listeners when
+  // a crash (an uncaught exception, or an unhandled rejection it raises as
+  // one) ends the process too, which is why the runtime's crash hook only
+  // observes (`createRuntime`): a hook that re-threw would skip them, and a
+  // program that dies would lose its trace.
   if (!skipProcessHooks) {
     process.on("exit", () => {
       if (!stopped) {

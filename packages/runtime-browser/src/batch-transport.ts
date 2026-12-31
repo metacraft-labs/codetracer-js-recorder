@@ -49,6 +49,12 @@
  * It never throws into its caller: every failure of its own turns it off,
  * silently, and the recorder is told through `onDisabled`.
  *
+ * It is deliberately not a thenable: no member of it, private or not, is
+ * named `then`, so a recorder can build it in async code, return it from an
+ * async function and `await` it. With a callable `then`, every promise
+ * resolved with the transport would call that method as a thenable's
+ * (https://tc39.es/ecma262/#sec-promise-resolve-functions).
+ *
  * It must not change the page it records. Every platform function it calls
  * (the timers, `fetch`, `sendBeacon`, `addEventListener`, `Math.random`
  * for sampling, `performance.now` for the deadline, `Promise.prototype.then`)
@@ -780,7 +786,7 @@ export class HttpBatchTransport {
       } else if (answer instanceof this.orig.Promise) {
         // Only a native promise: a page's thenable would run page code in a
         // job the replay of the page would not run.
-        this.then(answer, decide, () => decide(false));
+        this.promiseThen(answer, decide, () => decide(false));
       } else {
         decide(false);
       }
@@ -828,13 +834,13 @@ export class HttpBatchTransport {
     const answered = (res: Response) =>
       this.guard(() => {
         if (!res.ok) return this.off(`config answered ${res.status}`);
-        this.then(
+        this.promiseThen(
           res.json(),
           (json: unknown) => this.guard(() => this.configure(json)),
           () => this.off("config is not JSON"),
         );
       });
-    this.then(
+    this.promiseThen(
       f.call(this.win, this.routes.config, {
         method: "GET",
         credentials: "omit",
@@ -1160,7 +1166,7 @@ export class HttpBatchTransport {
     }
     if (keepalive) this.holdKeepalive(request, batch.body.length);
     this.inFlight = batch;
-    this.then(
+    this.promiseThen(
       request,
       (res: Response) => this.guard(() => this.answered(batch, res)),
       () => this.guard(() => this.failed(batch, undefined)),
@@ -1231,7 +1237,7 @@ export class HttpBatchTransport {
     const release = () => {
       this.keepaliveBytes -= bytes;
     };
-    this.then(request, release, release);
+    this.promiseThen(request, release, release);
   }
 
   /** `sendBeacon`; `false` when the browser would not queue it. */
@@ -1489,9 +1495,11 @@ export class HttpBatchTransport {
 
   /**
    * `p.then(ok, err)` through the original `Promise.prototype.then`, which
-   * a page may have replaced.
+   * a page may have replaced. Not named `then`: the transport is not a
+   * thenable (see the module notes), and TypeScript's `private` does not
+   * hide a method at run time.
    */
-  private then<T>(
+  private promiseThen<T>(
     p: Promise<T>,
     ok: ((value: T) => unknown) | undefined,
     err: (reason: unknown) => unknown,

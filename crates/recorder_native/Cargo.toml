@@ -11,7 +11,11 @@ crate-type = ["cdylib"]
 napi = { version = "2", features = ["napi8"] }
 napi-derive = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip`: the runtime hands every recorded number over as JSON
+# text, and serde_json's default float parser can miss the nearest double by
+# one ULP (2**70, sent as `1.1805916207174113e+21`, was recorded as
+# `1.1805916207174112e+21`). With it, a Float is recorded exactly.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 # CodeTracer trace format — used to write binary .ct traces via the Nim-backed writer.
 # The path assumes the codetracer-trace-format repo is a sibling of codetracer-js-recorder

@@ -25,11 +25,17 @@ export interface RunResult {
 export function runCommand(
   command: string,
   args: readonly string[],
-  options: { timeoutMs: number; cwd?: string },
+  options: {
+    timeoutMs: number;
+    cwd?: string;
+    /** The child's whole environment; the test process's when omitted. */
+    env?: NodeJS.ProcessEnv;
+  },
 ): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd: options.cwd,
+      env: options.env,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";

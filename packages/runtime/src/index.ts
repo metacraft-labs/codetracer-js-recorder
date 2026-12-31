@@ -14,7 +14,7 @@
 
 // ── Re-exports ──────────────────────────────────────────────────────
 
-export { readConfig } from "./config.js";
+export { parseGlobList, readConfig } from "./config.js";
 export type { RuntimeConfig } from "./config.js";
 
 export {
@@ -36,7 +36,14 @@ export type {
   WriteEntry,
 } from "./buffer.js";
 
-export { encodeValue, DEFAULT_STEP_LOCALS_MAX_SIZE } from "./runtime.js";
+export {
+  encodeValue,
+  numberTypeKind,
+  stringifyBatchJson,
+  DEFAULT_STEP_LOCALS_MAX_SIZE,
+  DEFAULT_STEP_LOCALS_MAX_NODES,
+  readStepLocalsMaxNodes,
+} from "./runtime.js";
 export type { EncodeValueOptions } from "./runtime.js";
 
 export { installConsoleCapture, removeConsoleCapture } from "./io-capture.js";
@@ -77,7 +84,9 @@ import type { CtRuntime } from "./runtime.js";
  * Global runtime instance.
  *
  * Instrumented code references `__ct.step()`, `__ct.enter()`, `__ct.ret()`.
- * The singleton registers process lifecycle hooks (exit, uncaughtException,
- * unhandledRejection) to ensure buffered events are flushed.
+ * The singleton registers process lifecycle hooks (`exit`, and
+ * `uncaughtExceptionMonitor` for a crash) to ensure buffered events are
+ * flushed. The crash hook only observes: Node keeps its exit status, its
+ * report of the crash and its exit listeners.
  */
 export const __ct: CtRuntime = createRuntime();

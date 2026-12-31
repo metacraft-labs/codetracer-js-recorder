@@ -4,6 +4,7 @@ node_modules/
 # Build outputs
 dist/
 *.node
+crates/recorder_native/THIRD-PARTY-NOTICES.txt
 
 # Rust build artifacts
 target/

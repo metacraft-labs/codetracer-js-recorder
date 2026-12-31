@@ -786,29 +786,46 @@ export class LineColMapper {
    * subtracted from span offsets before resolving to line/col.
    */
   private baseOffset: number;
+  /**
+   * The source's length in UTF-8 bytes, the unit of SWC's spans: the last
+   * position `resolve` maps. Span ends are exclusive, so a span that closes
+   * the file ends there.
+   */
+  private sourceLength: number;
 
   constructor(source: string, baseOffset: number = 1) {
     this.baseOffset = baseOffset;
+    // SWC's spans count the bytes of the UTF-8 text it parsed, so the line
+    // starts count UTF-8 bytes too, and a resolved column is a byte offset
+    // within its line, the unit of the manifest's line-length tables
+    // (`computeLineLengths`). JavaScript string indices count UTF-16 code
+    // units instead, which would misplace every position after the first
+    // character that is longer in UTF-8. The source is encoded as it reaches
+    // SWC (an unpaired surrogate becomes U+FFFD), and a 0x0A byte is always
+    // a line feed: UTF-8 uses no byte below 0x80 inside a multi-byte
+    // character (https://www.rfc-editor.org/rfc/rfc3629#section-3).
+    const bytes = Buffer.from(source, "utf-8");
+    // Positions are bytes, so the last position is the source's byte length.
+    this.sourceLength = bytes.length;
     this.lineStarts = [0];
-    for (let i = 0; i < source.length; i++) {
-      if (source[i] === "\n") {
+    for (let i = 0; i < bytes.length; i++) {
+      if (bytes[i] === 0x0a /* '\n' */) {
         this.lineStarts.push(i + 1);
       }
     }
   }
 
   /**
-   * Convert a SWC span offset (global) to { line, col } (both 1-based).
-   * The line is 1-based, col is 0-based.
+   * Convert a SWC span offset (global) to { line, col }: the line is
+   * 1-based, the column 0-based and counts UTF-8 bytes.
    */
   resolve(offset: number): { line: number; col: number } {
     // Subtract the base offset to get a 0-based position within the source
     const pos = offset - this.baseOffset;
-    // Clamp to valid range
-    const clampedPos = Math.max(
-      0,
-      Math.min(pos, this.lineStarts[this.lineStarts.length - 1] || 0),
-    );
+    // Clamp to the source, its end included. Not to the start of its last
+    // line: that put every position on a last line without a line break
+    // (a minified bundle's only line) at column 0.
+    const clampedPos = Math.max(0, Math.min(pos, this.sourceLength));
     // Binary search for the line
     let lo = 0;
     let hi = this.lineStarts.length - 1;
@@ -848,30 +865,6 @@ function directivePrologueCount(stmts: Statement[]): number {
     }
   }
   return count;
-}
-
-// ---------- super() detection for constructors ----------
-
-/**
- * Check if a statement is a super() call (possibly with arguments).
- */
-function isSuperCall(stmt: Statement): boolean {
-  if (stmt.type !== "ExpressionStatement") return false;
-  const expr = (
-    stmt as { expression: { type: string; callee?: { type: string } } }
-  ).expression;
-  return expr.type === "CallExpression" && expr.callee?.type === "Super";
-}
-
-/**
- * Find the index of the super() call in a constructor body.
- * Returns -1 if not found.
- */
-function findSuperCallIndex(stmts: Statement[]): number {
-  for (let i = 0; i < stmts.length; i++) {
-    if (isSuperCall(stmts[i])) return i;
-  }
-  return -1;
 }
 
 // ---------- check whether control can fall off the end of a body ----------
@@ -1037,12 +1030,32 @@ export function transformModule(module: Module, ctx: TransformContext): void {
   newBody.push(mkModuleEnterCall(moduleFnId) as unknown as ModuleItem);
 
   // Process remaining items
+  let pendingOverload: PendingOverloadStep | undefined;
   for (let i = directiveCount; i < module.body.length; i++) {
     const item = module.body[i];
     transformModuleItem(item, ctx);
 
-    // Insert step before executable statements (not import/export declarations)
-    if (isExecutableModuleItem(item)) {
+    pendingOverload = noteOverloadGroupStart(
+      module.body,
+      i,
+      newBody.length,
+      pendingOverload,
+    );
+
+    // A step only where a statement runs: imports, re-exports and erased
+    // TypeScript (see isExecutableModuleItem) get none. An overload
+    // group's implementation step is spliced before the first signature
+    // ({@link placeOverloadImplementationStep}).
+    if (
+      !placeOverloadImplementationStep(
+        pendingOverload,
+        i,
+        item,
+        ctx,
+        newBody,
+      ) &&
+      isExecutableModuleItem(item)
+    ) {
       const span = (item as unknown as { span: Span }).span;
       const resolved = resolveSpan(span.start, ctx);
       const locals = stepLocalsFor(item, ctx);
@@ -1054,13 +1067,19 @@ export function transformModule(module: Module, ctx: TransformContext): void {
       );
       newBody.push(mkStepCall(siteId, locals) as unknown as ModuleItem);
     }
+    if (pendingOverload && i === pendingOverload.implIndex) {
+      pendingOverload = undefined;
+    }
 
     newBody.push(item);
 
     // M16a: emit one __ct.write call per recognised simple-assignment
     // shape in the top-level statement.  Module-level `const`/`let`
     // declarations are the common case here (entry-point scripts).
-    if ("type" in item) {
+    // An erased declaration assigns nothing, so it gets no write: a
+    // `declare const x = 1` would otherwise name a binding the program
+    // does not have.
+    if ("type" in item && isExecutableModuleItem(item)) {
       for (const site of collectAssignmentSitesFromStatement(
         item as unknown as Statement,
         ctx,
@@ -1086,11 +1105,155 @@ export function transformModule(module: Module, ctx: TransformContext): void {
 }
 
 /**
- * Check if a module item is an executable statement (not a pure declaration like import/export).
+ * Fields of an SWC node the erasure decision reads. The visitor walks the
+ * JSON AST structurally; only `type` is required.
+ */
+interface AstNode {
+  type: string;
+  declare?: boolean;
+  global?: boolean;
+  isConst?: boolean;
+  isTypeOnly?: boolean;
+  typeOnly?: boolean;
+  body?: unknown;
+  id?: { type?: string };
+  identifier?: { value?: string };
+  declaration?: unknown;
+  decl?: unknown;
+  specifiers?: Array<{ isTypeOnly?: boolean }>;
+}
+
+function asAst(value: unknown): AstNode | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const node = value as { type?: unknown };
+  if (typeof node.type !== "string") return undefined;
+  return node as AstNode;
+}
+
+/**
+ * Whether `node` is a TypeScript construct the compiler erases, so the
+ * program has no statement there to stop on.
+ *
+ * A step on an erased line stops the debugger where nothing runs, and
+ * naming the erased binding in a later step throws once the declaration
+ * is gone. The same forms are erased when `export` or `export default`
+ * wraps them.
+ *
+ * - Interfaces and type aliases.
+ * - `import type` and `export type { ... }`, including `import { type X }`
+ *   and `export { type X }`. A mix (`export { type X, y }`) still emits
+ *   `y`.
+ *   https://www.typescriptlang.org/docs/handbook/release-notes/typescript-3-8.html#type-only-imports-and-export
+ * - Ambient `declare` and `export declare`, including `declare module`
+ *   and `declare global`.
+ *   https://www.typescriptlang.org/docs/handbook/namespaces.html#ambient-namespaces
+ * - A function overload signature: the declaration with no body. The
+ *   implementation is the declaration that has a body.
+ *   https://www.typescriptlang.org/docs/handbook/2/functions.html#overload-signatures-and-the-implementation-signature
+ * - `const enum` and `declare enum`. A plain enum emits a runtime object.
+ *   https://www.typescriptlang.org/docs/handbook/enums.html#const-enums
+ * - A namespace whose members are themselves all erased. One value
+ *   member (a const, a function with a body, a class, a non-const enum)
+ *   makes the namespace emit an IIFE.
+ *   https://www.typescriptlang.org/docs/handbook/namespaces.html
+ */
+function isErasedTypeScript(node: AstNode | undefined): boolean {
+  if (!node) return false;
+  switch (node.type) {
+    case "TsInterfaceDeclaration":
+    case "TsTypeAliasDeclaration":
+      return true;
+    case "FunctionDeclaration":
+      return node.declare === true || node.body == null;
+    case "ClassDeclaration":
+    case "VariableDeclaration":
+      return node.declare === true;
+    case "TsEnumDeclaration":
+      return node.declare === true || node.isConst === true;
+    case "TsModuleDeclaration":
+    case "TsNamespaceDeclaration":
+      return !namespaceEmitsRuntime(node);
+    case "ExportDeclaration":
+      return isErasedTypeScript(asAst(node.declaration));
+    case "ExportDefaultDeclaration": {
+      // `export default function f(a: string): void;` is an overload
+      // signature too, but SWC parses the declaration of a default export
+      // as a FunctionExpression, so the FunctionDeclaration case above
+      // never sees it.
+      const decl = asAst(node.decl);
+      if (decl?.type === "FunctionExpression") return decl.body == null;
+      return isErasedTypeScript(decl);
+    }
+    case "ImportDeclaration":
+    case "ExportNamedDeclaration":
+      return isTypeOnlyImportOrExport(node);
+    case "TsImportEqualsDeclaration":
+      return node.declare === true || node.isTypeOnly === true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * `import type` / `export type` set `typeOnly` on the declaration.
+ * `import { type X }` / `export { type X }` set `isTypeOnly` on the
+ * specifier. Every specifier has to be type-only: one value specifier
+ * means the statement still emits.
+ */
+function isTypeOnlyImportOrExport(node: AstNode): boolean {
+  if (node.typeOnly === true) return true;
+  const specifiers = node.specifiers;
+  if (!specifiers || specifiers.length === 0) return false;
+  return specifiers.every((specifier) => specifier.isTypeOnly === true);
+}
+
+/**
+ * Whether a namespace emits a runtime IIFE.
+ *
+ * `declare namespace`, `declare global` and `declare module "x"` never
+ * do. A string name (`module "x"`) is an ambient module even without
+ * `declare`: only ambient modules may use a quoted name. Any other
+ * namespace emits exactly when one of its members does.
+ */
+function namespaceEmitsRuntime(node: AstNode): boolean {
+  if (node.declare === true || node.global === true) return false;
+  if (node.id?.type === "StringLiteral") return false;
+  return namespaceBodyEmits(node.body);
+}
+
+function namespaceBodyEmits(body: unknown): boolean {
+  const node = asAst(body);
+  if (!node) return false;
+  // `namespace A.B {}` is a namespace `A` whose body is another
+  // namespace declaration, not a block.
+  if (node.type === "TsNamespaceDeclaration")
+    return namespaceEmitsRuntime(node);
+  if (node.type !== "TsModuleBlock" || !Array.isArray(node.body)) return false;
+  return node.body.some((item) => memberEmitsRuntime(asAst(item)));
+}
+
+/** A namespace member that survives erasure makes the namespace run. */
+function memberEmitsRuntime(node: AstNode | undefined): boolean {
+  if (!node || node.type === "EmptyStatement") return false;
+  return !isErasedTypeScript(node);
+}
+
+/**
+ * Whether a module item runs, and so should get a step.
+ *
+ * Import and re-export declarations bind a name; they are not a
+ * statement the debugger stops on. Neither is anything
+ * {@link isErasedTypeScript} erases, so `export interface` and
+ * `export declare const` get no step while `export const` and
+ * `export function` with a body still do.
+ *
+ * A bare `namespace` is not stepped either. A value namespace does run,
+ * but a step has never been minted for the namespace statement itself;
+ * `export namespace` keeps the step it already had when the namespace
+ * emits one.
  */
 function isExecutableModuleItem(item: ModuleItem): boolean {
   const t = (item as { type: string }).type;
-  // Module declarations that are NOT executable
   if (
     t === "ImportDeclaration" ||
     t === "ExportAllDeclaration" ||
@@ -1100,14 +1263,12 @@ function isExecutableModuleItem(item: ModuleItem): boolean {
     t === "TsNamespaceExportDeclaration" ||
     t === "TsInterfaceDeclaration" ||
     t === "TsTypeAliasDeclaration" ||
-    t === "TsModuleDeclaration"
+    t === "TsModuleDeclaration" ||
+    t === "EmptyStatement"
   ) {
     return false;
   }
-  // ExportDeclaration and ExportDefaultDeclaration/ExportDefaultExpression contain executable code
-  // but we'll treat them as executable items
-  if (t === "EmptyStatement") return false;
-  return true;
+  return !isErasedTypeScript(asAst(item));
 }
 
 /**
@@ -1184,14 +1345,23 @@ function transformStatement(stmt: Statement, ctx: TransformContext): void {
       transformFunctionDecl(stmt as FunctionDeclaration, ctx);
       break;
     case "ClassDeclaration": {
-      const cd = stmt as unknown as { body: Array<{ type: string }> };
+      const cd = stmt as unknown as {
+        declare?: boolean;
+        body: Array<{ type: string }>;
+      };
+      // `declare class` is erased, methods included.
+      if (cd.declare === true) break;
       transformClassBody(cd, ctx);
       break;
     }
     case "VariableDeclaration": {
       const vd = stmt as unknown as {
+        declare?: boolean;
         declarations: Array<{ init?: Expression }>;
       };
+      // An ambient declaration does not run, so neither does an
+      // initializer SWC accepted on it (`declare const x = 1`).
+      if (vd.declare === true) break;
       for (const decl of vd.declarations) {
         if (decl.init) {
           transformExpression(decl.init, ctx);
@@ -1338,12 +1508,32 @@ function transformStatement(stmt: Statement, ctx: TransformContext): void {
  */
 function transformBlockBody(stmts: Statement[], ctx: TransformContext): void {
   const newStmts: Statement[] = [];
-  for (const stmt of stmts) {
+  let pendingOverload: PendingOverloadStep | undefined;
+  for (let i = 0; i < stmts.length; i++) {
+    const stmt = stmts[i];
     // Recurse into the statement first to handle nested functions, etc.
     transformStatement(stmt, ctx);
 
-    // Insert step call before executable statements
-    if (isExecutableStatement(stmt)) {
+    pendingOverload = noteOverloadGroupStart(
+      stmts,
+      i,
+      newStmts.length,
+      pendingOverload,
+    );
+
+    // Insert step call before executable statements. An overload
+    // group's implementation step goes before the first signature
+    // ({@link placeOverloadImplementationStep}).
+    if (
+      !placeOverloadImplementationStep(
+        pendingOverload,
+        i,
+        stmt,
+        ctx,
+        newStmts,
+      ) &&
+      isExecutableStatement(stmt)
+    ) {
       const span = (stmt as unknown as { span: Span }).span;
       const resolved = resolveSpan(span.start, ctx);
       const locals = stepLocalsFor(stmt, ctx);
@@ -1355,14 +1545,22 @@ function transformBlockBody(stmts: Statement[], ctx: TransformContext): void {
       );
       newStmts.push(mkStepCall(siteId, locals));
     }
+    if (pendingOverload && i === pendingOverload.implIndex) {
+      pendingOverload = undefined;
+    }
     newStmts.push(stmt);
 
     // M16a: emit __ct.write calls for any simple-assignment shapes
     // recognised in this statement.  We do this AFTER the statement
     // so the runtime sees the post-store value when it inspects the
     // live binding via the manifest's target name.
-    for (const site of collectAssignmentSitesFromStatement(stmt, ctx)) {
-      newStmts.push(mkWriteCall(site.siteId, site.target));
+    // Erased statements (an overload signature, `declare`, a const enum)
+    // assign nothing. A write for one would name a binding that does
+    // not exist at runtime.
+    if (isExecutableStatement(stmt)) {
+      for (const site of collectAssignmentSitesFromStatement(stmt, ctx)) {
+        newStmts.push(mkWriteCall(site.siteId, site.target));
+      }
     }
   }
 
@@ -1537,16 +1735,163 @@ function collectAssignmentSitesFromStatement(
   return sites;
 }
 
+/**
+ * Whether a statement nested in a function or a block runs.
+ *
+ * A namespace statement is not stepped, same as at module level. An
+ * overload signature, an ambient declaration and a `const enum` are
+ * erased here too ({@link isErasedTypeScript}): the gap is not only at
+ * the top of the file.
+ */
 function isExecutableStatement(stmt: Statement): boolean {
-  const t = stmt.type;
-  if (t === "EmptyStatement") return false;
-  // Don't count type-only declarations
-  if (
-    t === "TsInterfaceDeclaration" ||
-    t === "TsTypeAliasDeclaration" ||
-    t === "TsModuleDeclaration"
-  )
+  if (stmt.type === "EmptyStatement" || stmt.type === "TsModuleDeclaration") {
     return false;
+  }
+  return !isErasedTypeScript(asAst(stmt));
+}
+
+/**
+ * A pending overload group: the output index of its first signature,
+ * and the input index of its implementation.
+ *
+ * TypeScript requires the implementation to follow its signatures
+ * immediately
+ * (https://www.typescriptlang.org/docs/handbook/2/functions.html#function-overloads).
+ * A step between the last signature and the implementation is
+ * `TS2391`. The implementation is hoisted, so the step is emitted
+ * before the first signature and still names the implementation.
+ */
+interface PendingOverloadStep {
+  insertAt: number;
+  implIndex: number;
+}
+
+type OverloadForm = "plain" | "export" | "export-default";
+
+interface FunctionOverloadHead {
+  form: OverloadForm;
+  name: string;
+  role: "signature" | "implementation";
+}
+
+/**
+ * The overload role of a named function declaration, including
+ * `export function` and `export default function`. Ambient
+ * `declare function` is not part of an overload group.
+ */
+function functionOverloadHead(item: unknown): FunctionOverloadHead | undefined {
+  const node = asAst(item);
+  if (!node) return undefined;
+
+  if (node.type === "ExportDeclaration") {
+    const inner = functionOverloadHead(node.declaration);
+    if (!inner || inner.form !== "plain") return undefined;
+    return { ...inner, form: "export" };
+  }
+
+  if (node.type === "ExportDefaultDeclaration") {
+    const decl = asAst(node.decl);
+    if (decl?.type !== "FunctionExpression" || decl.declare === true) {
+      return undefined;
+    }
+    const name = declaredFunctionName(decl);
+    if (!name) return undefined;
+    return {
+      form: "export-default",
+      name,
+      role: decl.body == null ? "signature" : "implementation",
+    };
+  }
+
+  if (node.type !== "FunctionDeclaration" || node.declare === true) {
+    return undefined;
+  }
+  const name = declaredFunctionName(node);
+  if (!name) return undefined;
+  return {
+    form: "plain",
+    name,
+    role: node.body == null ? "signature" : "implementation",
+  };
+}
+
+function declaredFunctionName(node: AstNode): string | undefined {
+  const value = node.identifier?.value;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * If `items[index]` is the first signature of a contiguous overload
+ * group of the same name and form, immediately followed by that
+ * function's implementation, return the implementation's index.
+ *
+ * Signatures with no implementation, a `declare function`, and an
+ * ordinary function with a body are not a group.
+ */
+function overloadGroupImplementationIndex(
+  items: readonly unknown[],
+  index: number,
+): number | undefined {
+  const first = functionOverloadHead(items[index]);
+  if (!first || first.role !== "signature") return undefined;
+  if (index > 0) {
+    const prev = functionOverloadHead(items[index - 1]);
+    if (
+      prev &&
+      prev.role === "signature" &&
+      prev.form === first.form &&
+      prev.name === first.name
+    ) {
+      return undefined;
+    }
+  }
+
+  for (let i = index + 1; i < items.length; i++) {
+    const head = functionOverloadHead(items[i]);
+    if (!head || head.form !== first.form || head.name !== first.name) {
+      return undefined;
+    }
+    if (head.role === "implementation") return i;
+  }
+  return undefined;
+}
+
+/**
+ * Remember a group that starts at `index`, so the implementation's
+ * step can be spliced in front of the first signature later.
+ */
+function noteOverloadGroupStart(
+  items: readonly unknown[],
+  index: number,
+  outputLength: number,
+  pending: PendingOverloadStep | undefined,
+): PendingOverloadStep | undefined {
+  if (pending) return pending;
+  const implIndex = overloadGroupImplementationIndex(items, index);
+  if (implIndex === undefined) return undefined;
+  return { insertAt: outputLength, implIndex };
+}
+
+/**
+ * When `index` is the pending group's implementation, mint that
+ * implementation's step (its own line, column and locals) and splice
+ * the call in front of the first signature. Returns whether the step
+ * was placed, so the caller does not also emit it before the
+ * implementation.
+ *
+ * The site is minted here, after the implementation has been
+ * transformed, so site ids stay in the same order as before.
+ */
+function placeOverloadImplementationStep(
+  pending: PendingOverloadStep | undefined,
+  index: number,
+  item: unknown,
+  ctx: TransformContext,
+  output: Array<Statement | ModuleItem>,
+): boolean {
+  if (!pending || index !== pending.implIndex) return false;
+  const step = mkStepCallForStmt(item as Statement, ctx);
+  output.splice(pending.insertAt, 0, step);
   return true;
 }
 
@@ -1738,11 +2083,19 @@ function getFunctionName(node: {
   return "<anonymous>";
 }
 
+/** Whether a function node (any SWC `Fn` shape) is an async generator. */
+function isAsyncGenerator(fn: unknown): boolean {
+  const f = fn as { async?: boolean; generator?: boolean };
+  return Boolean(f.async && f.generator);
+}
+
 function transformFunctionDecl(
   decl: FunctionDeclaration,
   ctx: TransformContext,
 ): void {
-  if (!decl.body) return;
+  // No body: an overload signature or `declare function`, both erased.
+  // `declare` is checked too, in case a body is present anyway.
+  if (!decl.body || decl.declare) return;
 
   const resolved = resolveSpan(decl.span.start, ctx);
   const name = decl.identifier?.value ?? "<anonymous>";
@@ -1762,7 +2115,14 @@ function transformFunctionDecl(
     resolved.col,
   );
 
-  instrumentFunctionBody(decl.body, fnId, false, ctx, params);
+  instrumentFunctionBody(
+    decl.body,
+    fnId,
+    ctx,
+    params,
+    false,
+    isAsyncGenerator(decl),
+  );
 }
 
 function transformFunctionExpression(
@@ -1791,7 +2151,14 @@ function transformFunctionExpression(
     resolved.col,
   );
 
-  instrumentFunctionBody(expr.body, fnId, false, ctx, params);
+  instrumentFunctionBody(
+    expr.body,
+    fnId,
+    ctx,
+    params,
+    false,
+    isAsyncGenerator(expr),
+  );
 }
 
 function transformArrowFunction(
@@ -1820,14 +2187,13 @@ function transformArrowFunction(
     instrumentFunctionBody(
       expr.body as BlockStatement,
       fnId,
-      false,
       ctx,
       params,
       /* isArrow */ true,
     );
   } else {
     // Arrow with expression body: (x) => expr
-    // Transform to: (x) => { __ct.enter(fnId, arguments); __ct.step(siteId); return __ct.ret(fnId, expr); }
+    // Transform to: (x) => { __ct.enter(fnId, [x]); try { __ct.step(siteId); return __ct.ret(fnId, expr); } catch (e) { throw __ct.unwind ? __ct.unwind(fnId, e) : e; } }
     const originalExpr = expr.body as Expression;
     transformExpression(originalExpr, ctx);
 
@@ -1853,8 +2219,14 @@ function transformArrowFunction(
 
     const block = mkBlock([
       mkArrowEnterCall(fnId, params),
-      mkStepCall(stepSiteId, bodyLocals),
-      mkReturnStmt(mkRetExpr(fnId, originalExpr)) as Statement,
+      ...guardBody(
+        [
+          mkStepCall(stepSiteId, bodyLocals),
+          mkReturnStmt(mkRetExpr(fnId, originalExpr)) as Statement,
+        ],
+        fnId,
+        params,
+      ),
     ]);
 
     (expr as { body: BlockStatement | Expression }).body = block;
@@ -1892,7 +2264,14 @@ function transformMethodProperty(
     resolved.line,
     resolved.col,
   );
-  instrumentFunctionBody(fn.body, fnId, false, ctx, params);
+  instrumentFunctionBody(
+    fn.body,
+    fnId,
+    ctx,
+    params,
+    false,
+    isAsyncGenerator(fn),
+  );
 }
 
 function transformGetterProperty(
@@ -1917,7 +2296,7 @@ function transformGetterProperty(
     resolved.line,
     resolved.col,
   );
-  instrumentFunctionBody(prop.body, fnId, false, ctx, []);
+  instrumentFunctionBody(prop.body, fnId, ctx, []);
 }
 
 function transformSetterProperty(
@@ -1945,7 +2324,7 @@ function transformSetterProperty(
     resolved.line,
     resolved.col,
   );
-  instrumentFunctionBody(prop.body, fnId, false, ctx, params);
+  instrumentFunctionBody(prop.body, fnId, ctx, params);
 }
 
 function transformClassBody(
@@ -2015,11 +2394,12 @@ function transformConstructor(
     resolved.col,
   );
 
-  // Check if this is a derived constructor (has superClass)
-  const clsAny = cls as unknown as { superClass?: Expression };
-  const isDerived = !!clsAny.superClass;
-
-  instrumentFunctionBody(ctor.body, fnId, isDerived, ctx, params);
+  // A derived constructor (one whose class has a superClass) is
+  // instrumented like any other function: `__ct.enter` reads only
+  // `arguments`, never `this`, so it is legal before `super()`, and the
+  // frame must open before the statements that precede `super()` (and
+  // before the parent constructor's own frame, which `super()` enters).
+  instrumentFunctionBody(ctor.body, fnId, ctx, params);
 }
 
 function transformClassMethod(cm: ClassMethod, ctx: TransformContext): void {
@@ -2045,7 +2425,14 @@ function transformClassMethod(cm: ClassMethod, ctx: TransformContext): void {
     resolved.col,
   );
 
-  instrumentFunctionBody(fn.body, fnId, false, ctx, params);
+  instrumentFunctionBody(
+    fn.body,
+    fnId,
+    ctx,
+    params,
+    false,
+    isAsyncGenerator(fn),
+  );
 }
 
 // ---------- core function body instrumentation ----------
@@ -2057,6 +2444,10 @@ function transformClassMethod(cm: ClassMethod, ctx: TransformContext): void {
  * 2. Rewrite return statements to use __ct.ret(fnId, expr)
  * 3. Insert step calls before each executable statement
  * 4. Append implicit __ct.ret(fnId) where control can fall off the end
+ *
+ * The top-level statements of the body that hold a `try…finally` of its
+ * own are rewritten differently in step 2 and wrapped: see
+ * {@link wrapForFinally}.
  */
 /**
  * Build the `__ct.step` call for a statement, registering its site and
@@ -2083,12 +2474,14 @@ function mkStepCallForStmt(stmt: Statement, ctx: TransformContext): Statement {
 function instrumentFunctionBody(
   body: BlockStatement,
   fnId: number,
-  isDerivedCtor: boolean,
   ctx: TransformContext,
   paramNames?: string[],
   // Arrow functions have no `arguments` binding, so their entry event
   // has to name the parameters explicitly. See mkArrowEnterCall.
   isArrow: boolean = false,
+  // An async generator's `return` awaits its value inside the body, so a
+  // rejection leaves the call by an exception: see mkAsyncGeneratorReturn.
+  isAsyncGenerator: boolean = false,
 ): void {
   const mkEntry = (id: number): Statement =>
     isArrow ? mkArrowEnterCall(id, paramNames ?? []) : mkEnterCall(id);
@@ -2099,8 +2492,33 @@ function instrumentFunctionBody(
     transformStatement(stmt, ctx);
   }
 
-  // Rewrite return statements
-  rewriteReturns(stmts, fnId, ctx);
+  // Whether control can fall off the end, decided on the body as written:
+  // keepPendingAcrossFinally adds statements to `finally` blocks that would
+  // make a `finally` that returns look as if it completed normally.
+  const fallsOffEnd = completesNormally(stmts);
+  // A `finally` runs after the `return` it follows has evaluated its value,
+  // and may replace or discard that value. A `return` out of a `for…of`
+  // closes the iterator after it has evaluated its value, and that may
+  // throw. So each top-level statement that holds a `try…finally` of this
+  // function, or a return inside a `for…of`, reports the exit of a return
+  // inside it once, from a wrapper (wrapForFinally).
+  const wrapped = new Set(
+    stmts.filter((stmt) => hasOwnTryFinally([stmt]) || returnsFromForOf(stmt)),
+  );
+  const emit = (stmt: Statement): Statement =>
+    wrapped.has(stmt) ? wrapForFinally(stmt, fnId, PENDING_RETURN) : stmt;
+
+  // Rewrite return statements, in source order (the manifest's return sites
+  // are numbered in it)
+  for (const stmt of stmts) {
+    rewriteReturns(
+      [stmt],
+      fnId,
+      ctx,
+      wrapped.has(stmt) ? PENDING_RETURN : undefined,
+      isAsyncGenerator,
+    );
+  }
 
   // Now insert step calls before each executable statement
   const withSteps: Statement[] = [];
@@ -2108,7 +2526,7 @@ function instrumentFunctionBody(
 
   // Add directive prologues first (no step before them)
   for (let i = 0; i < dirCount; i++) {
-    withSteps.push(stmts[i]);
+    withSteps.push(emit(stmts[i]));
   }
 
   // M16a: emit one __ct.write call per named parameter immediately
@@ -2139,60 +2557,48 @@ function instrumentFunctionBody(
     }
   };
 
-  if (isDerivedCtor) {
-    // For derived constructors, we need to find the super() call
-    // and insert __ct.enter after it
-    const superIdx = findSuperCallIndex(stmts);
-    if (superIdx >= 0) {
-      // Add everything up to and including super(), with steps
-      for (let i = dirCount; i <= superIdx; i++) {
-        if (isExecutableStatement(stmts[i])) {
-          withSteps.push(mkStepCallForStmt(stmts[i], ctx));
-        }
-        withSteps.push(stmts[i]);
-        for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
-          withSteps.push(mkWriteCall(site.siteId, site.target));
-        }
-      }
+  // `__ct.enter` comes first (after the directive prologue), before the
+  // first statement's step, in every function INCLUDING derived-class
+  // constructors. The recorder emits the call record at `enter` and every
+  // step after it belongs to the callee's frame; a statement whose step
+  // runs before `enter` is recorded in the CALLER's frame, one level too
+  // shallow, so Step Over from the `new` expression would stop inside the
+  // constructor. Derived constructors used to delay `enter` until after
+  // `super()`, which put every statement up to `super()` -- and the parent
+  // constructor's frame -- into the caller. `enter` reads only `arguments`
+  // (or the arrow's named parameters), never `this`, so it is legal before
+  // `super()`.
+  withSteps.push(mkEntry(fnId));
+  emitParamWrites();
+  // Everything after the entry runs inside the unwind guard (guardBody).
+  const guardedFrom = withSteps.length;
 
-      // Insert __ct.enter after super()
-      withSteps.push(mkEntry(fnId));
-      emitParamWrites();
-
-      // Add remaining statements with steps
-      for (let i = superIdx + 1; i < stmts.length; i++) {
-        if (isExecutableStatement(stmts[i])) {
-          withSteps.push(mkStepCallForStmt(stmts[i], ctx));
-        }
-        withSteps.push(stmts[i]);
-        for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
-          withSteps.push(mkWriteCall(site.siteId, site.target));
-        }
-      }
-    } else {
-      // No super() found — insert enter at beginning (after directives)
-      withSteps.push(mkEntry(fnId));
-      emitParamWrites();
-      for (let i = dirCount; i < stmts.length; i++) {
-        if (isExecutableStatement(stmts[i])) {
-          withSteps.push(mkStepCallForStmt(stmts[i], ctx));
-        }
-        withSteps.push(stmts[i]);
-        for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
-          withSteps.push(mkWriteCall(site.siteId, site.target));
-        }
-      }
+  let pendingOverload: PendingOverloadStep | undefined;
+  for (let i = dirCount; i < stmts.length; i++) {
+    pendingOverload = noteOverloadGroupStart(
+      stmts,
+      i,
+      withSteps.length,
+      pendingOverload,
+    );
+    if (
+      !placeOverloadImplementationStep(
+        pendingOverload,
+        i,
+        stmts[i],
+        ctx,
+        withSteps,
+      ) &&
+      isExecutableStatement(stmts[i])
+    ) {
+      withSteps.push(mkStepCallForStmt(stmts[i], ctx));
     }
-  } else {
-    // Normal function — insert enter after directive prologues
-    withSteps.push(mkEntry(fnId));
-    emitParamWrites();
-
-    for (let i = dirCount; i < stmts.length; i++) {
-      if (isExecutableStatement(stmts[i])) {
-        withSteps.push(mkStepCallForStmt(stmts[i], ctx));
-      }
-      withSteps.push(stmts[i]);
+    if (pendingOverload && i === pendingOverload.implIndex) {
+      pendingOverload = undefined;
+    }
+    withSteps.push(emit(stmts[i]));
+    // See transformBlockBody: an erased statement gets no write.
+    if (isExecutableStatement(stmts[i])) {
       for (const site of collectAssignmentSitesFromStatement(stmts[i], ctx)) {
         withSteps.push(mkWriteCall(site.siteId, site.target));
       }
@@ -2201,7 +2607,7 @@ function instrumentFunctionBody(
 
   // Append the implicit __ct.ret where control can fall off the end, even
   // when the body also returns explicitly elsewhere (completesNormally).
-  if (completesNormally(stmts)) {
+  if (fallsOffEnd) {
     const bodySpan = body.span;
     const resolved = resolveSpan(bodySpan.end, ctx);
     ctx.manifest.addReturnSite(
@@ -2213,20 +2619,634 @@ function instrumentFunctionBody(
     withSteps.push(mkExprStmt(mkRetExpr(fnId)));
   }
 
-  // Replace body stmts
-  body.stmts = withSteps;
+  // Replace body stmts, declaring the wrappers' locals (PENDING_RETURN)
+  // first, before any statement that may use them, and run the body
+  // proper inside the unwind guard.
+  const guarded = guardBody(
+    withSteps.slice(guardedFrom),
+    fnId,
+    paramNames ?? [],
+  );
+  body.stmts = [
+    ...withSteps.slice(0, dirCount),
+    ...(wrapped.size > 0 ? [mkPendingDecl(PENDING_RETURN)] : []),
+    ...(isAsyncGenerator
+      ? [mkLexicalDecl("let", [[RETURNED_PROMISE, null]])]
+      : []),
+    ...withSteps.slice(dirCount, guardedFrom),
+    ...guarded,
+  ];
+}
+
+// ---------- calls an exception leaves: the unwind guard ----------
+
+/**
+ * The name of the guard's `catch` parameter. It begins with `__ct`, the
+ * prefix the instrumentation reserves, and is scoped to the `catch` block.
+ */
+const UNWIND_EXCEPTION = "__ct_exception";
+
+/**
+ * Run a function body (everything after its `__ct.enter`) inside
+ *
+ *     try {
+ *       …the body…
+ *     } catch (e) {
+ *       throw __ct.unwind ? __ct.unwind(fnId, e) : e;
+ *     }
+ *
+ * so that a call an exception leaves records its exit, as a return does.
+ * The trace's frames are derived from its call and return records alone:
+ * without the exit, every step after the exception (the handler of the
+ * function that catches it, and everything its callers run afterwards) is
+ * attributed to a frame one level deeper per unwound call, for the rest of
+ * the trace. `__ct.unwind` records the exit, carrying the exception instead
+ * of a return value, and returns the exception, which is thrown on
+ * unchanged: the same value, with the stack it was created with.
+ *
+ * Why the guard is in the callee, and is a `catch`:
+ *
+ * - The exit is recorded where the exception leaves the frame, so it is
+ *   recorded whatever catches the exception: an instrumented handler, code
+ *   that is not instrumented (a library's `try`, the promise machinery of
+ *   an async function or of an awaited call, an event emitter), or nothing,
+ *   when the exception reaches the top level. A handler-side design (close
+ *   the frames deeper than the handler's when the handler starts) would
+ *   miss every case where the catcher is not instrumented, and would have
+ *   to track depth per async context.
+ * - It is exactly once. The exit of a call is recorded by `__ct.ret` when a
+ *   `return` evaluates its value, or, in a statement wrapped by
+ *   wrapForFinally (one with a `finally`, or a return out of a `for…of`),
+ *   after the last `finally` has run and the iterators are closed; nothing
+ *   that runs after that can throw inside the body, except the disposal of
+ *   a `using` declaration, which is not handled. A `finally` that
+ *   throws discards the return in progress (keepPendingAcrossFinally), so
+ *   that call's exit is the unwind. `finally` blocks, rethrows and catches
+ *   inside the body run before the guard sees the exception, and in the
+ *   function's own frame. An async function or generator runs its body,
+ *   guard included, on every resumption, so an exception thrown after an
+ *   `await` or into a suspended generator is recorded when it leaves the
+ *   body, like its return would be.
+ * - It costs nothing on the normal path: V8 compiles a `try`/`catch` into
+ *   the optimised code with no work on entry or exit
+ *   (https://v8.dev/blog/v8-release-60 and
+ *   https://v8.dev/blog/turbofan-jit), where a `try`/`finally` that told
+ *   the two exits apart would need a flag written by every return.
+ *
+ * Wrapping the body puts its declarations in a block. That changes
+ * nothing for `let`, `const`, `class` and `var`, nor for a function
+ * declaration that every statement of the body sees anyway, except where a
+ * function declaration's name is also a parameter's or a `var`'s, or is
+ * declared again, at the top level or in a nested block: see
+ * hoistCollidingFunctions.
+ */
+function guardBody(
+  stmts: Statement[],
+  fnId: number,
+  paramNames: string[],
+): Statement[] {
+  const { hoisted, guarded } = hoistCollidingFunctions(stmts, paramNames);
+  // `__ct.unwind ? __ct.unwind(fnId, e) : e`: a runtime older than the
+  // instrumenter (a build plugin and the page's runtime package are
+  // installed separately) has no `unwind`, and calling it would replace the
+  // program's exception with a TypeError. Without it the exception is thrown
+  // on unchanged and the frame stays open, as before unwinding was recorded.
+  const unwind: Statement = {
+    type: "ThrowStatement",
+    span: DUMMY_SPAN,
+    argument: {
+      type: "ConditionalExpression",
+      span: DUMMY_SPAN,
+      test: mkMemberExpr("__ct", "unwind"),
+      consequent: mkCallExpr(mkMemberExpr("__ct", "unwind"), [
+        mkNumericLiteral(fnId),
+        mkIdentifier(UNWIND_EXCEPTION),
+      ]),
+      alternate: mkIdentifier(UNWIND_EXCEPTION),
+    },
+  } as unknown as Statement;
+  return [
+    ...hoisted,
+    {
+      type: "TryStatement",
+      span: DUMMY_SPAN,
+      block: mkBlock(guarded),
+      handler: {
+        type: "CatchClause",
+        span: DUMMY_SPAN,
+        param: {
+          type: "Identifier",
+          span: DUMMY_SPAN,
+          ctxt: 0,
+          value: UNWIND_EXCEPTION,
+          optional: false,
+          typeAnnotation: null,
+        },
+        body: mkBlock([unwind]),
+      },
+      finalizer: null,
+    } as unknown as Statement,
+  ];
 }
 
 /**
- * Rewrite return statements in a statement list (non-recursive into nested functions).
+ * Keep the body's function declarations valid and meaning what they did
+ * once guardBody has put them in a block.
+ *
+ * At the top level of a function body a function declaration may share
+ * its name with a `var` or another function declaration, and in a block
+ * it may not (https://tc39.es/ecma262/#sec-block-static-semantics-early-errors):
+ * the guarded body would be a SyntaxError. And at the top level a
+ * declaration that shares a parameter's name replaces the parameter's
+ * value, which in sloppy code `arguments` reflects; in a block it would
+ * only shadow the parameter. The same holds for a function of that name
+ * declared again in a nested block, which in sloppy code replaces the
+ * function-level one when the block runs.
+ *
+ * A direct `eval` in the body may declare a `var` of any name when it runs,
+ * so in such a body every function declaration counts as colliding
+ * (callsEvalDirectly).
+ *
+ * Each such declaration `function f(…) {…}` therefore becomes `var f;`
+ * before the guard and `f = function (…) {…};` as the guarded block's
+ * first statements, in source order, so the last declaration wins, as it
+ * does at the top level. That is what the top level does too: the
+ * function is created and bound before any statement of the body runs
+ * (https://tc39.es/ecma262/#sec-functiondeclarationinstantiation), it
+ * closes over the body's declarations, and the anonymous function takes
+ * the name `f` from the assignment
+ * (https://tc39.es/ecma262/#sec-runtime-semantics-namedevaluation).
+ * The step before the declaration stays where it was. Declarations that
+ * collide with nothing stay as they are.
+ */
+function hoistCollidingFunctions(
+  stmts: Statement[],
+  paramNames: string[],
+): { hoisted: Statement[]; guarded: Statement[] } {
+  const declared = (stmt: Statement): string | undefined => {
+    if (stmt.type !== "FunctionDeclaration") return undefined;
+    const fn = stmt as unknown as {
+      identifier?: { value?: string };
+      body?: unknown;
+    };
+    return fn.body != null ? fn.identifier?.value : undefined;
+  };
+  const taken = new Set<string>(
+    paramNames.map((name) => name.replace(/^\.\.\./, "")),
+  );
+  for (const name of ownVarNames(stmts)) taken.add(name);
+  // In sloppy code a function declared in a nested block also assigns the
+  // function-level binding of its name
+  // (https://tc39.es/ecma262/#sec-block-level-function-declarations-web-legacy-compatibility-semantics),
+  // unless a block in between declares the name lexically, which the
+  // guarded block would. (In strict code the nested one is a block's own
+  // and the assignment form changes nothing.)
+  const topLevel = new Set(stmts);
+  forEachOwnStatement(stmts, (stmt) => {
+    const name = topLevel.has(stmt) ? undefined : declared(stmt);
+    if (name !== undefined) taken.add(name);
+  });
+  const seen = new Map<string, number>();
+  for (const stmt of stmts) {
+    const name = declared(stmt);
+    if (name !== undefined) seen.set(name, (seen.get(name) ?? 0) + 1);
+  }
+  // A direct `eval` in the body can declare a `var` of any name at run
+  // time, which would collide with a function declaration in the guarded
+  // block; in that body every function declaration takes the hoisted form.
+  const evalInBody = callsEvalDirectly(stmts);
+  const colliding = (name: string | undefined): name is string =>
+    name !== undefined &&
+    (evalInBody || taken.has(name) || (seen.get(name) ?? 0) > 1);
+  if (!stmts.some((stmt) => colliding(declared(stmt)))) {
+    return { hoisted: [], guarded: stmts };
+  }
+  const names: string[] = [];
+  const assignments: Statement[] = [];
+  const rest: Statement[] = [];
+  for (const stmt of stmts) {
+    const name = declared(stmt);
+    if (!colliding(name)) {
+      rest.push(stmt);
+      continue;
+    }
+    if (!names.includes(name)) names.push(name);
+    const fn = { ...(stmt as unknown as Record<string, unknown>) };
+    delete fn.declare;
+    fn.type = "FunctionExpression";
+    fn.identifier = null;
+    assignments.push(mkExprStmt(mkAssign(name, fn as unknown as Expression)));
+  }
+  const varDecl = {
+    type: "VariableDeclaration",
+    span: DUMMY_SPAN,
+    ctxt: 0,
+    kind: "var",
+    declare: false,
+    declarations: names.map((name) => ({
+      type: "VariableDeclarator",
+      span: DUMMY_SPAN,
+      id: {
+        type: "Identifier",
+        span: DUMMY_SPAN,
+        ctxt: 0,
+        value: name,
+        optional: false,
+        typeAnnotation: null,
+      },
+      init: null,
+      definite: false,
+    })),
+  } as unknown as Statement;
+  return { hoisted: [varDecl], guarded: [...assignments, ...rest] };
+}
+
+/**
+ * Whether `stmts` call `eval` directly (`eval(…)` or `(eval)(…)` by that
+ * name), outside the functions, methods and classes nested in them: such a call runs in this function's
+ * scope (https://tc39.es/ecma262/#sec-performeval), so in sloppy code a
+ * `var` it declares is this function's.
+ */
+function callsEvalDirectly(stmts: Statement[]): boolean {
+  const nested = new Set([
+    "FunctionDeclaration",
+    "FunctionExpression",
+    "ArrowFunctionExpression",
+    "ClassDeclaration",
+    "ClassExpression",
+    "MethodProperty",
+    "GetterProperty",
+    "SetterProperty",
+  ]);
+  // `(eval)(…)` is a direct eval too: the parentheses leave the reference.
+  const callee = (c: unknown): { type?: string; value?: string } | undefined => {
+    let e = c as { type?: string; value?: string; expression?: unknown } | undefined;
+    while (e?.type === "ParenthesisExpression") {
+      e = e.expression as typeof e;
+    }
+    return e;
+  };
+  const visit = (node: unknown): boolean => {
+    if (Array.isArray(node)) return node.some(visit);
+    if (node === null || typeof node !== "object") return false;
+    const n = node as { type?: string; callee?: unknown };
+    if (n.type !== undefined && nested.has(n.type)) return false;
+    if (n.type === "CallExpression") {
+      const c = callee(n.callee);
+      if (c?.type === "Identifier" && c.value === "eval") return true;
+    }
+    return Object.values(node).some(visit);
+  };
+  return visit(stmts);
+}
+
+/**
+ * The names a function body declares with `var`, at any depth (loop heads
+ * included), without entering the functions nested in it.
+ */
+function ownVarNames(stmts: Statement[]): string[] {
+  const names: string[] = [];
+  const addVar = (decl: unknown): void => {
+    const vd = decl as {
+      type?: string;
+      kind?: string;
+      declarations?: Array<{ id: unknown }>;
+    } | null;
+    if (!vd || vd.type !== "VariableDeclaration" || vd.kind !== "var") return;
+    for (const d of vd.declarations ?? []) collectBindingNames(d.id, names);
+  };
+  forEachOwnStatement(stmts, (stmt) => {
+    addVar(stmt);
+    if (stmt.type === "ForStatement") {
+      addVar((stmt as unknown as { init?: unknown }).init);
+    } else if (
+      stmt.type === "ForInStatement" ||
+      stmt.type === "ForOfStatement"
+    ) {
+      addVar((stmt as unknown as { left?: unknown }).left);
+    }
+  });
+  return names;
+}
+
+// ---------- functions with a try…finally: one exit, from a wrapper ----------
+
+/**
+ * The names of the two locals through which a return inside a statement
+ * wrapped by {@link wrapForFinally} carries the value it is returning to
+ * the wrapper's `__ct.ret`, and of the copies a `finally` of the function
+ * keeps of them.
+ * They begin with `__ct`, the prefix the instrumentation reserves.
+ */
+interface PendingReturn {
+  /** The value of the last `return` that has evaluated it. */
+  value: string;
+  /** Whether a return is in progress: `value` is what the call returns. */
+  returning: string;
+  /** `value` as it was when the enclosing `finally` was entered. */
+  savedValue: string;
+  /** `returning` as it was when the enclosing `finally` was entered. */
+  savedReturning: string;
+}
+
+/**
+ * The same names serve every function with wrapped statements: a nested
+ * function's own declarations shadow its enclosing function's, and no
+ * `return` is ever rewritten inside a function nested in the one it
+ * belongs to. The saved
+ * copies are block-scoped to the `finally` that declares them, so nested
+ * `finally` blocks shadow them in the same way.
+ */
+const PENDING_RETURN: PendingReturn = {
+  value: "__ct_pending",
+  returning: "__ct_returning",
+  savedValue: "__ct_pending_saved",
+  savedReturning: "__ct_returning_saved",
+};
+
+/** `void 0`: `undefined`, which a program may shadow, as an expression. */
+function mkUndefined(): Expression {
+  return {
+    type: "UnaryExpression",
+    span: DUMMY_SPAN,
+    operator: "void",
+    argument: mkNumericLiteral(0),
+  } as unknown as Expression;
+}
+
+function mkBooleanLiteral(value: boolean): Expression {
+  return {
+    type: "BooleanLiteral",
+    span: DUMMY_SPAN,
+    value,
+  } as unknown as Expression;
+}
+
+/** `name = value`, with `value` parenthesised where it must be. */
+function mkAssign(name: string, value: Expression): Expression {
+  return {
+    type: "AssignmentExpression",
+    span: DUMMY_SPAN,
+    operator: "=",
+    left: {
+      type: "Identifier",
+      span: DUMMY_SPAN,
+      ctxt: 0,
+      value: name,
+      optional: false,
+      typeAnnotation: null,
+    },
+    right: asArgument(value),
+  } as unknown as Expression;
+}
+
+/** `(e1, e2, …)`. */
+function mkSequence(expressions: Expression[]): Expression {
+  return {
+    type: "ParenthesisExpression",
+    span: DUMMY_SPAN,
+    expression: {
+      type: "SequenceExpression",
+      span: DUMMY_SPAN,
+      expressions,
+    },
+  } as unknown as Expression;
+}
+
+/** A `let` or `const` declaring each `[name, init]` of `decls`. */
+function mkLexicalDecl(
+  kind: "let" | "const",
+  decls: [string, Expression | null][],
+): Statement {
+  return {
+    type: "VariableDeclaration",
+    span: DUMMY_SPAN,
+    ctxt: 0,
+    kind,
+    declare: false,
+    declarations: decls.map(([name, init]) => ({
+      type: "VariableDeclarator",
+      span: DUMMY_SPAN,
+      id: {
+        type: "Identifier",
+        span: DUMMY_SPAN,
+        ctxt: 0,
+        value: name,
+        optional: false,
+        typeAnnotation: null,
+      },
+      init,
+      definite: false,
+    })),
+  } as unknown as Statement;
+}
+
+/**
+ * The argument a `return` inside a wrapped statement returns instead of
+ * `value`
+ * (`undefined` for a bare `return`): `(pending = value, returning = true,
+ * pending)`. The value is evaluated before the return is marked, so a
+ * `return` whose expression throws marks nothing.
+ *
+ * An async generator's return marks itself (mkAsyncGeneratorReturn), after
+ * its value is settled, so a returned promise that rejects marks nothing.
+ */
+function mkPendingReturn(p: PendingReturn, value?: Expression): Expression {
+  return mkSequence([
+    mkAssign(p.value, value ?? mkUndefined()),
+    mkAssign(p.returning, mkBooleanLiteral(true)),
+    mkIdentifier(p.value),
+  ]);
+}
+
+/**
+ * Make a `finally` inside a wrapped statement keep the return in progress
+ * when
+ * it was entered, if any:
+ *
+ *     finally {
+ *       const saved = pending, savedReturning = returning;
+ *       returning = false;
+ *       …the finally's own statements…
+ *       pending = saved; returning = savedReturning;
+ *     }
+ *
+ * By the time a `finally` runs, the `return` it follows has already stored
+ * its value. If the `finally` completes normally, that return resumes, so
+ * the pending value is restored, whatever a `return` inside the `finally`
+ * that was itself discarded stored meanwhile. If it returns, its own
+ * `return` stores the new value. If it leaves by `break`, `continue` or
+ * `throw`, the return in progress is discarded, and `returning` stays
+ * cleared. The restore is left out when the `finally` cannot complete
+ * normally.
+ */
+function keepPendingAcrossFinally(
+  finalizer: BlockStatement,
+  p: PendingReturn,
+): void {
+  const restore = completesNormally(finalizer.stmts)
+    ? [
+        mkExprStmt(
+          mkSequence([
+            mkAssign(p.value, mkIdentifier(p.savedValue)),
+            mkAssign(p.returning, mkIdentifier(p.savedReturning)),
+          ]),
+        ),
+      ]
+    : [];
+  finalizer.stmts = [
+    mkLexicalDecl("const", [
+      [p.savedValue, mkIdentifier(p.value)],
+      [p.savedReturning, mkIdentifier(p.returning)],
+    ]),
+    mkExprStmt(mkAssign(p.returning, mkBooleanLiteral(false))),
+    ...finalizer.stmts,
+    ...restore,
+  ];
+}
+
+/**
+ * `let pending, returning = false;`: the locals of {@link wrapForFinally}'s
+ * wrappers, declared once at the top of the function body, after its
+ * directive prologue.
+ */
+function mkPendingDecl(p: PendingReturn): Statement {
+  return mkLexicalDecl("let", [
+    [p.value, null],
+    [p.returning, mkBooleanLiteral(false)],
+  ]);
+}
+
+/**
+ * Wrap one top-level statement of a function body that holds a
+ * `try…finally` of the function (already instrumented, its returns
+ * rewritten by mkPendingReturn) so that a return inside it reports the
+ * call's exit once, after every `finally` it leaves through has run:
+ *
+ *     try {
+ *       …the statement…
+ *     } finally {
+ *       if (returning) __ct.ret(fnId, pending);
+ *     }
+ *
+ * `return expr` rewritten to `return __ct.ret(fnId, expr)` reports the exit
+ * when the `return` evaluates its value, before the `finally` blocks it
+ * leaves through run. A `finally` that returns then reports a second exit
+ * of the same call, and one that discards the return (`break`, `continue`)
+ * reports an exit the call never made. The trace format records exactly one
+ * return per call. Inside the statement the returns only store their value,
+ * its `finally` blocks keep it (keepPendingAcrossFinally), and the
+ * wrapper's `finally`, which runs last, reports the value the call actually
+ * returns. When the statement completes normally no return is in progress
+ * (a `finally` that discarded one left `returning` cleared), and the body
+ * goes on to its next statement. Returns outside the wrapped statements,
+ * and falling off the end of the body, report the exit directly, as in a
+ * function without a `try…finally`.
+ *
+ * A `return` out of a `for…of` is the same case without a `finally`: the
+ * iterator's own `return()` runs after the value is evaluated, and when it
+ * throws, the call is left by that exception instead
+ * (https://tc39.es/ecma262/#sec-iteratorclose).
+ *
+ * A call that an exception leaves has no return in progress: the wrapper's
+ * `catch` clears `returning` and throws the exception on, so the wrapper
+ * reports nothing, and the exit is reported by the unwind guard around the
+ * whole body (guardBody). A `catch` of the program inside the statement
+ * clears it too (rewriteReturns).
+ *
+ * Only such a statement is wrapped, never the whole body, and this wrapper
+ * moves no declaration (guardBody does, with the care that takes). The
+ * statement holds a `try` or a loop, so it is not a
+ * declaration, and every declaration inside it is already in a block of
+ * its own: putting it in one more block changes no binding. (The body as a
+ * whole is in the block of guardBody's `try`; hoistCollidingFunctions keeps
+ * its function declarations valid and meaning what they did there.)
+ */
+function wrapForFinally(
+  stmt: Statement,
+  fnId: number,
+  p: PendingReturn,
+): Statement {
+  const report: Statement = {
+    type: "IfStatement",
+    span: DUMMY_SPAN,
+    test: mkIdentifier(p.returning),
+    consequent: mkExprStmt(mkRetExpr(fnId, mkIdentifier(p.value))),
+    alternate: null,
+  } as unknown as Statement;
+  return {
+    type: "TryStatement",
+    span: DUMMY_SPAN,
+    block: mkBlock([stmt]),
+    handler: {
+      type: "CatchClause",
+      span: DUMMY_SPAN,
+      param: {
+        type: "Identifier",
+        span: DUMMY_SPAN,
+        ctxt: 0,
+        value: UNWIND_EXCEPTION,
+        optional: false,
+        typeAnnotation: null,
+      },
+      body: mkBlock([
+        mkExprStmt(mkAssign(p.returning, mkBooleanLiteral(false))),
+        {
+          type: "ThrowStatement",
+          span: DUMMY_SPAN,
+          argument: mkIdentifier(UNWIND_EXCEPTION),
+        } as unknown as Statement,
+      ]),
+    },
+    finalizer: mkBlock([report]),
+  } as unknown as Statement;
+}
+
+/** Whether a function body has a `try…finally` of its own. */
+function hasOwnTryFinally(stmts: Statement[]): boolean {
+  let found = false;
+  forEachOwnStatement(stmts, (stmt) => {
+    if (stmt.type === "TryStatement" && finalizerOf(stmt)) found = true;
+  });
+  return found;
+}
+
+/** Whether `stmt` holds a `return` of its function inside a `for…of`. */
+function returnsFromForOf(stmt: Statement): boolean {
+  let found = false;
+  forEachOwnStatementIn(stmt, (outer) => {
+    if (outer.type !== "ForOfStatement") return;
+    forEachOwnStatementIn(outer, (inner) => {
+      if (inner.type === "ReturnStatement") found = true;
+    });
+  });
+  return found;
+}
+
+/** The `finally` block of a `try` statement, if it has one. */
+function finalizerOf(stmt: Statement): BlockStatement | undefined {
+  return (
+    (stmt as unknown as { finalizer?: BlockStatement | null }).finalizer ??
+    undefined
+  );
+}
+
+/**
+ * Rewrite the return statements of a function body (not those of the
+ * functions nested in it): each reports the call's exit with
+ * `__ct.ret(fnId, expr)`, or, in a statement wrapped by
+ * {@link wrapForFinally} (`pending` given), stores its value for the
+ * wrapper, and the statement's `finally` blocks keep it
+ * (keepPendingAcrossFinally).
  */
 function rewriteReturns(
   stmts: Statement[],
   fnId: number,
   ctx: TransformContext,
+  pending?: PendingReturn,
+  awaitValue: boolean = false,
 ): void {
-  for (let i = 0; i < stmts.length; i++) {
-    const stmt = stmts[i];
+  forEachOwnStatement(stmts, (stmt) => {
     if (stmt.type === "ReturnStatement") {
       const ret = stmt as unknown as ReturnStatement & { span: Span };
       const resolved = resolveSpan(ret.span.start, ctx);
@@ -2236,83 +3256,175 @@ function rewriteReturns(
         resolved.line,
         resolved.col,
       );
-
-      if (ret.argument) {
-        ret.argument = mkRetExpr(fnId, ret.argument);
-      } else {
-        ret.argument = mkRetExpr(fnId);
+      const argument = ret.argument ?? undefined;
+      if (awaitValue && argument) {
+        ret.argument = mkAsyncGeneratorReturn(fnId, argument, pending);
+        return;
       }
-    } else {
-      // Recurse into blocks but NOT into nested functions
-      rewriteReturnsInStatement(stmt, fnId, ctx);
+      ret.argument = pending
+        ? mkPendingReturn(pending, argument)
+        : mkRetExpr(fnId, argument);
+      return;
     }
-  }
+    const finalizer = finalizerOf(stmt);
+    if (pending && stmt.type === "TryStatement" && finalizer) {
+      keepPendingAcrossFinally(finalizer, pending);
+    }
+    // An exception discards the return in progress (one that closing an
+    // iterator raised after the `return` stored its value).
+    const handler = (stmt as unknown as { handler?: { body: BlockStatement } })
+      .handler;
+    if (pending && stmt.type === "TryStatement" && handler) {
+      handler.body.stmts = [
+        mkExprStmt(mkAssign(pending.returning, mkBooleanLiteral(false))),
+        ...handler.body.stmts,
+      ];
+    }
+  });
 }
 
 /**
- * Recursively find and rewrite returns in a statement,
- * but do NOT descend into nested function/arrow bodies.
+ * The local that holds the promise an async generator's `return` returns
+ * (mkAsyncGeneratorReturn). It begins with `__ct`, the prefix the
+ * instrumentation reserves.
  */
-function rewriteReturnsInStatement(
-  stmt: Statement,
+const RETURNED_PROMISE = "__ct_returned";
+
+/**
+ * The argument of `return value` in an async generator:
+ *
+ *     (__ct_returned = (__ct.resolve || Promise.resolve.bind(Promise))(value),
+ *      __ct.ret(fnId, await __ct_returned),
+ *      __ct_returned)
+ *
+ * There `return` awaits its value after the whole argument has been
+ * evaluated (https://tc39.es/ecma262/#sec-return-statement-runtime-semantics-evaluation),
+ * inside the body. Reporting the exit from the argument would report a
+ * returned promise that then rejects as returned, and the rejection,
+ * which leaves the call by an exception, would report a second exit
+ * through the unwind guard. So the value is settled before the exit is
+ * reported: a rejection throws before `__ct.ret` (or the mark of a pending
+ * return) is reached, and the call's one exit is the unwind.
+ *
+ * The value is turned into a promise once, and that one promise is both
+ * awaited and returned. The `return`'s own await of a native promise reads
+ * nothing of the value it was fulfilled with, so the value's `then` is read
+ * as often as without the recorder; awaiting the settled value a second time
+ * would read it again, and run a `then` getter twice. `__ct.resolve` is
+ * `Promise.resolve` as it was when the runtime loaded, so a program that
+ * replaces it is not changed; a runtime without it falls back to the one
+ * the program sees.
+ *
+ * In a wrapped statement (`pending`) the awaited value is stored as the
+ * pending return instead, and the wrapper reports it.
+ */
+function mkAsyncGeneratorReturn(
   fnId: number,
-  ctx: TransformContext,
+  value: Expression,
+  pending?: PendingReturn,
+): Expression {
+  const resolve = {
+    type: "ParenthesisExpression",
+    span: DUMMY_SPAN,
+    expression: {
+      type: "BinaryExpression",
+      span: DUMMY_SPAN,
+      operator: "||",
+      left: mkMemberExpr("__ct", "resolve"),
+      right: mkCallExpr(
+        {
+          type: "MemberExpression",
+          span: DUMMY_SPAN,
+          object: mkMemberExpr("Promise", "resolve"),
+          property: { type: "Identifier", span: DUMMY_SPAN, value: "bind" },
+        } as unknown as Expression,
+        [mkIdentifier("Promise")],
+      ),
+    },
+  } as unknown as Expression;
+  const awaited = {
+    type: "AwaitExpression",
+    span: DUMMY_SPAN,
+    argument: mkIdentifier(RETURNED_PROMISE),
+  } as unknown as Expression;
+  return mkSequence([
+    mkAssign(RETURNED_PROMISE, mkCallExpr(resolve, [value])),
+    ...(pending
+      ? [
+          mkAssign(pending.value, awaited),
+          mkAssign(pending.returning, mkBooleanLiteral(true)),
+        ]
+      : [mkRetExpr(fnId, awaited)]),
+    mkIdentifier(RETURNED_PROMISE),
+  ]);
+}
+
+/**
+ * Call `visit` on every statement of a function body, at any depth, each
+ * before the statements nested in it, without entering the functions and
+ * classes declared or written in it: their statements belong to another
+ * function. `visit` may replace the statement lists nested in the statement
+ * it is given; the walk descends into them as they are after the call.
+ */
+function forEachOwnStatement(
+  stmts: Statement[],
+  visit: (stmt: Statement) => void,
 ): void {
+  for (const stmt of stmts) forEachOwnStatementIn(stmt, visit);
+}
+
+/** {@link forEachOwnStatement} for one statement and those nested in it. */
+function forEachOwnStatementIn(
+  stmt: Statement,
+  visit: (stmt: Statement) => void,
+): void {
+  visit(stmt);
   switch (stmt.type) {
-    case "BlockStatement": {
-      const bs = stmt as BlockStatement;
-      rewriteReturns(bs.stmts, fnId, ctx);
+    case "BlockStatement":
+      forEachOwnStatement((stmt as BlockStatement).stmts, visit);
       break;
-    }
     case "IfStatement": {
       const is = stmt as unknown as {
         consequent: Statement;
-        alternate?: Statement;
+        alternate?: Statement | null;
       };
-      rewriteReturnsInStatement(is.consequent, fnId, ctx);
-      if (is.alternate) rewriteReturnsInStatement(is.alternate, fnId, ctx);
+      forEachOwnStatementIn(is.consequent, visit);
+      if (is.alternate) forEachOwnStatementIn(is.alternate, visit);
       break;
     }
     case "WhileStatement":
     case "DoWhileStatement":
     case "ForStatement":
     case "ForInStatement":
-    case "ForOfStatement": {
-      const loop = stmt as unknown as { body: Statement };
-      rewriteReturnsInStatement(loop.body, fnId, ctx);
+    case "ForOfStatement":
+    case "LabeledStatement":
+    case "WithStatement":
+      forEachOwnStatementIn(
+        (stmt as unknown as { body: Statement }).body,
+        visit,
+      );
       break;
-    }
-    case "SwitchStatement": {
-      const sw = stmt as unknown as {
-        cases: Array<{ consequent: Statement[] }>;
-      };
-      for (const c of sw.cases) {
-        rewriteReturns(c.consequent, fnId, ctx);
+    case "SwitchStatement":
+      for (const c of (
+        stmt as unknown as { cases: Array<{ consequent: Statement[] }> }
+      ).cases) {
+        forEachOwnStatement(c.consequent, visit);
       }
       break;
-    }
     case "TryStatement": {
       const ts = stmt as unknown as {
         block: BlockStatement;
-        handler?: { body: BlockStatement };
-        finalizer?: BlockStatement;
+        handler?: { body: BlockStatement } | null;
+        finalizer?: BlockStatement | null;
       };
-      rewriteReturns(ts.block.stmts, fnId, ctx);
-      if (ts.handler) rewriteReturns(ts.handler.body.stmts, fnId, ctx);
-      if (ts.finalizer) rewriteReturns(ts.finalizer.stmts, fnId, ctx);
-      break;
-    }
-    case "LabeledStatement": {
-      const ls = stmt as unknown as { body: Statement };
-      rewriteReturnsInStatement(ls.body, fnId, ctx);
-      break;
-    }
-    case "WithStatement": {
-      const ws = stmt as unknown as { body: Statement };
-      rewriteReturnsInStatement(ws.body, fnId, ctx);
+      forEachOwnStatement(ts.block.stmts, visit);
+      if (ts.handler) forEachOwnStatement(ts.handler.body.stmts, visit);
+      if (ts.finalizer) forEachOwnStatement(ts.finalizer.stmts, visit);
       break;
     }
     default:
+      // Simple statements, and function and class declarations, whose
+      // bodies are another function's.
       break;
   }
 }

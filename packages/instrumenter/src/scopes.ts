@@ -80,17 +80,42 @@ export type StepLocalsMap = Map<object, string[]>;
  */
 class FrameScope {
   private readonly blocks: string[][] = [[]];
+  /**
+   * Per block, the names its own lexical declarations bind (`let`,
+   * `const`, `using`, `class`, and TypeScript's `enum` and `namespace`).
+   * From the start of the block such a name denotes the block's own
+   * binding, in its temporal dead zone until the declaration, so the same
+   * name of an outer block is hidden for the whole block. A `let`, `const`
+   * or `using` binding is named once its declaration has run (see
+   * {@link FrameScope.declareLexical}); the others are never named.
+   */
+  private readonly pending: Set<string>[] = [new Set()];
 
   /** Enter a nested block scope (`{ … }`, loop head, `catch`, `switch`). */
   pushBlock(): void {
     this.blocks.push([]);
+    this.pending.push(new Set());
   }
 
   /** Leave the innermost block scope, dropping its `let`/`const` binders. */
   popBlock(): void {
     // Never pop the function scope itself — an unbalanced pop would
     // silently leak bindings between sibling blocks.
-    if (this.blocks.length > 1) this.blocks.pop();
+    if (this.blocks.length > 1) {
+      this.blocks.pop();
+      this.pending.pop();
+    }
+  }
+
+  /**
+   * Mark `names` as bound by the innermost block from its start (see
+   * `pending`): a step before a declaration must not read the outer
+   * binding of the same name, because the identifier already resolves to
+   * the block's own one and reading it throws a ReferenceError.
+   */
+  shadowInBlock(names: Iterable<string>): void {
+    const own = this.pending[this.pending.length - 1];
+    for (const name of names) own.add(name);
   }
 
   /**
@@ -131,15 +156,69 @@ class FrameScope {
   visible(): string[] {
     const seen = new Set<string>();
     const out: string[] = [];
-    for (const block of this.blocks) {
-      for (const name of block) {
+    for (let b = 0; b < this.blocks.length; b++) {
+      for (const name of this.blocks[b]) {
         if (seen.has(name)) continue;
+        if (this.hiddenAbove(b, name)) continue;
         seen.add(name);
         out.push(name);
       }
     }
     return out;
   }
+
+  /**
+   * Forget the bindings the innermost block has declared so far, keeping
+   * them hidden from outer blocks: at a `switch` case, the declarations of
+   * the earlier cases may not have run, because control can jump to the
+   * case without passing them.
+   */
+  forgetInnermostDeclared(): void {
+    this.blocks[this.blocks.length - 1].length = 0;
+  }
+
+  /** Whether a block inside block `b` binds `name` of its own. */
+  private hiddenAbove(b: number, name: string): boolean {
+    for (let k = b + 1; k < this.pending.length; k++) {
+      if (this.pending[k].has(name)) return true;
+    }
+    return false;
+  }
+}
+
+/**
+ * The names the lexical declarations among `stmts` bind in the block that
+ * holds them (`let`, `const`, `using`, `class`, TypeScript's `enum` and
+ * `namespace`): what {@link FrameScope.shadowInBlock} needs. Function
+ * declarations are left out: they are initialised at the start of the
+ * block, so a step reading the name does not throw.
+ */
+function lexicallyDeclaredNames(stmts: unknown[]): string[] {
+  const out: string[] = [];
+  for (const stmt of stmts) {
+    if (!stmt || typeof stmt !== "object") continue;
+    const node = stmt as Node;
+    if (node.declare === true) continue;
+    if (node.type === "VariableDeclaration" && node.kind !== "var") {
+      for (const decl of (node.declarations as Node[] | undefined) ?? []) {
+        collectBindingNames(decl.id, out);
+      }
+    } else if (node.type === "UsingDeclaration") {
+      for (const decl of (node.decls as Node[] | undefined) ?? []) {
+        collectBindingNames(decl.id, out);
+      }
+    } else if (node.type === "ClassDeclaration") {
+      const id = node.identifier as { value?: string } | undefined;
+      if (id?.value) out.push(id.value);
+    } else if (
+      node.type === "TsEnumDeclaration" ||
+      node.type === "TsModuleDeclaration"
+    ) {
+      const id = node.id as { type?: string; value?: string } | undefined;
+      if (id?.type === "Identifier" && id.value) out.push(id.value);
+    }
+  }
+  return out;
 }
 
 /**
@@ -147,7 +226,7 @@ class FrameScope {
  *
  * `arguments` is already captured by `__ct.enter`; re-reading it would
  * materialise the array a second time on every step for no new
- * information.  Anything that is not a plain identifier (the `...rest`
+ * information.  Anything that is not an identifier (the `...rest`
  * spelling `extractPatternName` produces, or an empty name from a
  * pattern shape we do not decompose) is dropped rather than emitted as
  * invalid syntax.
@@ -155,10 +234,15 @@ class FrameScope {
 function isRecordableBindingName(name: string): boolean {
   if (!name) return false;
   if (name === "arguments") return false;
-  // Conservative identifier check: the analysis only ever sees names
-  // that SWC already parsed as identifiers, so this is a guard against
-  // synthetic placeholders leaking in (`_param0`, `...rest`).
-  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
+  // The analysis only ever sees names that SWC already parsed as
+  // identifiers, so this guards against a non-identifier spelling
+  // (`...rest`) leaking in; it must accept every name the language does.
+  // JavaScript names are Unicode (`π`, `résultat`): an IdentifierName is
+  // a code point with the Unicode property ID_Start, `$` or `_`, then any
+  // of ID_Continue code points, `$`, ZWNJ and ZWJ
+  // (https://tc39.es/ecma262/#sec-names-and-keywords).  SWC decodes a
+  // name's escapes (`caf\u00e9` is `café`), so none are left to match.
+  return /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u.test(name);
 }
 
 /**
@@ -347,6 +431,10 @@ function walkStatement(
 
   switch (node.type) {
     case "VariableDeclaration": {
+      // `declare const x` is erased. Recording `x` would put that name
+      // on the next step, and the emitted `__ct.step` would throw
+      // ReferenceError once the declaration is gone.
+      if (node.declare === true) return;
       const decls = (node.declarations as Node[] | undefined) ?? [];
       // Initialisers first: a nested function in an initialiser gets its
       // own frame, and the binder must not be visible inside its own RHS.
@@ -357,13 +445,31 @@ function walkStatement(
       return;
     }
 
+    case "UsingDeclaration": {
+      // `using` and `await using`: block-scoped like `const`.
+      const decls = (node.decls as Node[] | undefined) ?? [];
+      for (const decl of decls) {
+        if (decl.init) walkExpression(decl.init, map);
+      }
+      for (const decl of decls) {
+        for (const name of collectBindingNames(decl.id)) {
+          frame.declareLexical(name);
+        }
+      }
+      return;
+    }
+
     case "FunctionDeclaration":
       // Hoisted binding, deliberately not recorded as a local (see the
-      // module docstring); still walked so its body is analysed.
+      // module docstring); still walked so its body is analysed. An
+      // overload signature and `declare function` have no runtime body.
+      if (node.declare === true || node.body == null) return;
       walkFunctionLike(node, map);
       return;
 
     case "ClassDeclaration":
+      // `declare class` is erased, so its methods are not frames.
+      if (node.declare === true) return;
       walkClassBody(node, map);
       return;
 
@@ -398,7 +504,7 @@ function walkStatement(
       frame.pushBlock();
       const init = node.init as Node | undefined;
       if (init) {
-        if (init.type === "VariableDeclaration") {
+        if (init.type === "VariableDeclaration" && init.declare !== true) {
           const decls = (init.declarations as Node[] | undefined) ?? [];
           for (const decl of decls) {
             if (decl.init) walkExpression(decl.init, map);
@@ -431,10 +537,20 @@ function walkStatement(
     case "SwitchStatement": {
       walkExpression(node.discriminant, map);
       // The whole switch body is one block scope in JS — a `let` in one
-      // case is visible (in TDZ) in the following cases.
+      // case is visible (in TDZ) in the following cases. Control can jump
+      // to a later case without running an earlier case's declarations,
+      // so at each case those are forgotten (and stay hidden from outer
+      // blocks): a step names a case's binding only after its declaration
+      // in the same case.
       frame.pushBlock();
       const cases = (node.cases as Node[] | undefined) ?? [];
+      frame.shadowInBlock(
+        lexicallyDeclaredNames(
+          cases.flatMap((c) => (c.consequent as unknown[] | undefined) ?? []),
+        ),
+      );
       for (const c of cases) {
+        frame.forgetInnermostDeclared();
         if (c.test) walkExpression(c.test, map);
         const consequent = (c.consequent as unknown[] | undefined) ?? [];
         for (const s of consequent) {
@@ -499,6 +615,9 @@ function walkStatement(
  * still visible on the function's `return` line while a `let` is not.
  */
 function declareVariableDeclaration(node: Node, frame: FrameScope): void {
+  // Ambient bindings do not exist at runtime (a `for` head can carry
+  // one too). See the VariableDeclaration case in {@link walkStatement}.
+  if (node.declare === true) return;
   const isVar = node.kind === "var";
   const decls = (node.declarations as Node[] | undefined) ?? [];
   for (const decl of decls) {
@@ -549,6 +668,7 @@ function walkBlockStatements(
   if (!block || typeof block !== "object") return;
   const stmts = ((block as Node).stmts as unknown[] | undefined) ?? [];
   if (ownScope) frame.pushBlock();
+  frame.shadowInBlock(lexicallyDeclaredNames(stmts));
   for (const stmt of stmts) {
     record(stmt, frame, map);
     walkStatement(stmt, frame, map);
@@ -591,8 +711,14 @@ function walkFunctionLike(node: Node, map: StepLocalsMap): void {
 /**
  * Walk a function body.
  *
- * The function scope *is* the body's block scope — `instrumentFunctionBody`
- * does not introduce another level — so no extra block is pushed here.
+ * The function scope *is* the body's block scope, so no extra block is
+ * pushed here. `instrumentFunctionBody` puts the body in the block of the
+ * guard's `try` (`guardBody`), which holds every declaration of the body
+ * and nothing else, so the locals a step sees are the same; a function
+ * declaration the block would change is created by an assignment at its top
+ * (`hoistCollidingFunctions`). The `try` blocks of `wrapForFinally` are each
+ * around one statement that holds a `try…finally` or returns out of a
+ * `for…of`, whose declarations are already in blocks of their own.
  * Directive prologues receive no step site.
  */
 function walkFunctionBody(

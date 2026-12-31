@@ -399,6 +399,7 @@ greet("World");
         step: function(siteId) { rt.step(siteId); },
         enter: function(fnId, args) { rt.enter(fnId, args); },
         ret: function(fnId, value) { return rt.ret(fnId, value); },
+        unwind: function(fnId, exception) { return rt.unwind(fnId, exception); },
         write: function(_siteId) {},
       };
       ${instrumentedCode}

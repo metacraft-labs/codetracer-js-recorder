@@ -130,10 +130,10 @@ export interface CheckpointTrace extends TracePosition {
   seq: string;
   /**
    * The instrumented frames open there: entered (`__ct.enter`) and not yet
-   * returned from (`__ct.ret`), counted whether emission is on or not. A
-   * checkpoint has no page code on the stack (§7.3), so each is a frame
-   * suspended across it (an `async` function at an `await`, a generator at
-   * a `yield`) or one an exception left without its return. A range is
+   * left (`__ct.ret`, or `__ct.unwind` for an exception), counted whether
+   * emission is on or not. A checkpoint has no page code on the stack
+   * (§7.3), so each is a frame suspended across it (an `async` function at
+   * an `await`, a generator at a `yield`). A range is
    * bounded only where this is 0 (§12): a bound inside such a frame would
    * cut it, and the range would not equal the same range of a full trace.
    */
@@ -1670,16 +1670,19 @@ export function installReplayRuntime(
       ["write", "steps"],
       ["enter", "calls"],
       ["ret", "returns"],
+      // The exit of a call an exception leaves: a return for the trace. It
+      // hands its exception back, which the instrumented code throws on.
+      ["unwind", "returns"],
       ["value", undefined],
       ["markCorrelation", undefined],
     ];
     for (const [name, counter] of counted) {
       const f = ct[name];
       if (typeof f !== "function") continue;
-      const passThrough = name === "ret";
+      const passThrough = name === "ret" || name === "unwind";
       // The frames open, tracked whether emission is on or not: they decide
       // where a range may be bounded (§12).
-      const frames = name === "enter" ? 1 : name === "ret" ? -1 : 0;
+      const frames = name === "enter" ? 1 : passThrough ? -1 : 0;
       ct[name] = function gated(this: unknown, ...args: unknown[]): unknown {
         openFrames += frames;
         if (!status.emitting) return passThrough ? args[1] : undefined;

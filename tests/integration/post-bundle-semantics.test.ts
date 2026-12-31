@@ -182,6 +182,9 @@ function run(code: string, withCt: boolean): string {
       ret(_id: number, value?: unknown) {
         return value;
       },
+      unwind(_id: number, exception: unknown) {
+        return exception;
+      },
     };
   }
   const context = vm.createContext(sandbox);
