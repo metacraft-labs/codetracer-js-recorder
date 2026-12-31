@@ -36,12 +36,13 @@ import { AsyncContextTracker } from "./async-context.js";
 import type { SpanMetadata, SpanSink, SpanStatus } from "./spans.js";
 
 /**
- * `Promise` and `Promise.resolve` as they were when this module loaded,
+ * `Promise.resolve`, bound to `Promise`, as it was when this module loaded,
  * for `resolve` (an async generator's instrumented `return`): a program
- * that replaces either afterwards does not change what that uses.
+ * that replaces `Promise`, `Promise.resolve` or `Function.prototype.call`
+ * afterwards does not change what that uses.
  */
-const PromiseCtor = Promise;
-const promiseResolve = Promise.resolve;
+const promiseResolve: (value: unknown) => Promise<unknown> =
+  Promise.resolve.bind(Promise);
 
 // ── Correlation keys ────────────────────────────────────────────────
 
@@ -962,7 +963,7 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
         return exception;
       },
       resolve(value: unknown): Promise<unknown> {
-        return promiseResolve.call(PromiseCtor, value) as Promise<unknown>;
+        return promiseResolve(value);
       },
       write(_siteId: number, _value?: unknown): void {},
       markCorrelation(
@@ -1100,7 +1101,7 @@ export function createRuntime(opts: CreateRuntimeOptions = {}): CtRuntime {
       return exception;
     },
     resolve(value: unknown): Promise<unknown> {
-      return promiseResolve.call(PromiseCtor, value) as Promise<unknown>;
+      return promiseResolve(value);
     },
 
     write(siteId: number, value?: unknown): void {

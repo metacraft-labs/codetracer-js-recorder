@@ -628,6 +628,7 @@ describe("a returned value is resolved as often as without the recorder", () => 
   // [kind, function, entry, whether a rejection is the call's exit]
   const KINDS: [string, string, string, boolean][] = [
     ["async generator", "async function* f() {\n  return make();\n}\n", "f().next()", true],
+    ["async generator, return inside try…finally", "async function* f() {\n  try {\n    return make();\n  } finally {\n    void 0;\n  }\n}\n", "f().next()", true],
     ["async function", "async function f() {\n  return make();\n}\n", "f()", false],
   ];
   /** How `pending` settles, and how often the getter was read by then. */

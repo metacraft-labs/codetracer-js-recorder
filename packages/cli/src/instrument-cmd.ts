@@ -276,9 +276,7 @@ ${recorderVersionDeclaration()}
     // Promise.resolve as it was when this stub loaded, before the page's
     // code ran: an async generator's instrumented return turns its value
     // into a promise with it, once.
-    resolve: (function (P, resolve) {
-      return function (value) { return resolve.call(P, value); };
-    })(Promise, Promise.resolve),
+    resolve: Promise.resolve.bind(Promise),
     write: function (siteId) { enqueue({ kind: "Assignment", siteId: siteId }); },
     markCorrelation: function (direction, boundary, key, payload, showText) {
       var evt = { kind: "CorrelationMarker", direction: direction, boundary: boundary, key: key };

@@ -14,9 +14,9 @@
 import { expect } from "vitest";
 import { instrument } from "@codetracer/instrumenter";
 
-/** `Promise.resolve` as this module found it, as the runtimes take it. */
-const PromiseCtor = Promise;
-const promiseResolve = Promise.resolve;
+/** `Promise.resolve` as this module found it, bound, as the runtimes take it. */
+const promiseResolve: (value: unknown) => Promise<unknown> =
+  Promise.resolve.bind(Promise);
 
 /** One call to the runtime, in the order the program made it. */
 export type LoggedEvent =
@@ -72,7 +72,7 @@ export function runLogged(program: string, entry: string): FrameLog {
       events.push({ kind: "unwind", fn: fnName(fnId), exception });
       return exception;
     },
-    resolve: (value: unknown) => promiseResolve.call(PromiseCtor, value),
+    resolve: (value: unknown) => promiseResolve(value),
   };
   const run = new Function("__ct", `${code}\nreturn (() => ${entry});`);
   try {

@@ -384,3 +384,22 @@ describe("test_runtime_ret_returns_value", () => {
     expect(add(-1, 1)).toBe(0);
   });
 });
+
+describe("resolve", () => {
+  it("resolve uses Promise.resolve as the runtime module found it, enabled or not", async () => {
+    const original = Promise.resolve;
+    let replaced = 0;
+    try {
+      Promise.resolve = function (this: PromiseConstructor, v: unknown) {
+        replaced++;
+        return original.call(this, v);
+      } as typeof Promise.resolve;
+      for (const rt of [createRuntime({ skipProcessHooks: true }), (() => { const was = process.env.CODETRACER_JS_RECORDER_DISABLED; process.env.CODETRACER_JS_RECORDER_DISABLED = "1"; try { return createRuntime({ skipProcessHooks: true }); } finally { if (was === undefined) delete process.env.CODETRACER_JS_RECORDER_DISABLED; else process.env.CODETRACER_JS_RECORDER_DISABLED = was; } })()]) {
+        expect(await rt.resolve(5)).toBe(5);
+      }
+    } finally {
+      Promise.resolve = original;
+    }
+    expect(replaced).toBe(0);
+  });
+});

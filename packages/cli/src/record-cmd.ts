@@ -810,9 +810,7 @@ globalThis.__ct = {
   // Promise.resolve as it was when the runner started, before the
   // program ran: an async generator's instrumented \`return\` turns its
   // value into a promise with it, once.
-  resolve: (function(P, resolve) {
-    return function(value) { return resolve.call(P, value); };
-  })(Promise, Promise.resolve),
+  resolve: Promise.resolve.bind(Promise),
   // M16a: synthetic per-assignment write event emitted by the
   // instrumenter (see packages/instrumenter/src/visitor.ts).  Event
   // type 7 = EVENT_ASSIGNMENT (distinct from the IO EVENT_WRITE at

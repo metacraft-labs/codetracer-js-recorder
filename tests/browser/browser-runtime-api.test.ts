@@ -195,6 +195,23 @@ describe("resolveOriginals", () => {
 });
 
 describe("the runtime's calls", () => {
+
+  it("resolve uses Promise.resolve as the runtime module found it, enabled or not", async () => {
+    const original = Promise.resolve;
+    let replaced = 0;
+    try {
+      Promise.resolve = function (this: PromiseConstructor, v: unknown) {
+        replaced++;
+        return original.call(this, v);
+      } as typeof Promise.resolve;
+      for (const rt of [createBrowserRuntime({ transportFactory: () => new MemoryTransport(), flushIntervalMs: 0 }), createBrowserRuntime({ disabled: true })]) {
+        expect(await rt.resolve(5)).toBe(5);
+      }
+    } finally {
+      Promise.resolve = original;
+    }
+    expect(replaced).toBe(0);
+  });
   it("ret hands back the value it was given, enabled or not", () => {
     const value = { result: 42 };
     const runtime = createBrowserRuntime({
