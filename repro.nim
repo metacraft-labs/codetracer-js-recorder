@@ -161,7 +161,9 @@ package codetracer_js_recorder:
     "nimble"
     "git"
     "capnp"
-    "zstd"
+    # At least the release the trace format's Windows build is held to, so
+    # the lock records a version every platform's realization meets.
+    "zstd >=1.5.6"
     # zstd.h + libzstd for the sibling ct-print edge
     # (``build_writer_artifacts.buildCtPrint`` compiles and links against
     # them; ``zstd`` is the CLI only). The constructor cannot provision a
