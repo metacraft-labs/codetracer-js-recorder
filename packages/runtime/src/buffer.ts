@@ -61,6 +61,12 @@ export interface ValueEntry {
   args?: EncodedValue[];
   /** Encoded return value (for ret events). */
   returnValue?: EncodedValue;
+  /**
+   * Encoded exception (for the ret event of a call an exception unwound,
+   * `__ct.unwind`): the call is closed like a return, and records this
+   * exception instead of a return value.
+   */
+  exception?: EncodedValue;
   /** Encoded assignment target value (for assignment events). */
   assignmentValue?: EncodedValue;
   /**

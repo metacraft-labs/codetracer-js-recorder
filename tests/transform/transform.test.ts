@@ -4,7 +4,6 @@ import {
   recorderVersionDeclaration,
 } from "@codetracer/instrumenter";
 import type { ManifestSlice } from "@codetracer/instrumenter";
-import { expectedFailure } from "../helpers/expected-failure";
 
 /**
  * Helper: instrument code and return the result.
@@ -17,7 +16,7 @@ function inst(code: string, filename = "test.js") {
  * Create a no-op __ct mock for semantic equivalence testing.
  *
  * Mirrors the runtime API the SWC visitor injects calls against —
- * `step`, `enter`, `ret`, and (M16a) `write`.  Any new method the
+ * `step`, `enter`, `ret`, `unwind`, and (M16a) `write`.  Any new method the
  * runtime exposes must be added here, otherwise the instrumented
  * sample programs throw at `__ct.<method> is not a function` when
  * the semantic-equivalence harness runs them.
@@ -28,6 +27,9 @@ function createNoopCt() {
     enter(_fnId: number, _args: IArguments) {},
     ret(_fnId: number, value?: unknown) {
       return value;
+    },
+    unwind(_fnId: number, exception: unknown) {
+      return exception;
     },
     write(_siteId: number) {},
   };
@@ -629,11 +631,12 @@ function f() {
     });
   }
 
-  it("EXPECTED FAILURE: an async generator whose returned promise rejects records no return", async () => {
-    // `return` in an async generator awaits its value after the return is
-    // marked (https://tc39.es/ecma262/#sec-return-statement-runtime-semantics-evaluation),
-    // so a rejection leaves the frame as an exception while the wrapper
-    // still reports the return of the promise.
+  it("an async generator whose returned promise rejects records no return", async () => {
+    // `return` in an async generator awaits its value
+    // (https://tc39.es/ecma262/#sec-return-statement-runtime-semantics-evaluation),
+    // so a rejection leaves the frame by an exception: the instrumenter
+    // awaits the value before reporting the return, and the exit is the
+    // unwind.
     const original = `
 async function* f() {
   try {
@@ -657,16 +660,12 @@ async function* f() {
     expect(
       log.filter((e) => e.method === "enter" && e.fnId === f),
     ).toHaveLength(1);
-    expectedFailure(
-      "f reports no return of the promise its rejection left it by",
-      () => {
-        expect(
-          completions(f).filter(
-            (e) => e.method === "ret" && e.value instanceof Promise,
-          ),
-        ).toEqual([]);
-      },
-    );
+    expect(
+      completions(f).filter(
+        (e) => e.method === "ret" && e.value instanceof Promise,
+      ),
+    ).toEqual([]);
+    expect(completions(f).map((e) => e.method)).toEqual(["unwind"]);
   });
 
   it("a try…finally call records one completion in every kind of function", async () => {
@@ -748,8 +747,8 @@ function* gen() {
   /**
    * The check of the exception defect: `h` calls `g`, which an exception
    * leaves, catches it and returns 3. Asserts the fixture (both entered once,
-   * h completes once with 3) and holds, as an expected failure, that g
-   * records exactly one completion before h's next event.
+   * h completes once with 3) and requires that g records exactly one
+   * completion before h's next event.
    */
   function expectUnwoundFrameCompletes(original: string) {
     const { result, log, idOf, completions } = runLoggingCompletions(
@@ -772,19 +771,15 @@ function* gen() {
     expect(hNext, "h records an event after g was entered").toBeGreaterThan(
       gEnter,
     );
-    expectedFailure(
-      "g records exactly one completion, before h's next event",
-      () => {
-        const gCompletions = log
-          .map((e, i) => ({ e, i }))
-          .filter(({ e }) => e.fnId === g && e.method !== "enter");
-        expect(gCompletions.map(({ i }) => i < hNext)).toEqual([true]);
-        expect(completions(g)).toHaveLength(1);
-      },
-    );
+    const gCompletions = log
+      .map((e, i) => ({ e, i }))
+      .filter(({ e }) => e.fnId === g && e.method !== "enter");
+    expect(gCompletions.map(({ i }) => i < hNext)).toEqual([true]);
+    expect(completions(g)).toHaveLength(1);
+    expect(gCompletions[0].e.method).toBe("unwind");
   }
 
-  it("EXPECTED FAILURE: a call an exception leaves records its completion before the catching caller's next event", () => {
+  it("a call an exception leaves records its completion before the catching caller's next event", () => {
     expectUnwoundFrameCompletes(`
 function g() {
   throw new Error("x");
@@ -799,7 +794,7 @@ function h() {
 `);
   });
 
-  it("EXPECTED FAILURE: a call whose finally throws away its return by throwing records its completion before the catching caller's next event", () => {
+  it("a call whose finally throws away its return by throwing records its completion before the catching caller's next event", () => {
     // The return in progress is discarded, and the call is left by the
     // finally's exception: the same defect as above.
     expectUnwoundFrameCompletes(`

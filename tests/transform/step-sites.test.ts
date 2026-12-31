@@ -782,6 +782,7 @@ const CT_STUB = `declare const __ct: {
   step(siteId: number, locals?: readonly unknown[]): void;
   enter(fnId: number, args: IArguments | readonly unknown[]): void;
   ret(fnId: number, value?: unknown): any;
+  unwind(fnId: number, exception: unknown): unknown;
   write(siteId: number, value?: unknown): void;
 };
 `;
