@@ -593,6 +593,20 @@ describe("guarding a body keeps its declarations valid and meaning what they did
     expect(runLogged(strict, "[g(true), g(false)]").result).toEqual([1, 1]);
   });
 
+  it("a sloppy direct eval that declares a var of a function declaration's name", () => {
+    const program = `function f() {
+  function h() {
+    return 1;
+  }
+  eval("var h = 2");
+  return h;
+}
+`;
+    // Control: the program as written gives 2.
+    expect(new Function(`${program}\nreturn f();`)()).toBe(2);
+    expect(runLogged(program, "f()").result).toBe(2);
+  });
+
   it("a function declaration that shares a var's name", () => {
     const program = `function f() {
   var g = 1;

@@ -2760,6 +2760,10 @@ function guardBody(
  * declared again in a nested block, which in sloppy code replaces the
  * function-level one when the block runs.
  *
+ * A direct `eval` in the body may declare a `var` of any name when it runs,
+ * so in such a body every function declaration counts as colliding
+ * (callsEvalDirectly).
+ *
  * Each such declaration `function f(…) {…}` therefore becomes `var f;`
  * before the guard and `f = function (…) {…};` as the guarded block's
  * first statements, in source order, so the last declaration wins, as it
@@ -2804,8 +2808,13 @@ function hoistCollidingFunctions(
     const name = declared(stmt);
     if (name !== undefined) seen.set(name, (seen.get(name) ?? 0) + 1);
   }
+  // A direct `eval` in the body can declare a `var` of any name at run
+  // time, which would collide with a function declaration in the guarded
+  // block; in that body every function declaration takes the hoisted form.
+  const evalInBody = callsEvalDirectly(stmts);
   const colliding = (name: string | undefined): name is string =>
-    name !== undefined && (taken.has(name) || (seen.get(name) ?? 0) > 1);
+    name !== undefined &&
+    (evalInBody || taken.has(name) || (seen.get(name) ?? 0) > 1);
   if (!stmts.some((stmt) => colliding(declared(stmt)))) {
     return { hoisted: [], guarded: stmts };
   }
@@ -2847,6 +2856,37 @@ function hoistCollidingFunctions(
     })),
   } as unknown as Statement;
   return { hoisted: [varDecl], guarded: [...assignments, ...rest] };
+}
+
+/**
+ * Whether `stmts` call `eval` directly (`eval(…)` by that name), outside the
+ * functions and classes nested in them: such a call runs in this function's
+ * scope (https://tc39.es/ecma262/#sec-performeval), so in sloppy code a
+ * `var` it declares is this function's.
+ */
+function callsEvalDirectly(stmts: Statement[]): boolean {
+  const nested = new Set([
+    "FunctionDeclaration",
+    "FunctionExpression",
+    "ArrowFunctionExpression",
+    "ClassDeclaration",
+    "ClassExpression",
+  ]);
+  const visit = (node: unknown): boolean => {
+    if (Array.isArray(node)) return node.some(visit);
+    if (node === null || typeof node !== "object") return false;
+    const n = node as { type?: string; callee?: { type?: string; value?: string } };
+    if (n.type !== undefined && nested.has(n.type)) return false;
+    if (
+      n.type === "CallExpression" &&
+      n.callee?.type === "Identifier" &&
+      n.callee.value === "eval"
+    ) {
+      return true;
+    }
+    return Object.values(node).some(visit);
+  };
+  return visit(stmts);
 }
 
 /**
