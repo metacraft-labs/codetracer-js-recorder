@@ -588,6 +588,10 @@ async function* gen() {
       rets: 1,
       unwinds: 0,
     });
+    // The return is reported with the awaited value, not with a promise
+    // (the generator's own await would hide a promise in `value`).
+    const ret = log.events.find((e) => e.kind === "ret" && e.fn === "gen");
+    expect((ret as { value?: unknown }).value).toBe(value);
     return value;
   }
 
@@ -628,6 +632,10 @@ describe("guarding a body keeps its declarations valid and meaning what they did
     // Control: the program as written gives 2.
     expect(new Function(`${program}\nreturn f();`)()).toBe(2);
     expect(runLogged(program, "f()").result).toBe(2);
+    // `(eval)(…)` is a direct eval as well.
+    const parenthesised = program.replace('eval("var h = 2")', '(eval)("var h = 2")');
+    expect(new Function(`${parenthesised}\nreturn f();`)()).toBe(2);
+    expect(runLogged(parenthesised, "f()").result).toBe(2);
   });
 
   it("a function declaration that shares a var's name", () => {

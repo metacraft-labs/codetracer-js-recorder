@@ -36,10 +36,13 @@ codetracer-js-recorder record ./src --out-dir ./traces -- --port 3000
 ## Exceptions
 
 Every instrumented function body runs inside a guard,
-`try { … } catch (e) { throw __ct.unwind(fnId, e); }`, so a call that an
-exception leaves records its exit, with the exception, and the steps after the
-`catch` are in the frame that runs them. The exception is thrown on
-unchanged: the same object, with the stack it was created with.
+`try { … } catch (e) { throw __ct.unwind ? __ct.unwind(fnId, e) : e; }`, so a
+call that an exception leaves records its exit, with the exception, and the
+steps after the `catch` are in the frame that runs them. The exception is
+thrown on unchanged: the same object, with the stack it was created with. In
+a browser recording the exit carries no value, because the browser runtime's
+message has no field for an exception. A runtime older than the instrumenter,
+which has no `unwind`, gets the exception unchanged and records no exit.
 
 Two differences are visible:
 

@@ -7,8 +7,7 @@
  * Mock justification: the transform tests check what the instrumented code
  * itself reports, independently of the native recorder and the trace
  * writer, so `__ct` is a recording fake with the runtime's call surface.
- * The e2e tests (tests/e2e/exception-frames-recording.test.ts and
- * tests/e2e/loop-header-steps-recording.test.ts) check the
+ * The e2e test (tests/e2e/exception-frames-recording.test.ts) checks the
  * same properties against real recordings decoded by `ct-print`.
  */
 
@@ -108,39 +107,7 @@ export function firstStepOn(steps: FramedStep[], line: number): FramedStep {
   return step!;
 }
 
-/** The step lines, consecutive repeats of one line collapsed. */
-export function lineVisits(steps: { line: number }[]): number[] {
-  const out: number[] = [];
-  for (const s of steps) {
-    if (out[out.length - 1] !== s.line) out.push(s.line);
-  }
-  return out;
-}
-
 /** The events with every unwind exit removed: the stream before the fix. */
 export function withoutUnwinds(events: LoggedEvent[]): LoggedEvent[] {
   return events.filter((e) => e.kind !== "unwind");
-}
-
-/**
- * Whether, between every two consecutive steps on `bodyLine`, there is a
- * step on `headerLine`: a line-granularity Step Over can then stop on each
- * iteration of a one-line body. Requires at least two body steps, so the
- * check is not vacuous.
- */
-export function headerSeparatesIterations(
-  steps: { line: number }[],
-  headerLine: number,
-  bodyLine: number,
-): boolean {
-  const body = steps
-    .map((s, i) => ({ s, i }))
-    .filter(({ s }) => s.line === bodyLine)
-    .map(({ i }) => i);
-  if (body.length < 2) return false;
-  for (let k = 1; k < body.length; k++) {
-    const between = steps.slice(body[k - 1] + 1, body[k]);
-    if (!between.some((s) => s.line === headerLine)) return false;
-  }
-  return true;
 }

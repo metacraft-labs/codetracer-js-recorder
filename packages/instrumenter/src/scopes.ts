@@ -608,11 +608,13 @@ function walkFunctionLike(node: Node, map: StepLocalsMap): void {
  * Walk a function body.
  *
  * The function scope *is* the body's block scope, so no extra block is
- * pushed here. `instrumentFunctionBody` keeps every declaration of the body
- * at its top level: the only blocks it adds are the `try` blocks of
- * `wrapForFinally`, each around one statement that holds a `try…finally`.
- * Such a statement is not a declaration, and the declarations inside it are
- * already in blocks of their own, so the added block changes no binding.
+ * pushed here. `instrumentFunctionBody` puts the body in the block of the
+ * guard's `try` (`guardBody`), which holds every declaration of the body
+ * and nothing else, so the locals a step sees are the same; a function
+ * declaration the block would change is created by an assignment at its top
+ * (`hoistCollidingFunctions`). The `try` blocks of `wrapForFinally` are each
+ * around one statement that holds a `try…finally` or returns out of a
+ * `for…of`, whose declarations are already in blocks of their own.
  * Directive prologues receive no step site.
  */
 function walkFunctionBody(
