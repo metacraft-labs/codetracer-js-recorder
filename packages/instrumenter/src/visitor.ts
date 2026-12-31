@@ -2193,7 +2193,7 @@ function transformArrowFunction(
     );
   } else {
     // Arrow with expression body: (x) => expr
-    // Transform to: (x) => { __ct.enter(fnId, [x]); try { __ct.step(siteId); return __ct.ret(fnId, expr); } catch (e) { throw __ct.unwind(fnId, e); } }
+    // Transform to: (x) => { __ct.enter(fnId, [x]); try { __ct.step(siteId); return __ct.ret(fnId, expr); } catch (e) { throw __ct.unwind ? __ct.unwind(fnId, e) : e; } }
     const originalExpr = expr.body as Expression;
     transformExpression(originalExpr, ctx);
 
@@ -2649,7 +2649,7 @@ const UNWIND_EXCEPTION = "__ct_exception";
  *     try {
  *       …the body…
  *     } catch (e) {
- *       throw __ct.unwind(fnId, e);
+ *       throw __ct.unwind ? __ct.unwind(fnId, e) : e;
  *     }
  *
  * so that a call an exception leaves records its exit, as a return does.
@@ -2859,8 +2859,8 @@ function hoistCollidingFunctions(
 }
 
 /**
- * Whether `stmts` call `eval` directly (`eval(…)` by that name), outside the
- * functions and classes nested in them: such a call runs in this function's
+ * Whether `stmts` call `eval` directly (`eval(…)` or `(eval)(…)` by that
+ * name), outside the functions, methods and classes nested in them: such a call runs in this function's
  * scope (https://tc39.es/ecma262/#sec-performeval), so in sloppy code a
  * `var` it declares is this function's.
  */
@@ -2871,18 +2871,26 @@ function callsEvalDirectly(stmts: Statement[]): boolean {
     "ArrowFunctionExpression",
     "ClassDeclaration",
     "ClassExpression",
+    "MethodProperty",
+    "GetterProperty",
+    "SetterProperty",
   ]);
+  // `(eval)(…)` is a direct eval too: the parentheses leave the reference.
+  const callee = (c: unknown): { type?: string; value?: string } | undefined => {
+    let e = c as { type?: string; value?: string; expression?: unknown } | undefined;
+    while (e?.type === "ParenthesisExpression") {
+      e = e.expression as typeof e;
+    }
+    return e;
+  };
   const visit = (node: unknown): boolean => {
     if (Array.isArray(node)) return node.some(visit);
     if (node === null || typeof node !== "object") return false;
-    const n = node as { type?: string; callee?: { type?: string; value?: string } };
+    const n = node as { type?: string; callee?: unknown };
     if (n.type !== undefined && nested.has(n.type)) return false;
-    if (
-      n.type === "CallExpression" &&
-      n.callee?.type === "Identifier" &&
-      n.callee.value === "eval"
-    ) {
-      return true;
+    if (n.type === "CallExpression") {
+      const c = callee(n.callee);
+      if (c?.type === "Identifier" && c.value === "eval") return true;
     }
     return Object.values(node).some(visit);
   };
@@ -3148,16 +3156,9 @@ function mkPendingDecl(p: PendingReturn): Statement {
  * moves no declaration (guardBody does, with the care that takes). The
  * statement holds a `try` or a loop, so it is not a
  * declaration, and every declaration inside it is already in a block of
- * its own: putting it in one more block changes no binding. The body's own
- * declarations (`var`, function declarations, `let`, `const`, `class`)
- * stay at its top level, where the language scopes them
- * (https://tc39.es/ecma262/#sec-functiondeclarationinstantiation). Moving
- * them as they are would not be safe: in a block a function declaration is a lexical
- * declaration, which a `var` of the same name, or in strict code a second
- * declaration of the same name, turns into a SyntaxError
- * (https://tc39.es/ecma262/#sec-block-static-semantics-early-errors), and a
- * function declaration moved out of the block that holds the body's `let`,
- * `const` and `class` would no longer see them.
+ * its own: putting it in one more block changes no binding. (The body as a
+ * whole is in the block of guardBody's `try`; hoistCollidingFunctions keeps
+ * its function declarations valid and meaning what they did there.)
  */
 function wrapForFinally(
   stmt: Statement,
